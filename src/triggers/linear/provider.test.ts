@@ -1489,6 +1489,68 @@ describe("Linear trigger provider", () => {
     );
   });
 
+  it("replays a stored comment receipt from before team and parent fields existed", async () => {
+    const database = createMemoryDatabase();
+    const { project, revision, store } = await createActiveProjectConfiguration(
+      database,
+      linearCommentConfiguration(),
+      { organizationId: "hub-org" },
+    );
+    const connection: LinearConnectionRecord = {
+      id: "00000000-0000-4000-8000-000000000011",
+      organizationId: "hub-org",
+      slug: "linear",
+      providerApplicationId: "linear-app",
+      linearOrganizationId: "linear-org",
+      linearOrganizationName: "Linear",
+      appUserId: "linear-app-user",
+      accessToken: "access-token",
+      refreshToken: "refresh-token",
+      accessTokenExpiresAt: null,
+      scopes: ["read", "write"],
+    };
+    database.findLinearConnection = async (linearOrganizationId) =>
+      linearOrganizationId === connection.linearOrganizationId ? connection : undefined;
+    await database.activateProjectConfigurationRevision(project.id, revision.id, [
+      {
+        provider: "linear",
+        connectionId: connection.id,
+        resourceId: "project-1",
+        triggerName: "comment",
+      },
+    ]);
+    const current = event("2026-01-02T00:00:00.000Z");
+    const { teamId: _teamId, ...legacyIssue } = current.issue!;
+    const { parentId: _parentId, ...legacyComment } = current.comment;
+    const input = {
+      linearOrganizationId: connection.linearOrganizationId,
+      projectId: "project-1",
+      deliveryId: "legacy-comment-retry",
+      source: "linear.comment" as const,
+      payload: { ...current, issue: legacyIssue, comment: legacyComment },
+      receivedAt: new Date("2026-01-02T00:00:01.000Z"),
+    };
+    const accepted = await database.acceptLinearEvent(input);
+    assert.equal(accepted.status, "accepted");
+
+    const replay = await database.acceptLinearEvent(input);
+    assert.equal(replay.status, "accepted");
+    if (replay.status !== "accepted") throw new Error("expected legacy receipt replay");
+    const engine = new DurableWorkflowEngine({
+      database,
+      entitlements: null,
+      providers: [createLinearTriggerProvider({ configurationStoreForProject: () => store })],
+    });
+    await Promise.all(replay.events.map((routeEvent) => engine.enqueue(routeEvent)));
+
+    const [run] = await database.findTriggerRunsByProviderEventReceiptId(replay.receiptId);
+    assert.equal(run?.outcome, "accepted");
+    if (run?.outcome !== "accepted") throw new Error("expected accepted legacy Linear run");
+    const linear = record(record(run.triggerContext)["event"])["linear"];
+    assert.equal(record(record(linear)["issue"])["team"], null);
+    assert.equal(record(record(linear)["comment"])["parent_id"], null);
+  });
+
   it("claims one stop confirmation across concurrent delivery retries", async () => {
     const database = createMemoryDatabase();
     const { project } = await createActiveProjectConfiguration(
@@ -2088,4 +2150,13 @@ function agentSessionEvent(
         }
       : {}),
   };
+}
+
+function record(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error("expected record");
+  return value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

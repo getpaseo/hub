@@ -10,7 +10,8 @@ const LinearIssueSchema = z.object({
   description: z.string().nullable(),
   url: z.string().url().optional(),
   projectId: LinearIdSchema.nullable(),
-  teamId: LinearIdSchema.nullable(),
+  // Receipts accepted before team routing was introduced have no teamId.
+  teamId: LinearIdSchema.nullable().default(null),
   stateId: LinearIdSchema.nullable(),
   assigneeId: LinearIdSchema.nullable(),
   labelIds: z.array(LinearIdSchema),
@@ -44,7 +45,8 @@ export const NormalizedLinearCommentEventSchema = z.object({
     id: LinearIdSchema,
     body: z.string(),
     issueId: LinearIdSchema,
-    parentId: LinearIdSchema.nullable(),
+    // Receipts accepted before threaded replies were introduced have no parentId.
+    parentId: LinearIdSchema.nullable().default(null),
   }),
   issue: LinearIssueSchema.nullable(),
   /**

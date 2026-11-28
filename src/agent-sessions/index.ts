@@ -11,13 +11,16 @@ import type { DaemonCreateAgentOptions } from "../daemons/protocol.js";
 import type { AgentConnection, AgentEvent } from "../daemons/agents/index.js";
 import {
   executionToolDefinitions,
+  replyOutputTool,
   type OutputExecutorRegistry,
+  type OutputToolDefinition,
 } from "../execution-capabilities/outputs.js";
 import {
   deriveAgentExecutionCompletionToken,
   hashAgentExecutionCompletionToken,
 } from "../agent-executions/completion-token.js";
 import type { AgentSessionAction, AgentSessionRecord } from "./types.js";
+import { LINEAR_REPLY_OUTPUT_TYPE, linearReplyOutputTool } from "../triggers/linear/reply.js";
 export type { AgentSessionRecord, AgentSessionAction } from "./types.js";
 
 export class AgentSessionError extends Error {}
@@ -97,9 +100,19 @@ export class AgentSessions {
       }
       const id = session?.id ?? deriveSessionId(projectId, `execution:${input.executionId}`);
       if (session && session.compatibility !== compatibility) {
-        throw new AgentSessionError(
-          "Continuation settings differ from the existing agent; use a different key or choose a new agent",
+        const migrated = migrateLegacyLinearReplySession(
+          session,
+          input.intent,
+          tools,
+          compatibility,
         );
+        if (migrated === undefined) {
+          throw new AgentSessionError(
+            "Continuation settings differ from the existing agent; use a different key or choose a new agent",
+          );
+        }
+        session = migrated;
+        await this.database.saveAgentSession(session);
       }
       if (!session) {
         if (!options) return undefined;
@@ -310,6 +323,50 @@ function fingerprint(value: unknown): string {
       ),
     )
     .digest("hex");
+}
+
+/**
+ * Linear's native Agent Session reply tool added optional question fields after continuations had
+ * already persisted the shared reply contract. Accept only that exact legacy fingerprint, then
+ * persist the current contract so subsequent turns take the normal compatibility path.
+ */
+function migrateLegacyLinearReplySession(
+  session: AgentSessionRecord,
+  intent: LaunchMachineIntent,
+  tools: readonly OutputToolDefinition[],
+  compatibility: string,
+): AgentSessionRecord | undefined {
+  const declaration = intent.allowOutputs.find(
+    (candidate) => candidate.type === LINEAR_REPLY_OUTPUT_TYPE,
+  );
+  if (declaration === undefined) return undefined;
+  const currentReply = exposedOutputTool(linearReplyOutputTool, declaration.max);
+  const legacyReply = exposedOutputTool(replyOutputTool, declaration.max);
+  let replaced = false;
+  const legacyTools = tools.map((tool) => {
+    if (fingerprint(tool) !== fingerprint(currentReply)) return tool;
+    replaced = true;
+    return legacyReply;
+  });
+  if (!replaced || fingerprint(session.tools) !== fingerprint(legacyTools)) return undefined;
+  const legacyCompatibility = fingerprint({
+    settings: intent.continuation?.compatibility,
+    tools: legacyTools,
+    grants: intent.tools,
+  });
+  if (session.compatibility !== legacyCompatibility) return undefined;
+  return { ...session, compatibility, tools };
+}
+
+function exposedOutputTool(
+  tool: OutputToolDefinition,
+  max: number | undefined,
+): OutputToolDefinition {
+  return {
+    ...tool,
+    description:
+      max === undefined ? tool.description : `${tool.description} (up to ${String(max)} times).`,
+  };
 }
 
 function isActive(execution: AgentExecutionRecord): boolean {

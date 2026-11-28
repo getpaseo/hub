@@ -9,6 +9,7 @@ import type { AgentConnection, AgentSnapshot } from "../daemons/agents/index.js"
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import type { DaemonCreateAgentOptions } from "../daemons/protocol.js";
 import { readMcpMessage } from "../test-utils/mcp-response.js";
+import { LINEAR_REPLY_OUTPUT_TYPE, linearReplyOutputTool } from "../triggers/linear/reply.js";
 
 class TestAgents implements AgentConnection {
   readonly agents = new Map<string, AgentSnapshot>();
@@ -126,6 +127,19 @@ async function fixture(now = Date.now) {
     });
     return {
       executionId,
+      intent,
+      dispatchWith: (owner: AgentSessions) =>
+        owner.dispatch({
+          executionId,
+          intent,
+          connection,
+          onEvent: () => {},
+          createOptions: async () => ({
+            provider: "codex",
+            cwd: "/repo",
+            env: intent.github === undefined ? {} : { GH_TOKEN: "scoped-github-token" },
+          }),
+        }),
       dispatch: () =>
         sessions.dispatch({
           executionId,
@@ -203,6 +217,40 @@ test("continuations reuse matching integration grants and reject a different sco
     expect.stringContaining(`https://hub.test/open/executions/${first.executionId}`),
     expect.stringContaining(`https://hub.test/open/executions/${followUp.executionId}`),
   ]);
+});
+
+test("migrates a saved Linear continuation after the reply tool contract expands", async () => {
+  const f = await fixture();
+  const owner = (tool: typeof replyOutputTool) => {
+    const outputs = new OutputExecutorRegistry();
+    outputs.register({ type: LINEAR_REPLY_OUTPUT_TYPE, tool, execute: async () => {} });
+    return new AgentSessions(f.database, "secret", "https://hub.test", outputs);
+  };
+  const legacy = owner(replyOutputTool);
+  const current = owner(linearReplyOutputTool);
+  const overrides = { allowOutputs: [{ type: LINEAR_REPLY_OUTPUT_TYPE, max: 1 }] };
+
+  const first = await f.arrival("linear-conversation", "daemon", {}, "first", overrides);
+  const opened = await first.dispatchWith(legacy);
+  await f.database.transitionAgentExecution(first.executionId, "succeeded");
+
+  const second = await f.arrival("linear-conversation", "daemon", {}, "second", overrides);
+  expect(await second.dispatchWith(current)).toMatchObject({
+    agentId: opened.agentId,
+    action: "continued",
+  });
+  const execution = await f.execution(second.executionId);
+  const migrated = await f.database.findAgentSession(execution.agentSessionId!);
+  expect(migrated?.tools.find(({ name }) => name === "reply")?.inputSchema).toEqual(
+    linearReplyOutputTool.inputSchema,
+  );
+
+  await f.database.transitionAgentExecution(second.executionId, "succeeded");
+  const third = await f.arrival("linear-conversation", "daemon", {}, "third", overrides);
+  expect(await third.dispatchWith(current)).toMatchObject({
+    agentId: opened.agentId,
+    action: "continued",
+  });
 });
 
 test("a fresh agent with read-only integration tools gets the authored prompt verbatim", async () => {
