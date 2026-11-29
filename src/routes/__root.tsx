@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Link, createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 import { Button } from "../components/ui/button.js";
+import { ReloadBanner } from "../stale-deploy/reload-banner.js";
 import "../styles.entry.js";
 
 export const Route = createRootRoute({
@@ -60,6 +61,7 @@ function Document({ children }: { children: ReactNode }) {
       </head>
       <body>
         {children}
+        <ReloadBanner />
         <Scripts />
       </body>
     </html>

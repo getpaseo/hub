@@ -172,6 +172,7 @@ missing app component.
 | `ConfirmAction`, `ConfirmMenuItem`                                      | Ask before something irreversible.                                                    |
 | `FailureAlert`, `NoticeAlert`                                           | Show a failed request, or a neutral or success notice as a polite live region.        |
 | `WarningAlert`                                                          | Warn without blocking.                                                                |
+| `FloatingNotice`                                                        | Tell the reader something about the whole app, over the page, with one action.        |
 | `StatusLine`                                                            | A polite live region with reserved height.                                            |
 | `Spinner`, `LoadingLine`, `PanelSkeleton`                               | Wait. Skeletons for pages, a spinner for one fact.                                    |
 | `SegmentedControl`                                                      | Pick one of a few modes, with radio semantics.                                        |
