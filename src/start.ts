@@ -1,6 +1,9 @@
 import { createCsrfMiddleware, createMiddleware, createStart } from "@tanstack/react-start";
 import { setResponseHeader } from "@tanstack/react-start/server";
 
+import { staleDeployClientMiddleware } from "./stale-deploy/client.js";
+import { staleServerFunctionMiddleware } from "./stale-deploy/server.js";
+
 export const API_REFERENCE_CSP = [
   "default-src 'self'",
   "base-uri 'none'",
@@ -26,5 +29,6 @@ const csrfMiddleware = createCsrfMiddleware({
 });
 
 export const startInstance = createStart(() => ({
-  requestMiddleware: [apiReferenceSecurity, csrfMiddleware],
+  requestMiddleware: [apiReferenceSecurity, csrfMiddleware, staleServerFunctionMiddleware],
+  functionMiddleware: [staleDeployClientMiddleware],
 }));
