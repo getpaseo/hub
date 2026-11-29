@@ -28,7 +28,7 @@ import type {
 } from "../db/types.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
-import { durableExecutionId } from "./step-context.js";
+import { durableExecutionId, fallbackEventFromTriggerRun, inputContext } from "./step-context.js";
 
 export interface MemoryWorkflowStoreBacking {
   readonly triggerRuns: Map<string, TriggerRunRecord>;
@@ -813,7 +813,15 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     const attempts = this.listStepsForRun(run.id)
       .filter((step) => step.status !== "pending")
       .map((step) => this.toStepAttemptRecord(step));
-    const event = deserializeEvent(state.event);
+    const event =
+      state.event !== undefined
+        ? deserializeEvent(state.event)
+        : fallbackEventFromTriggerRun({
+            receiptId: run.providerEventReceiptId,
+            triggerContext: run.triggerContext,
+            prompt: run.prompt,
+            createdAt: run.createdAt,
+          });
     const status = mapRunStatusToWorkflow(run.status);
     const updatedAt =
       state.updatedAt !== undefined
@@ -828,7 +836,8 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       ...(state.pausedFromStatus === undefined ? {} : { pausedFromStatus: state.pausedFromStatus }),
       ...(run.subjectKey === null ? {} : { subjectKey: run.subjectKey }),
       subjectData: structuredClone(state.subjectData ?? {}),
-      inputs: toWorkflowJsonObject(run.inputs),
+      inputs:
+        state.event === undefined ? inputContext(run.inputs) : toWorkflowJsonObject(run.inputs),
       ...(event === undefined ? {} : { event }),
       currentState: run.currentState ?? "",
       loopCounts: structuredClone(run.loopCounts ?? {}),

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { NormalizedIntegrationEvent } from "@getpaseo/workflows";
 import type { JsonPrimitive } from "../config/compiler.js";
 import type {
   AcceptedTriggerRunRecord,
@@ -7,6 +8,7 @@ import type {
   WorkflowStepRunRecord,
 } from "../db/types.js";
 import type { Expression, ExpressionContext } from "./expression.js";
+import { toWorkflowJsonObject } from "./json-bridge.js";
 
 export type LegacyExpressionStep = Pick<WorkflowStepRunRecord, "stepId" | "status" | "output">;
 
@@ -62,6 +64,32 @@ export function legacyExpressionContext(
       steps.map((step) => [step.stepId, { status: step.status, output: step.output }]),
     ),
     values,
+  };
+}
+
+/**
+ * Derives a fallback `NormalizedIntegrationEvent` from a legacy `trigger_runs` row
+ * when `state_data.event` was not recorded at acceptance time.
+ */
+export function fallbackEventFromTriggerRun(input: {
+  readonly receiptId: string;
+  readonly triggerContext: unknown;
+  readonly prompt: string;
+  readonly createdAt: Date;
+}): NormalizedIntegrationEvent | undefined {
+  if (input.prompt.length === 0 && !isRecord(input.triggerContext)) {
+    return undefined;
+  }
+  const provider =
+    isRecord(input.triggerContext) && typeof input.triggerContext["provider"] === "string"
+      ? input.triggerContext["provider"]
+      : "legacy";
+  return {
+    id: input.receiptId,
+    type: `${provider}.trigger`,
+    payload: isRecord(input.triggerContext) ? toWorkflowJsonObject(input.triggerContext) : {},
+    prompt: input.prompt,
+    occurredAt: input.createdAt,
   };
 }
 

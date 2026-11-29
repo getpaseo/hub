@@ -26,7 +26,7 @@ import type {
 } from "@getpaseo/workflows";
 import type { DatabaseRuntime, QueryHandle, QueryRow } from "../db/runtime/index.js";
 import type { Locks } from "../db/runtime/locks/index.js";
-import { durableExecutionId } from "./step-context.js";
+import { durableExecutionId, fallbackEventFromTriggerRun, inputContext } from "./step-context.js";
 
 const DEFAULT_RUN_DEADLINE_MS = 24 * 60 * 60_000;
 const VALID_RECEIPT_PROVIDERS = new Set([
@@ -77,6 +77,7 @@ interface TriggerRunRow extends QueryRow {
     | "rejected";
   prompt: string;
   inputs: Record<string, JsonValue> | null;
+  trigger_context: unknown;
   values: unknown;
   failure_reason: string | null;
   created_at: Date;
@@ -1115,6 +1116,15 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
         ? new Date(data.updatedAt)
         : (row.completed_at ?? row.created_at);
     const terminalReason = data.terminalReason ?? row.failure_reason ?? undefined;
+    const event =
+      data.event !== undefined
+        ? deserializeEvent(data.event)
+        : fallbackEventFromTriggerRun({
+            receiptId: row.provider_event_receipt_id,
+            triggerContext: row.trigger_context,
+            prompt: row.prompt,
+            createdAt: row.created_at,
+          });
     return {
       id: row.id,
       workflowId: data.workflowId ?? row.configured_trigger_name,
@@ -1122,8 +1132,8 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       ...(data.pausedFromStatus === undefined ? {} : { pausedFromStatus: data.pausedFromStatus }),
       ...(row.subject_key === null ? {} : { subjectKey: row.subject_key }),
       subjectData: data.subjectData ?? {},
-      inputs: row.inputs ?? {},
-      ...(data.event === undefined ? {} : { event: deserializeEvent(data.event) }),
+      inputs: data.event === undefined ? inputContext(row.inputs) : (row.inputs ?? {}),
+      ...(event === undefined ? {} : { event }),
       currentState: row.current_state ?? "",
       loopCounts: row.loop_counts ?? {},
       attempts,

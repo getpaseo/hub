@@ -747,4 +747,41 @@ states:
       await bundle.runtime.close();
     }
   });
+
+  it("derives event.prompt and scalar inputs from trigger_runs when state_data.event is absent", async () => {
+    const dir = await createTempDir();
+    const bundle = await embeddedDatabaseRuntime(dir);
+    try {
+      await bundle.runtime.migrate();
+      const scope = await seedOrganizationFixture(bundle.runtime);
+      const db = createDatabase(bundle.runtime, bundle.locks);
+      const created = await db.createAcceptedTriggerRun({
+        organizationId: scope.organizationId,
+        projectId: scope.projectId,
+        configurationRevisionId: scope.configurationRevisionId,
+        providerEventReceiptId: scope.defaultReceiptId,
+        configuredTriggerName: "legacy-prompt-guard",
+        prompt: "go",
+        inputs: {
+          env: "staging",
+          retries: 2,
+          dryRun: false,
+        },
+        triggerContext: { provider: "github", deliveryId: "d-1" },
+        outputContext: { provider: "github" },
+        deadlineAt: new Date("2026-11-29T15:00:00.000Z"),
+        stepIds: ["deploy"],
+        createdAt: new Date("2026-11-29T14:00:00.000Z"),
+      });
+
+      const store = db.workflowStore(scope);
+      const snapshot = await store.loadRun(created.run.id);
+      assert.ok(snapshot);
+      assert.equal(snapshot.event?.prompt, "go");
+      assert.deepEqual(snapshot.event?.payload, { provider: "github", deliveryId: "d-1" });
+      assert.deepEqual(snapshot.inputs, { env: "staging", retries: 2, dryRun: false });
+    } finally {
+      await bundle.runtime.close();
+    }
+  });
 });

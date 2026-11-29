@@ -1765,6 +1765,110 @@ describe("durable multi-step workflow engine", () => {
     const execution = await fixture.database.findAgentExecutionByWorkflowStepRunId(steps[0]!.id);
     assert.equal(execution?.launchIntent?.prompt, 'Context: {"ambient":"once"}\nTrigger: run');
   });
+
+  it("evaluates step if conditions against paseo.prompt and paseo.inputs defaults on accepted runs", async () => {
+    const rawConfiguration = {
+      environments: [{ name: "runner", kind: "daemon", daemon: "runner", cwd: "/workspace" }],
+      triggers: [
+        {
+          name: "prompt-guard",
+          on: "manual.run",
+          max_runtime: "1h",
+          inputs: {
+            env: { type: "string", default: "staging" },
+          },
+          steps: [
+            {
+              id: "deploy",
+              if: "${{ paseo.prompt == 'go' && paseo.inputs.env == 'staging' }}",
+              environment: "runner",
+              max_runtime: "10m",
+              idle_timeout: "1m",
+              agent: { provider: "codex" },
+              prompt: [{ text: "Deploy ${{ paseo.prompt }} (${{ paseo.inputs.env }})" }],
+            },
+            {
+              id: "skip_empty",
+              if: "${{ paseo.prompt == '' }}",
+              environment: "runner",
+              max_runtime: "10m",
+              idle_timeout: "1m",
+              agent: { provider: "codex" },
+              prompt: [{ text: "Empty prompt" }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const goFixture = await workflowFixture({ rawConfiguration });
+    const goDispatched: string[] = [];
+    const { handler: goHandler, engine: goEngine } = createDurableWorkflowHandler({
+      database: goFixture.database,
+      entitlements: goFixture.entitlements,
+      providers: [providerMatch(goFixture.configuration, goFixture.revisionId)],
+      dispatchLaunchMachineIntent: async (intent) => {
+        goDispatched.push(intent.prompt);
+        const execution = await goFixture.database.findAgentExecutionByWorkflowStepRunId(
+          intent.workflowStepRunId!,
+        );
+        return { execution };
+      },
+    });
+    await goHandler(goFixture.trigger("go"));
+    await goEngine.processAvailable();
+    assert.deepEqual(goDispatched, ["Deploy go (staging)"]);
+    const goRuns = await goFixture.database.findTriggerRunsByProviderEventReceiptId(
+      goFixture.providerEventReceiptId,
+    );
+    const goRun = goRuns[0]!;
+    const goSteps = await goFixture.database.listWorkflowStepRunsForTriggerRun(goRun.id);
+    assert.equal(goSteps.find((s) => s.stepId === "deploy")?.status, "running");
+
+    // Complete deploy so skip_empty is evaluated next.
+    const deployExec = await goFixture.database.findAgentExecutionByWorkflowStepRunId(
+      goSteps.find((s) => s.stepId === "deploy")!.id,
+    );
+    await goFixture.database.completeWorkflowAgentExecution({
+      executionId: deployExec!.id,
+      executionStatus: "succeeded",
+      stepStatus: "succeeded",
+      result: { outcome: "ok" },
+      stepOutput: { outcome: "ok" },
+      observedAt: new Date(),
+    });
+    await goEngine.processAvailable();
+    const goStepsAfter = await goFixture.database.listWorkflowStepRunsForTriggerRun(goRun.id);
+    assert.equal(goStepsAfter.find((s) => s.stepId === "skip_empty")?.status, "skipped");
+    assert.deepEqual(goDispatched, ["Deploy go (staging)"]);
+
+    // Reverse direction: empty prompt skips deploy and dispatches skip_empty.
+    const emptyFixture = await workflowFixture({ rawConfiguration });
+    const emptyDispatched: string[] = [];
+    const { handler: emptyHandler, engine: emptyEngine } = createDurableWorkflowHandler({
+      database: emptyFixture.database,
+      entitlements: emptyFixture.entitlements,
+      providers: [providerMatch(emptyFixture.configuration, emptyFixture.revisionId)],
+      dispatchLaunchMachineIntent: async (intent) => {
+        emptyDispatched.push(intent.prompt);
+        const execution = await emptyFixture.database.findAgentExecutionByWorkflowStepRunId(
+          intent.workflowStepRunId!,
+        );
+        return { execution };
+      },
+    });
+    await emptyHandler(emptyFixture.trigger(""));
+    await emptyEngine.processAvailable();
+    assert.deepEqual(emptyDispatched, ["Empty prompt"]);
+    const emptyRun = (
+      await emptyFixture.database.findTriggerRunsByProviderEventReceiptId(
+        emptyFixture.providerEventReceiptId,
+      )
+    )[0]!;
+    const emptySteps = await emptyFixture.database.listWorkflowStepRunsForTriggerRun(emptyRun.id);
+    assert.equal(emptySteps.find((s) => s.stepId === "deploy")?.status, "skipped");
+    assert.equal(emptySteps.find((s) => s.stepId === "skip_empty")?.status, "running");
+  });
 });
 
 interface Fixture {

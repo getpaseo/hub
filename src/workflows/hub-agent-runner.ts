@@ -43,6 +43,7 @@ import {
 import { toHubJsonRecord, toHubJsonValue, toWorkflowJsonObject } from "./json-bridge.js";
 import {
   durableExecutionId,
+  inputContext,
   isRecord,
   isRecoverablePreHandoffExecution,
   legacyExpressionContext,
@@ -952,7 +953,7 @@ function resolveIRPath(path: ExprPath, ctx: IRRenderContext): unknown {
     case "paseo":
       return ctx.run.prompt;
     case "inputs":
-      return isRecord(ctx.run.inputs) ? ctx.run.inputs[path.name] : undefined;
+      return inputContext(ctx.run.inputs)[path.name] ?? null;
     case "subject":
     case "event":
     case "gate":
