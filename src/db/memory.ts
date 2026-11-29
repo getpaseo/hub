@@ -1,5 +1,16 @@
 import { randomUUID } from "node:crypto";
+import type {
+  PublishedWorkflowOutput,
+  SuspendedWaitRecord,
+  WorkflowGateRecord,
+} from "@getpaseo/workflows";
 import type { AgentExecutionStatus, MachineStatus } from "./schema.js";
+import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "../workflows/hub-store.js";
+import { MemoryWorkflowStore } from "../workflows/memory-store.js";
+import {
+  extractWorkflowStepOutcome,
+  isTerminalWorkflowStepStatus,
+} from "../workflows/step-context.js";
 import { parseCompiledHubConfig, type JsonValue } from "../config/compiler.js";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { linearConnectionRequiresReauthorization } from "../providers/linear/client.js";
@@ -155,6 +166,8 @@ export function createMemoryDatabase(options: MemoryDatabaseOptions = {}): Datab
   return new MemoryDatabase(options);
 }
 
+const ACTIVE_WORKFLOW_RUN_STATUSES = new Set<string>(["running", "waiting", "paused", "queued"]);
+
 class MemoryDatabase implements Database {
   // This test double has no background work. Scheduling tests use the actual embedded/PG runtime.
   // Activity reads are SQL aggregates; their tests run against Postgres and embedded PGlite.
@@ -179,7 +192,17 @@ class MemoryDatabase implements Database {
     },
     async summarize() {
       return {
-        statuses: { running: 0, succeeded: 0, failed: 0, timed_out: 0, rejected: 0 },
+        statuses: {
+          queued: 0,
+          running: 0,
+          waiting: 0,
+          paused: 0,
+          succeeded: 0,
+          failed: 0,
+          timed_out: 0,
+          cancelled: 0,
+          rejected: 0,
+        },
         triggers: [],
         daemons: [],
       };
@@ -230,6 +253,10 @@ class MemoryDatabase implements Database {
   >();
   private readonly workflowStepRuns = new Map<string, WorkflowStepRunRecord>();
   private readonly workflowWakeups = new Map<string, WorkflowWakeupRecord>();
+  private readonly workflowWaits = new Map<string, SuspendedWaitRecord>();
+  private readonly workflowGates = new Map<string, WorkflowGateRecord>();
+  private readonly workflowOutputs = new Map<string, PublishedWorkflowOutput>();
+  readonly workflows: HubWorkflowStoreContract;
   private readonly attachments = new Map<string, AttachmentRecord>();
   private readonly attachmentIdsBySource = new Map<string, string>();
   private readonly enrollmentTokens = new Map<string, EnrollmentTokenRecord>();
@@ -278,6 +305,28 @@ class MemoryDatabase implements Database {
     for (const connection of options.slackConnections ?? []) {
       this.slackConnections.set(connection.teamId, connection);
     }
+    this.workflows = new MemoryWorkflowStore({
+      triggerRuns: this.triggerRuns,
+      workflowStepRuns: this.workflowStepRuns,
+      workflowWakeups: this.workflowWakeups,
+      workflowWaits: this.workflowWaits,
+      workflowGates: this.workflowGates,
+      workflowOutputs: this.workflowOutputs,
+      ...(options.now === undefined ? {} : { now: options.now }),
+    });
+  }
+
+  workflowStore(scope: HubWorkflowStoreScope): HubWorkflowStoreContract {
+    return new MemoryWorkflowStore({
+      triggerRuns: this.triggerRuns,
+      workflowStepRuns: this.workflowStepRuns,
+      workflowWakeups: this.workflowWakeups,
+      workflowWaits: this.workflowWaits,
+      workflowGates: this.workflowGates,
+      workflowOutputs: this.workflowOutputs,
+      scope,
+      ...(this.options.now === undefined ? {} : { now: this.options.now }),
+    });
   }
 
   private now(): Date {
@@ -330,6 +379,10 @@ class MemoryDatabase implements Database {
       deadlineKind: null,
       failureReason: null,
       reactionState: null,
+      subjectKey: null,
+      currentState: null,
+      loopCounts: {},
+      stateData: {},
       terminalNotificationPendingAt: null,
       terminalNotificationDeliveredAt: null,
       terminalNotificationLeaseExpiresAt: null,
@@ -348,10 +401,14 @@ class MemoryDatabase implements Database {
         id: randomUUID(),
         triggerRunId: run.id,
         stepId,
+        attempt: 1,
         ordinal,
         status: "pending",
+        executionId: null,
         agentExecutionId: null,
+        outcome: null,
         output: null,
+        activeLeases: [],
         failureReason: null,
         deadlineKind: null,
         deadlineAt: null,
@@ -730,14 +787,16 @@ class MemoryDatabase implements Database {
     run: TriggerRunRecord,
     input: WorkflowAgentCompletionInput,
   ): void {
-    if (step.status === "succeeded" || step.status === "failed" || step.status === "timed_out") {
+    if (isTerminalWorkflowStepStatus(step.status)) {
       return;
     }
     if (run.outcome !== "accepted") throw new Error("rejected trigger run has no workflow step");
     const now = this.options.now?.() ?? new Date();
+    const stepOutcome = extractWorkflowStepOutcome(input);
     const updatedStep: WorkflowStepRunRecord = {
       ...step,
       status: input.stepStatus,
+      outcome: stepOutcome ?? step.outcome,
       output: freezeEvidence(input.stepOutput !== undefined ? input.stepOutput : input.result),
       failureReason: input.failureReason ?? null,
       deadlineKind: input.deadlineKind ?? step.deadlineKind,
@@ -836,43 +895,52 @@ class MemoryDatabase implements Database {
     return { execution: updatedExecution, transitioned: true, deadlineKind };
   }
 
+  private failExecutionOnWholeRunTimeout(executionId: string, now: Date): string | undefined {
+    const execution = this.agentExecutions.get(executionId);
+    if (
+      execution === undefined ||
+      (execution.status !== "spawning" && execution.status !== "running")
+    ) {
+      return undefined;
+    }
+    let hubAction: AgentExecutionRecord["hubAction"] = null;
+    if (execution.daemonId !== null) {
+      hubAction = execution.launchIntent?.autoArchive === true ? "archive" : "interrupt";
+    }
+    this.agentExecutions.set(execution.id, {
+      ...execution,
+      status: "failed",
+      completedAt: now,
+      result: { status: "failed", reason: "whole_run_timeout" },
+      idleDeadlineAt: null,
+      hubAction,
+      hubActionCompletedAt: null,
+      hubActionReadyAt: null,
+      hubActionAcknowledgements: emptyHubActionAcknowledgements(),
+    });
+    return execution.id;
+  }
+
   private timeoutWorkflowRun(
     triggerRunId: string,
     now: Date,
   ): WorkflowDeadlineRecovery | undefined {
     const run = this.triggerRuns.get(triggerRunId);
-    if (run === undefined || run.outcome !== "accepted" || run.status !== "running") {
+    if (
+      run === undefined ||
+      run.outcome !== "accepted" ||
+      !ACTIVE_WORKFLOW_RUN_STATUSES.has(run.status)
+    ) {
       return undefined;
     }
     const executionIds: string[] = [];
     for (const step of this.workflowStepRuns.values()) {
       if (step.triggerRunId !== triggerRunId) continue;
       if (step.agentExecutionId !== null) {
-        const execution = this.agentExecutions.get(step.agentExecutionId);
-        if (
-          execution !== undefined &&
-          (execution.status === "spawning" || execution.status === "running")
-        ) {
-          let hubAction: AgentExecutionRecord["hubAction"] = null;
-          if (execution.daemonId !== null) {
-            hubAction = execution.launchIntent?.autoArchive === true ? "archive" : "interrupt";
-          }
-          const updatedExecution: AgentExecutionRecord = {
-            ...execution,
-            status: "failed",
-            completedAt: now,
-            result: { status: "failed", reason: "whole_run_timeout" },
-            idleDeadlineAt: null,
-            hubAction,
-            hubActionCompletedAt: null,
-            hubActionReadyAt: null,
-            hubActionAcknowledgements: emptyHubActionAcknowledgements(),
-          };
-          this.agentExecutions.set(execution.id, updatedExecution);
-          executionIds.push(execution.id);
-        }
+        const failedId = this.failExecutionOnWholeRunTimeout(step.agentExecutionId, now);
+        if (failedId !== undefined) executionIds.push(failedId);
       }
-      if (step.status === "pending" || step.status === "running") {
+      if (step.status === "pending" || step.status === "running" || step.status === "waiting") {
         this.workflowStepRuns.set(step.id, {
           ...step,
           status: "timed_out",
@@ -880,6 +948,12 @@ class MemoryDatabase implements Database {
           deadlineKind: "whole_run",
           completedAt: now,
         });
+        this.workflowWaits.delete(step.id);
+      }
+    }
+    for (const [gateId, gate] of this.workflowGates.entries()) {
+      if (gate.runId === run.id && gate.status === "open") {
+        this.workflowGates.set(gateId, { ...gate, status: "cancelled" });
       }
     }
     const updatedRun: AcceptedTriggerRunRecord = {
@@ -897,7 +971,9 @@ class MemoryDatabase implements Database {
   async recoverWorkflowDeadlines(now: Date): Promise<readonly WorkflowDeadlineRecovery[]> {
     const recoveries: WorkflowDeadlineRecovery[] = [];
     for (const run of this.triggerRuns.values()) {
-      if (run.outcome !== "accepted" || run.status !== "running") continue;
+      if (run.outcome !== "accepted" || !ACTIVE_WORKFLOW_RUN_STATUSES.has(run.status)) {
+        continue;
+      }
       if (run.deadlineAt <= now) {
         const recovery = this.timeoutWorkflowRun(run.id, now);
         if (recovery !== undefined) recoveries.push(recovery);
@@ -905,7 +981,7 @@ class MemoryDatabase implements Database {
       }
       const steps = await this.listWorkflowStepRunsForTriggerRun(run.id);
       for (const step of steps) {
-        if (step.status !== "running") continue;
+        if (step.status !== "running" && step.status !== "waiting") continue;
         const execution =
           step.agentExecutionId === null
             ? undefined
@@ -1048,7 +1124,10 @@ class MemoryDatabase implements Database {
       .filter(
         (run): run is AcceptedTriggerRunRecord =>
           run.outcome === "accepted" &&
-          run.status !== "running" &&
+          (run.status === "succeeded" ||
+            run.status === "failed" ||
+            run.status === "timed_out" ||
+            run.status === "cancelled") &&
           run.terminalNotificationPendingAt !== null &&
           run.terminalNotificationDeliveredAt === null &&
           run.terminalNotificationAbandonedAt === null &&

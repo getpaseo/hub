@@ -73,7 +73,12 @@ export class ScheduleRepository implements ScheduleStore {
                 )
               ).rows[0];
         let runId = schedule.active_run_id;
-        if (active?.status !== "running") {
+        if (
+          active?.status !== "running" &&
+          active?.status !== "waiting" &&
+          active?.status !== "paused" &&
+          active?.status !== "queued"
+        ) {
           runId = await enqueueOccurrence(transaction, schedule, now);
           created++;
         }

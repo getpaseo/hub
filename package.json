@@ -64,6 +64,7 @@
     "@electric-sql/pglite": "^0.5.4",
     "@fontsource-variable/inter": "^5.3.0",
     "@getpaseo/protocol": "^0.9.1",
+    "@getpaseo/workflows": "^0.1.0",
     "@js-temporal/polyfill": "^0.5.1",
     "@lezer/highlight": "^1.2.3",
     "@modelcontextprotocol/server": "2.4.0",

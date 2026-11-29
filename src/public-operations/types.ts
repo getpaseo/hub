@@ -99,7 +99,15 @@ export type DispatchManualRunResult =
       providerEventReceiptId: string;
       triggerRunId: string;
       configuredTriggerName: string;
-      workflowStatus: "running" | "succeeded" | "failed" | "timed_out";
+      workflowStatus:
+        | "queued"
+        | "running"
+        | "waiting"
+        | "paused"
+        | "succeeded"
+        | "failed"
+        | "timed_out"
+        | "cancelled";
     }
   | { status: "project_not_found" }
   | { status: "actor_forbidden" }

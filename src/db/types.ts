@@ -735,7 +735,19 @@ interface TriggerRunEvidence {
 
 export interface AcceptedTriggerRunRecord extends TriggerRunEvidence {
   outcome: "accepted";
-  status: "running" | "succeeded" | "failed" | "timed_out";
+  status:
+    | "queued"
+    | "running"
+    | "waiting"
+    | "paused"
+    | "succeeded"
+    | "failed"
+    | "timed_out"
+    | "cancelled";
+  subjectKey: string | null;
+  currentState: string | null;
+  loopCounts: Readonly<Record<string, number>>;
+  stateData: Readonly<Record<string, unknown>>;
   deadlineAt: Date;
   deadlineKind: WorkflowDeadlineKind | null;
   failureReason: string | null;
@@ -776,8 +788,20 @@ export interface WorkflowStepRunRecord {
   id: string;
   triggerRunId: string;
   stepId: string;
+  attempt: number;
   ordinal: number;
-  status: "pending" | "running" | "succeeded" | "skipped" | "failed" | "timed_out";
+  executionId: string | null;
+  outcome: string | null;
+  activeLeases: readonly import("@getpaseo/workflows").ActiveAuthLease[];
+  status:
+    | "pending"
+    | "running"
+    | "waiting"
+    | "succeeded"
+    | "skipped"
+    | "failed"
+    | "timed_out"
+    | "cancelled";
   agentExecutionId: string | null;
   output: unknown;
   failureReason: string | null;
@@ -1228,6 +1252,10 @@ export interface Database {
   readonly executionAuthority: import("../execution-authority/index.js").ExecutionAuthorityStore;
   readonly webhooks: import("../triggers/webhook/index.js").WebhookStore;
   readonly schedules: import("../triggers/schedule/index.js").ScheduleStore;
+  readonly workflows: import("../workflows/hub-store.js").HubWorkflowStoreContract;
+  workflowStore(
+    scope: import("../workflows/hub-store.js").HubWorkflowStoreScope,
+  ): import("../workflows/hub-store.js").HubWorkflowStoreContract;
   findAgentSessionByKey(
     projectId: string,
     key: string,
