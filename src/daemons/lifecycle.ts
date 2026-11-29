@@ -7,7 +7,8 @@ import {
   hashAgentExecutionCompletionToken,
   verifyAgentExecutionCompletionToken,
 } from "../agent-executions/completion-token.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { durableExecutionId } from "../workflows/step-context.js";
 import type {
   AgentExecutionRecord,
   AgentExecutionHubFinishExecutionStatus,
@@ -248,7 +249,15 @@ export class DaemonDispatchLifecycle {
   }
 
   async notifyWorkflowRunTerminal(run: TriggerRunRecord): Promise<TriggerProviderReactionState> {
-    if (run.outcome !== "accepted" || run.status === "running") return null;
+    if (run.outcome !== "accepted") return null;
+    if (
+      run.status !== "succeeded" &&
+      run.status !== "failed" &&
+      run.status !== "timed_out" &&
+      run.status !== "cancelled"
+    ) {
+      return run.reactionState;
+    }
     const provider = this.findProviderForTriggerContext(run.triggerContext);
     if (provider === undefined) return run.reactionState;
     if (run.status === "succeeded") {
@@ -260,13 +269,17 @@ export class DaemonDispatchLifecycle {
         reactionState: run.reactionState,
       });
     }
+    let fallbackReason = "workflow_failed";
+    if (run.status === "timed_out") {
+      fallbackReason = "workflow_timed_out";
+    } else if (run.status === "cancelled") {
+      fallbackReason = "workflow_cancelled";
+    }
     return notifyAgentExecutionFailed({
       provider,
       triggerContext: run.triggerContext,
       outputContext: run.outputContext,
-      reason:
-        run.failureReason ??
-        (run.status === "timed_out" ? "workflow_timed_out" : "workflow_failed"),
+      reason: run.failureReason ?? fallbackReason,
       reactionState: run.reactionState,
     });
   }
@@ -943,6 +956,23 @@ export class DaemonDispatchLifecycle {
       }
     }
     await this.recoverPendingHubActions();
+  }
+
+  async releaseExecutionAuthority(executionId: string): Promise<void> {
+    const authority = this.options.executionAuthority;
+    if (authority === undefined) return;
+    const release = (id: string) => authority.onExecutionTerminal(id);
+    const execution = await this.options.database.findAgentExecutionById(executionId);
+    if (
+      execution?.agentSessionId !== null &&
+      execution?.agentSessionId !== undefined &&
+      this.options.completionTokenSecret &&
+      this.options.publicBaseUrl
+    ) {
+      await this.sessionOwner().releaseAuthority(execution, release);
+      return;
+    }
+    await release(executionId);
   }
 
   recoverDaemon(daemon: DaemonRecord): Promise<void> {
@@ -1802,28 +1832,7 @@ export class DaemonDispatchLifecycle {
   }
 }
 
-export function durableExecutionId(
-  intent: Pick<
-    LaunchMachineIntent,
-    "triggerRunId" | "configurationRevisionId" | "triggerName" | "workflowStepRunId"
-  >,
-): string {
-  const bytes = createHash("sha256")
-    .update("paseo-durable-execution-v1\0")
-    .update(intent.triggerRunId)
-    .update("\0")
-    .update(intent.configurationRevisionId)
-    .update("\0")
-    .update(intent.triggerName)
-    .update("\0")
-    .update(intent.workflowStepRunId ?? "")
-    .digest()
-    .subarray(0, 16);
-  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
-  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
-  const hex = bytes.toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
+export { durableExecutionId };
 
 async function notifyIndividualExecution(
   provider: TriggerProvider,

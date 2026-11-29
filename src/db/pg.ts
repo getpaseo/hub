@@ -1,5 +1,14 @@
 import { ExecutionAuthorityRepository } from "../execution-authority/index.js";
 import { ActivityRepository } from "../activity/index.js";
+import {
+  HubWorkflowStore,
+  type HubWorkflowStoreContract,
+  type HubWorkflowStoreScope,
+} from "../workflows/hub-store.js";
+import {
+  extractWorkflowStepOutcome,
+  isTerminalWorkflowStepStatus,
+} from "../workflows/step-context.js";
 import { WebhookRepository } from "../triggers/webhook/index.js";
 import { ScheduleRepository } from "../triggers/schedule/index.js";
 import { acceptWorkflowRun } from "./workflow-intake.js";
@@ -143,6 +152,7 @@ class PgDatabase implements Database {
   readonly webhooks;
   readonly schedules;
   readonly executionAuthority;
+  readonly workflows;
   private readonly connections;
   private readonly triggerAcceptance;
 
@@ -154,6 +164,7 @@ class PgDatabase implements Database {
     this.webhooks = new WebhookRepository(this.pool);
     this.schedules = new ScheduleRepository(this.pool);
     this.executionAuthority = new ExecutionAuthorityRepository(this.pool);
+    this.workflows = new HubWorkflowStore({ runtime: this.pool, locks: this.locks });
     this.connections = new ConnectionRepository(this.pool, locks);
     this.triggerAcceptance = new ProviderEventAcceptanceRepository(
       this.pool,
@@ -164,6 +175,10 @@ class PgDatabase implements Database {
 
   acceptGitHubEvent(input: AcceptGitHubEventInput) {
     return this.triggerAcceptance.acceptGitHub(input);
+  }
+
+  workflowStore(scope: HubWorkflowStoreScope): HubWorkflowStoreContract {
+    return new HubWorkflowStore({ runtime: this.pool, locks: this.locks, scope });
   }
 
   acceptDiscordEvent(input: AcceptDiscordEventInput) {
@@ -1016,7 +1031,10 @@ class PgDatabase implements Database {
     try {
       return await this.pool.transaction(async (client) => {
         const stepRows = await client.query<WorkflowStepRunRow>(
-          `select * from workflow_step_runs where trigger_run_id = $1 and step_id = $2 for update`,
+          `select * from workflow_step_runs
+           where trigger_run_id = $1 and step_id = $2
+           order by attempt desc limit 1
+           for update`,
           [triggerRunId, stepId],
         );
         const step = stepRows.rows[0];
@@ -1090,7 +1108,7 @@ class PgDatabase implements Database {
         const stepRows = await client.query<WorkflowStepRunRow>(
           `select * from workflow_step_runs
          where trigger_run_id = $1 and ($2::text is null or step_id = $2)
-         order by ordinal limit 1 for update`,
+         order by case when status in ('pending', 'running') then 0 else 1 end, ordinal desc limit 1 for update`,
           [triggerRunId, stepId ?? null],
         );
         const step = stepRows.rows[0];
@@ -1162,7 +1180,7 @@ class PgDatabase implements Database {
         const selected = await client.query<TriggerRunRow>(
           `select * from trigger_runs
          where outcome = 'accepted'
-           and status <> 'running'
+           and status in ('succeeded', 'failed', 'timed_out', 'cancelled')
            and terminal_notification_pending_at is not null
            and terminal_notification_delivered_at is null
            and terminal_notification_abandoned_at is null
@@ -1268,13 +1286,13 @@ class PgDatabase implements Database {
     const overdueRuns = await query<{ id: string }>(
       this.pool,
       `select runs.id from trigger_runs runs
-       where runs.outcome = 'accepted' and runs.status = 'running'
+       where runs.outcome = 'accepted' and runs.status in ('running', 'waiting', 'paused', 'queued')
          and (
            runs.deadline_at <= $1
            or exists (
              select 1 from workflow_step_runs steps
              left join agent_executions executions on executions.id = steps.agent_execution_id
-             where steps.trigger_run_id = runs.id and steps.status = 'running'
+             where steps.trigger_run_id = runs.id and steps.status in ('running', 'waiting')
                and (executions.id is null or executions.status not in ('succeeded', 'failed'))
                and (
                  coalesce(executions.deadline_at, steps.deadline_at) <= $1
@@ -1300,7 +1318,7 @@ class PgDatabase implements Database {
       return await this.pool.transaction(async (client) => {
         const runs = await client.query<TriggerRunRow>(
           `select * from trigger_runs
-           where id = $1 and outcome = 'accepted' and status = 'running'
+           where id = $1 and outcome = 'accepted' and status in ('running', 'waiting', 'paused', 'queued')
            for update skip locked`,
           [triggerRunId],
         );
@@ -4529,6 +4547,10 @@ interface TriggerRunRow extends QueryRow {
   deadline_kind: WorkflowDeadlineKind | null;
   failure_reason: string | null;
   reaction_state: JsonValue | null;
+  subject_key: string | null;
+  current_state: string | null;
+  loop_counts: Record<string, number> | null;
+  state_data: Record<string, JsonValue> | null;
   terminal_notification_pending_at: Date | null;
   terminal_notification_delivered_at: Date | null;
   terminal_notification_lease_expires_at: Date | null;
@@ -4572,10 +4594,14 @@ interface WorkflowStepRunRow extends QueryRow {
   id: string;
   trigger_run_id: string;
   step_id: string;
+  attempt: number;
   ordinal: number;
   status: WorkflowStepRunRecord["status"];
+  execution_id: string | null;
   agent_execution_id: string | null;
+  outcome: string | null;
   output: unknown;
+  active_leases: import("@getpaseo/workflows").ActiveAuthLease[] | null;
   failure_reason: string | null;
   deadline_kind: WorkflowDeadlineKind | null;
   deadline_at: Date | null;
@@ -4633,6 +4659,10 @@ function toTriggerRunRecord(row: TriggerRunRow): TriggerRunRecord {
     deadlineKind: row.deadline_kind,
     failureReason: row.failure_reason,
     reactionState: row.reaction_state,
+    subjectKey: row.subject_key ?? null,
+    currentState: row.current_state ?? null,
+    loopCounts: row.loop_counts ?? {},
+    stateData: row.state_data ?? {},
     terminalNotificationPendingAt: row.terminal_notification_pending_at,
     terminalNotificationDeliveredAt: row.terminal_notification_delivered_at,
     terminalNotificationLeaseExpiresAt: row.terminal_notification_lease_expires_at,
@@ -4649,10 +4679,14 @@ function toWorkflowStepRunRecord(row: WorkflowStepRunRow): WorkflowStepRunRecord
     id: row.id,
     triggerRunId: row.trigger_run_id,
     stepId: row.step_id,
+    attempt: row.attempt ?? 1,
     ordinal: row.ordinal,
     status: row.status,
+    executionId: row.execution_id ?? null,
     agentExecutionId: row.agent_execution_id,
+    outcome: row.outcome ?? null,
     output: row.output,
+    activeLeases: Array.isArray(row.active_leases) ? row.active_leases : [],
     failureReason: row.failure_reason,
     deadlineKind: row.deadline_kind,
     deadlineAt: row.deadline_at,
@@ -5347,8 +5381,13 @@ async function timeoutWorkflowRunOnClient(
     `update workflow_step_runs
      set status = 'timed_out', failure_reason = 'whole_run_timeout',
          deadline_kind = 'whole_run', completed_at = $2
-     where trigger_run_id = $1 and status in ('pending', 'running')`,
+     where trigger_run_id = $1 and status in ('pending', 'running', 'waiting')`,
     [run.id, observedAt],
+  );
+  await client.query(`delete from workflow_waits where trigger_run_id = $1`, [run.id]);
+  await client.query(
+    `update workflow_gates set status = 'cancelled' where trigger_run_id = $1 and status = 'open'`,
+    [run.id],
   );
   await client.query(
     `update trigger_runs
@@ -5356,7 +5395,7 @@ async function timeoutWorkflowRunOnClient(
          failure_reason = 'whole_run_timeout', completed_at = $2,
          terminal_notification_pending_at = coalesce(terminal_notification_pending_at, $2),
          terminal_notification_lease_expires_at = null
-     where id = $1 and status = 'running'`,
+     where id = $1 and status in ('running', 'waiting', 'paused', 'queued')`,
     [run.id, observedAt],
   );
   await client.query(`delete from workflow_wakeups where trigger_run_id = $1`, [run.id]);
@@ -5420,10 +5459,15 @@ async function finishWorkflowStepAndRun(
   if (isTerminalWorkflowStepStatus(step.status)) return;
 
   const completedAt = input.observedAt ?? new Date();
+  const outcome = extractWorkflowStepOutcome(input);
   await client.query(
     `update workflow_step_runs
-     set status = $2, output = $3, failure_reason = $4,
-         deadline_kind = coalesce($6, deadline_kind), completed_at = $5
+     set status = $2,
+         outcome = coalesce($7, outcome),
+         output = $3,
+         failure_reason = $4,
+         deadline_kind = coalesce($6, deadline_kind),
+         completed_at = $5
      where id = $1`,
     [
       step.id,
@@ -5432,6 +5476,7 @@ async function finishWorkflowStepAndRun(
       input.failureReason ?? null,
       completedAt,
       input.deadlineKind ?? null,
+      outcome,
     ],
   );
   if (input.stepStatus === "succeeded") {
@@ -5498,10 +5543,6 @@ async function wakeWorkflowRun(
          lease_expires_at = null, waiting_for_daemon_id = null`,
     [triggerRunId, availableAt],
   );
-}
-
-function isTerminalWorkflowStepStatus(status: WorkflowStepRunRow["status"]): boolean {
-  return status === "succeeded" || status === "failed" || status === "timed_out";
 }
 
 interface GitHubConfigurationTargetRow extends GitHubRepositoryRow {

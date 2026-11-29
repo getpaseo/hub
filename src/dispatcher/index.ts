@@ -15,6 +15,7 @@ export interface DispatcherOptions {
   /** Required end to end so the executions meter can never be silently skipped. */
   entitlements: EntitlementsService | null;
   providers?: readonly TriggerProvider[];
+  executionAuthority?: import("../execution-authority/index.js").ExecutionAuthority;
   dispatchLaunchMachineIntent?: (intent: LaunchMachineIntent) => Promise<unknown>;
   dispatchableDaemonIds?: DurableWorkflowEngineOptions["dispatchableDaemonIds"];
   validateLaunchMachineIntent?: DurableWorkflowEngineOptions["validateLaunchMachineIntent"];
@@ -23,6 +24,8 @@ export interface DispatcherOptions {
   workerIntervalMs?: number;
   now?: () => Date;
   onWorkflowDeadlineExceeded?: DurableWorkflowEngineOptions["onWorkflowDeadlineExceeded"];
+  onCancelExecution?: DurableWorkflowEngineOptions["onCancelExecution"];
+  onReleaseAuthority?: DurableWorkflowEngineOptions["onReleaseAuthority"];
   onWorkflowRunAccepted?: DurableWorkflowEngineOptions["onWorkflowRunAccepted"];
   onWorkflowRunStarted?: DurableWorkflowEngineOptions["onWorkflowRunStarted"];
   onWorkflowRunTerminal?: DurableWorkflowEngineOptions["onWorkflowRunTerminal"];
@@ -45,6 +48,9 @@ export function createDispatcherWithEngine(options: DispatcherOptions): {
     database: options.database,
     entitlements: options.entitlements,
     ...(options.providers === undefined ? {} : { providers: options.providers }),
+    ...(options.executionAuthority === undefined
+      ? {}
+      : { executionAuthority: options.executionAuthority }),
     ...(options.dispatchLaunchMachineIntent === undefined
       ? {}
       : { dispatchLaunchMachineIntent: options.dispatchLaunchMachineIntent }),
@@ -62,6 +68,12 @@ export function createDispatcherWithEngine(options: DispatcherOptions): {
     ...(options.onWorkflowDeadlineExceeded === undefined
       ? {}
       : { onWorkflowDeadlineExceeded: options.onWorkflowDeadlineExceeded }),
+    ...(options.onCancelExecution === undefined
+      ? {}
+      : { onCancelExecution: options.onCancelExecution }),
+    ...(options.onReleaseAuthority === undefined
+      ? {}
+      : { onReleaseAuthority: options.onReleaseAuthority }),
     ...(options.onWorkflowRunAccepted === undefined
       ? {}
       : { onWorkflowRunAccepted: options.onWorkflowRunAccepted }),

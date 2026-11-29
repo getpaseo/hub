@@ -44,7 +44,7 @@ const UNMATCHED_PREDICATE = `receipts.dropped_reason in ('no_project_route', 'no
  * Rank by how much a run asks of the reader, so the default descending sort puts busy runs first,
  * then the ways a run can end badly, then the runs that need nothing.
  */
-const STATUS_ORDER = `array_position(array['succeeded', 'rejected', 'timed_out', 'failed', 'running']::text[], runs.status)`;
+const STATUS_ORDER = `array_position(array['succeeded', 'rejected', 'timed_out', 'failed', 'cancelled', 'paused', 'waiting', 'running', 'queued']::text[], runs.status)`;
 
 const RUN_DURATION_MS = `(extract(epoch from (coalesce(runs.completed_at, $NOW) - runs.created_at)) * 1000)::bigint`;
 
@@ -423,10 +423,14 @@ export class ActivityRepository implements ActivityStore {
     const count = (status: RunStatus) => counts.get(status) ?? 0;
     return {
       statuses: {
+        queued: count("queued"),
         running: count("running"),
+        waiting: count("waiting"),
+        paused: count("paused"),
         succeeded: count("succeeded"),
         failed: count("failed"),
         timed_out: count("timed_out"),
+        cancelled: count("cancelled"),
         rejected: count("rejected"),
       },
       triggers: triggers.rows.map((row) => ({

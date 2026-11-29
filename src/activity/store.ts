@@ -155,7 +155,15 @@ export interface ActivityStep {
   id: string;
   stepId: string;
   ordinal: number;
-  status: "pending" | "running" | "succeeded" | "skipped" | "failed" | "timed_out";
+  status:
+    | "pending"
+    | "running"
+    | "waiting"
+    | "succeeded"
+    | "skipped"
+    | "failed"
+    | "timed_out"
+    | "cancelled";
   failureReason: string | null;
   startedAt: Date | null;
   completedAt: Date | null;

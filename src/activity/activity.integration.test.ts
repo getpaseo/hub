@@ -153,7 +153,17 @@ describe("activity store", () => {
         // The overview counts every run in its window, in the terms the list filters by.
         const day = await activity.summarize(ORG, new Date(NOW.getTime() - 86_400_000), 8);
         expect(day).toEqual({
-          statuses: { running: 20, succeeded: 20, failed: 20, timed_out: 0, rejected: 0 },
+          statuses: {
+            queued: 0,
+            running: 20,
+            waiting: 0,
+            paused: 0,
+            succeeded: 20,
+            failed: 20,
+            timed_out: 0,
+            cancelled: 0,
+            rejected: 0,
+          },
           triggers: [
             {
               id: DEPLOY,
@@ -279,6 +289,53 @@ describe("activity store", () => {
         const partial = await unmatchedPage(42);
         expect(partial).toMatchObject({ total: 1_026, totalCapped: false, hasNext: false });
         expect(partial.rows).toHaveLength(1);
+
+        // Slice 2 workflow lifecycle statuses appear cleanly in Activity summaries & filters.
+        const triageMeta = await runtime.query<{
+          project_id: string;
+          configuration_revision_id: string;
+        }>(`select project_id, configuration_revision_id from trigger_runs where id = $1`, [
+          TRIAGE_RUN,
+        ]);
+        const projectId = triageMeta.rows[0]!.project_id;
+        const revisionId = triageMeta.rows[0]!.configuration_revision_id;
+        for (const [idx, status] of ["queued", "waiting", "paused", "cancelled"].entries()) {
+          const receiptId = `00000000-0000-4000-8000-00000000200${String(idx)}`;
+          const runId = `00000000-0000-4000-8000-00000000100${String(idx)}`;
+          await runtime.query(
+            `insert into provider_event_receipts
+               (id, organization_id, provider, delivery_id, source, payload, received_at)
+             values ($1, $2, 'manual', $3, 'manual.run', '{}', $4)`,
+            [receiptId, ORG, `slice2-status-${status}`, NOW],
+          );
+          await runtime.query(
+            `insert into trigger_runs
+               (id, organization_id, project_id, configuration_revision_id, provider_event_receipt_id,
+                configured_trigger_name, outcome, status, prompt, inputs, values, trigger_context, output_context, deadline_at, created_at)
+             values ($1, $2, $3, $4, $5, 'triage', 'accepted', $6, 'p', '{}', '{}', '{}', '{}', $7, $7)`,
+            [runId, ORG, projectId, revisionId, receiptId, status, NOW],
+          );
+          await runtime.query(
+            `insert into workflow_step_runs
+               (trigger_run_id, step_id, ordinal, status)
+             values ($1, 'wait', 0, $2)`,
+            [runId, status === "waiting" ? "waiting" : "pending"],
+          );
+        }
+        const withSlice2Statuses = await activity.summarize(
+          ORG,
+          new Date(NOW.getTime() - 86_400_000),
+          8,
+        );
+        expect(withSlice2Statuses.statuses).toMatchObject({
+          queued: 1,
+          waiting: 1,
+          paused: 1,
+          cancelled: 1,
+        });
+        const waitingRuns = await activity.listRuns(ORG, query({ status: "waiting" }), NOW);
+        expect(waitingRuns.total).toBe(1);
+        expect(waitingRuns.rows[0]?.status).toBe("waiting");
       } finally {
         await runtime.close();
         await rm(directory, { recursive: true, force: true });

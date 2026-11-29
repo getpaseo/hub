@@ -304,7 +304,16 @@ export const DispatchedManualRunSchema = z
     providerEventReceiptId: z.string().uuid(),
     triggerRunId: z.string().uuid(),
     configuredTriggerName: z.string(),
-    workflowStatus: z.enum(["running", "succeeded", "failed", "timed_out"]),
+    workflowStatus: z.enum([
+      "queued",
+      "running",
+      "waiting",
+      "paused",
+      "succeeded",
+      "failed",
+      "timed_out",
+      "cancelled",
+    ]),
   })
   .strict()
   .openapi("DispatchedManualRun", {
