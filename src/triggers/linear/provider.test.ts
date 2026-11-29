@@ -1336,6 +1336,61 @@ describe("Linear trigger provider", () => {
     );
   });
 
+  it("does not close a newer Agent Session turn when an older Stop arrives late", async () => {
+    const database = createMemoryDatabase();
+    const { project, store } = await createActiveProjectConfiguration(
+      database,
+      agentSessionConfiguration(),
+      { organizationId: "hub-org" },
+    );
+    const client = new RecordingHistoryClient({ complete: true, comments: [] });
+    const provider = createLinearTriggerProvider({
+      configurationStoreForProject: () => store,
+      client,
+      database,
+      executions: { stopActive: async () => ({ stopped: 0 }) },
+    });
+    const engine = new DurableWorkflowEngine({
+      database,
+      entitlements: null,
+      providers: [provider],
+    });
+    const later = await persistLinearEvent(
+      database,
+      project.id,
+      "linear.agent_session",
+      "newer-turn-before-old-stop",
+      agentSessionEvent({
+        occurredAt: "2026-01-02T00:02:00.000Z",
+        agentActivity: {
+          id: "newer-activity",
+          type: "prompt",
+          body: "Please keep going",
+          createdAt: "2026-01-02T00:02:00.000Z",
+        },
+        prompt: "Please keep going",
+        parserMessage: "Please keep going",
+      }),
+    );
+    await engine.enqueue(later);
+    const stop = await persistLinearEvent(
+      database,
+      project.id,
+      "linear.agent_session",
+      "older-stop-after-newer-turn",
+      stopSignalEvent(),
+    );
+
+    await engine.enqueue(stop);
+
+    assert.deepEqual(client.createdActivities, []);
+    assert.equal(
+      (await database.findTriggerRunsByProviderEventReceiptId(later.providerEventReceiptId))[0]
+        ?.status,
+      "running",
+    );
+  });
+
   it("stops an active session after the current revision removes its session trigger", async () => {
     const { project, revision, store } = await activeConfiguration(linearCommentConfiguration());
     const client = new RecordingHistoryClient({ complete: true, comments: [] });
@@ -1486,6 +1541,77 @@ describe("Linear trigger provider", () => {
     assert.equal(
       (await database.findProviderEventReceiptById(replay.receiptId))?.droppedReason,
       null,
+    );
+  });
+
+  it("retains every session route after one sibling rejects the shared receipt", async () => {
+    const database = createMemoryDatabase();
+    const fixtures = await Promise.all(
+      ["linear-anchor-first", "linear-anchor-second"].map((projectSlug) =>
+        createActiveProjectConfiguration(database, agentSessionConfiguration(), {
+          organizationId: "hub-org",
+          projectSlug,
+        }),
+      ),
+    );
+    const connection: LinearConnectionRecord = {
+      id: "00000000-0000-4000-8000-000000000012",
+      organizationId: "hub-org",
+      slug: "linear",
+      providerApplicationId: "linear-app",
+      linearOrganizationId: "linear-org",
+      linearOrganizationName: "Linear",
+      appUserId: "linear-app-user",
+      accessToken: "access-token",
+      refreshToken: "refresh-token",
+      accessTokenExpiresAt: null,
+      scopes: ["read", "write", "app:assignable", "app:mentionable"],
+    };
+    let connected = true;
+    database.findLinearConnection = async (linearOrganizationId) =>
+      connected && linearOrganizationId === connection.linearOrganizationId
+        ? connection
+        : undefined;
+    for (const { project, revision } of fixtures) {
+      await database.activateProjectConfigurationRevision(project.id, revision.id, [
+        {
+          provider: "linear",
+          connectionId: connection.id,
+          resourceId: "linear-project",
+          triggerName: "agent-session",
+        },
+      ]);
+    }
+    const started = await database.acceptLinearEvent({
+      linearOrganizationId: connection.linearOrganizationId,
+      projectId: "linear-project",
+      deliveryId: "multi-route-session-with-rejected-sibling",
+      source: "linear.agent_session",
+      payload: agentSessionEvent({ occurredAt: "2026-01-02T00:00:00.000Z" }),
+      receivedAt: new Date("2026-01-02T00:00:00.000Z"),
+    });
+    assert.equal(started.status, "accepted");
+    if (started.status !== "accepted") throw new Error("expected accepted session event");
+    await database.markProviderEventDropped(started.receiptId, "trigger_filters_rejected");
+    connected = false;
+    for (const { project, revision } of fixtures) {
+      await database.activateProjectConfigurationRevision(project.id, revision.id, []);
+    }
+
+    const stopped = await database.acceptLinearEvent({
+      linearOrganizationId: connection.linearOrganizationId,
+      projectId: "linear-project",
+      deliveryId: "stop-after-sibling-rejection",
+      source: "linear.agent_session",
+      payload: stopSignalEvent(),
+      receivedAt: new Date("2026-01-02T00:01:00.000Z"),
+    });
+
+    assert.equal(stopped.status, "accepted");
+    if (stopped.status !== "accepted") throw new Error("expected accepted Stop");
+    assert.deepEqual(
+      stopped.events.map(({ projectId }) => projectId).sort(),
+      fixtures.map(({ project }) => project.id).sort(),
     );
   });
 

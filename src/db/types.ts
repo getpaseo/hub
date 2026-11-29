@@ -571,7 +571,9 @@ export type LinearConnectionRefreshOperation<T> = (
 export interface LinearAgentSessionStopConfirmationInput {
   organizationId: string;
   providerEventReceiptId: string;
+  linearOrganizationId: string;
   agentSessionId: string;
+  eventOccurredAt: Date;
 }
 
 export type DisconnectConnectionResult =

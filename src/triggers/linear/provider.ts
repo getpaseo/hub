@@ -736,7 +736,9 @@ async function stopLinearAgentSession(
             {
               organizationId: trigger.organizationId,
               providerEventReceiptId: trigger.providerEventReceiptId,
+              linearOrganizationId: event.organizationId,
               agentSessionId,
+              eventOccurredAt: new Date(event.occurredAt),
             },
             confirm,
           )

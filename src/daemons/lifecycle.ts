@@ -1275,6 +1275,28 @@ export class DaemonDispatchLifecycle {
         return failed.run;
       }),
     );
+    // The regular terminal path logs a failed daemon control and leaves its durable Hub action
+    // pending. A repeated provider Stop no longer sees that terminal execution in the active
+    // scans above, so redrive matching pending actions here and propagate a live RPC failure.
+    // This keeps the provider delivery retryable instead of acknowledging while the agent runs.
+    const pendingHubActions = (
+      await Promise.all(
+        (
+          await this.options.database.findPendingHubActions()
+        )
+          .filter((execution) => execution.projectId === input.projectId)
+          .map(async (execution) =>
+            input.matches({
+              outputContext: execution.outputContext,
+              triggerContext: execution.triggerContext,
+              triggerRunId: await this.triggerRunIdOf(execution),
+            })
+              ? execution
+              : undefined,
+          ),
+      )
+    ).filter((execution) => execution !== undefined);
+    await Promise.all(pendingHubActions.map((execution) => this.reconcileHubAction(execution)));
     return {
       executions: stopped.filter((execution) => execution !== undefined),
       runs: failedRuns.filter((run) => run !== undefined),

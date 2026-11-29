@@ -487,6 +487,13 @@ class MemoryDatabase implements Database {
       ) {
         throw new Error("Linear stop confirmation receipt mismatch");
       }
+      if (
+        Array.from(this.providerEventReceipts.values()).some((candidate) =>
+          isLaterLinearAgentSessionTurn(candidate, receipt, input),
+        )
+      ) {
+        return false;
+      }
       const existing = this.linearStopConfirmations.get(input.providerEventReceiptId);
       if (existing?.status === "confirmed") return false;
       if (
@@ -3798,7 +3805,6 @@ class MemoryDatabase implements Database {
               candidate.organizationId === organizationId &&
               candidate.provider === "linear" &&
               candidate.source === "linear.agent_session" &&
-              candidate.droppedReason === null &&
               candidate.receivedAt.getTime() <= input.receivedAt.getTime() &&
               isRecord(candidate.payload) &&
               candidate.payload["organizationId"] === input.linearOrganizationId &&
@@ -3873,7 +3879,6 @@ class MemoryDatabase implements Database {
           receipt.provider === "linear" &&
           receipt.connectionId !== null &&
           receipt.source === "linear.agent_session" &&
-          receipt.droppedReason === null &&
           receipt.acceptedRoutes !== null &&
           receipt.receivedAt.getTime() <= input.receivedAt.getTime() &&
           isRecord(receipt.payload) &&
@@ -3977,6 +3982,29 @@ function matchesLinearSessionOutput(
     outputContext["linearOrganizationId"] === linearOrganizationId &&
     outputContext["agentSessionId"] === agentSessionId
   );
+}
+
+function isLaterLinearAgentSessionTurn(
+  candidate: ProviderEventReceiptRecord,
+  stopped: ProviderEventReceiptRecord,
+  input: LinearAgentSessionStopConfirmationInput,
+): boolean {
+  if (
+    candidate.organizationId !== input.organizationId ||
+    candidate.provider !== stopped.provider ||
+    candidate.source !== "linear.agent_session" ||
+    candidate.acceptedRoutes === null ||
+    !isRecord(candidate.payload) ||
+    candidate.payload["organizationId"] !== input.linearOrganizationId ||
+    linearAgentSessionId(candidate) !== input.agentSessionId ||
+    isLinearAgentSessionStop(candidate)
+  ) {
+    return false;
+  }
+  const occurredAt = candidate.payload["occurredAt"];
+  if (typeof occurredAt !== "string") return false;
+  const candidateTime = Date.parse(occurredAt);
+  return Number.isFinite(candidateTime) && candidateTime > input.eventOccurredAt.getTime();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

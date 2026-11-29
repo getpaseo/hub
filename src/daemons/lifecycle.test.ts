@@ -728,6 +728,51 @@ describe("durable Hub action acknowledgement state", () => {
     await lifecycle.stop();
   });
 
+  it("redrives a failed daemon control when a Stop delivery is retried", async () => {
+    const database = createMemoryDatabase();
+    const connection = new AcknowledgementConnection();
+    connection.controlFailures = 2;
+    const lifecycle = createLifecycle(database, connection);
+    const execution = await database.insertAgentExecution({
+      id: "00000000-0000-4000-8000-0000000000e4",
+      organizationId: "org-stop-retry",
+      projectId: "project-stop-retry",
+      machineId: null,
+      daemonId: DAEMON_ID,
+      triggerContext: { provider: "test" },
+      outputContext: { provider: "linear", agentSessionId: "session-retry" },
+      configurationRevisionId: "revision-stop-retry",
+    });
+    await attachTestAgentSession(database, execution.id, {
+      id: "hub-session-stop-retry",
+      organizationId: execution.organizationId,
+      projectId: execution.projectId,
+    });
+    await database.attachAgentToExecution(execution.id, DAEMON_ID, AGENT_ID);
+    await database.transitionAgentExecution(execution.id, "running");
+    const stop = () =>
+      lifecycle.stopAgentExecutions({
+        projectId: execution.projectId,
+        reason: "stopped_by_user",
+        matches: (work) => agentSessionIdOf(work.outputContext) === "session-retry",
+      });
+
+    await assert.rejects(stop(), /daemon control unavailable/);
+    const failed = await database.findAgentExecutionById(execution.id);
+    assert.equal(failed?.status, "failed");
+    assert.equal(failed?.hubAction, "interrupt");
+    assert.equal(failed?.hubActionCompletedAt, null);
+    assert.deepEqual(connection.actions, []);
+
+    assert.deepEqual(await stop(), { executions: [], runs: [] });
+    assert.deepEqual(connection.actions, ["interrupt"]);
+    assert.notEqual(
+      (await database.findAgentExecutionById(execution.id))?.hubActionCompletedAt,
+      null,
+    );
+    await lifecycle.stop();
+  });
+
   it("stops a workflow execution created after the pending-work scan", async () => {
     const database = createMemoryDatabase();
     const connection = new AcknowledgementConnection();
@@ -1661,6 +1706,7 @@ function createLifecycle(
 }
 
 class AcknowledgementConnection implements DaemonConnection {
+  controlFailures = 0;
   readonly agents: AgentConnection = {
     create: async () => {
       throw new Error("not used");
@@ -1675,6 +1721,10 @@ class AcknowledgementConnection implements DaemonConnection {
       throw new Error("not used");
     },
     control: async (_agentId, _workspaceId, action) => {
+      if (this.controlFailures > 0) {
+        this.controlFailures -= 1;
+        throw new Error("daemon control unavailable");
+      }
       this.actions.push(action);
     },
     watch: async (_agentId, listener) =>

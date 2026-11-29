@@ -630,30 +630,70 @@ class PgDatabase implements Database {
     try {
       const claim = await query(
         this.pool,
-        `update provider_event_receipts
+        `update provider_event_receipts as stopped
          set linear_stop_confirmation_status = 'pending',
              linear_stop_confirmation_claim_id = $4,
              linear_stop_confirmation_lease_expires_at = clock_timestamp() + interval '5 minutes'
-         where id = $1 and organization_id = $2
-           and source = 'linear.agent_session'
-           and payload -> 'agentSession' ->> 'id' = $3
-           and linear_stop_confirmation_status is distinct from 'confirmed'
-           and (linear_stop_confirmation_claim_id is null
-             or linear_stop_confirmation_lease_expires_at <= clock_timestamp())
-         returning id`,
-        [input.providerEventReceiptId, input.organizationId, input.agentSessionId, claimId],
+         where stopped.id = $1 and stopped.organization_id = $2
+           and stopped.source = 'linear.agent_session'
+           and stopped.payload -> 'agentSession' ->> 'id' = $3
+           and stopped.linear_stop_confirmation_status is distinct from 'confirmed'
+           and (stopped.linear_stop_confirmation_claim_id is null
+             or stopped.linear_stop_confirmation_lease_expires_at <= clock_timestamp())
+           and not exists (
+             select 1
+             from provider_event_receipts newer
+             where newer.organization_id = stopped.organization_id
+               and newer.provider = stopped.provider
+               and newer.source = 'linear.agent_session'
+               and newer.accepted_routes is not null
+               and newer.payload ->> 'type' = 'agent_session'
+               and newer.payload ->> 'organizationId' = $5
+               and newer.payload -> 'agentSession' ->> 'id' = $3
+               and newer.payload ->> 'occurredAt' > $6
+               and newer.payload -> 'agentActivity' ->> 'signal' is distinct from 'stop'
+           )
+         returning stopped.id`,
+        [
+          input.providerEventReceiptId,
+          input.organizationId,
+          input.agentSessionId,
+          claimId,
+          input.linearOrganizationId,
+          input.eventOccurredAt.toISOString(),
+        ],
       );
       claimed = claim.rowCount !== 0;
       if (!claimed) {
-        const state = await query<{ status: string | null }>(
+        const state = await query<{ status: string | null; newerTurn: boolean }>(
           this.pool,
-          `select linear_stop_confirmation_status as status
-           from provider_event_receipts
-           where id = $1 and organization_id = $2
-             and source = 'linear.agent_session'
-             and payload -> 'agentSession' ->> 'id' = $3`,
-          [input.providerEventReceiptId, input.organizationId, input.agentSessionId],
+          `select stopped.linear_stop_confirmation_status as status,
+             exists (
+               select 1
+               from provider_event_receipts newer
+               where newer.organization_id = stopped.organization_id
+                 and newer.provider = stopped.provider
+                 and newer.source = 'linear.agent_session'
+                 and newer.accepted_routes is not null
+                 and newer.payload ->> 'type' = 'agent_session'
+                 and newer.payload ->> 'organizationId' = $4
+                 and newer.payload -> 'agentSession' ->> 'id' = $3
+                 and newer.payload ->> 'occurredAt' > $5
+                 and newer.payload -> 'agentActivity' ->> 'signal' is distinct from 'stop'
+             ) as "newerTurn"
+           from provider_event_receipts stopped
+           where stopped.id = $1 and stopped.organization_id = $2
+             and stopped.source = 'linear.agent_session'
+             and stopped.payload -> 'agentSession' ->> 'id' = $3`,
+          [
+            input.providerEventReceiptId,
+            input.organizationId,
+            input.agentSessionId,
+            input.linearOrganizationId,
+            input.eventOccurredAt.toISOString(),
+          ],
         );
+        if (state.rows[0]?.newerTurn === true) return false;
         const status = state.rows[0]?.status;
         if (status === "confirmed") return false;
         if (status === "pending") {

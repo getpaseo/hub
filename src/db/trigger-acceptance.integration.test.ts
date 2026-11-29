@@ -323,6 +323,8 @@ describe("trigger acceptance persistence", () => {
       organizationId,
       providerEventReceiptId: stopReceipt,
       agentSessionId: "session-1",
+      linearOrganizationId: "linear-control-workspace",
+      eventOccurredAt: new Date("2026-01-04"),
     };
     await assert.rejects(
       database.confirmLinearAgentSessionStop(confirmationInput, async () => {
@@ -344,6 +346,37 @@ describe("trigger acceptance persistence", () => {
       false,
     );
     assert.equal(confirmationAttempts, 2);
+    const oldStopReceipt = await receipt(
+      "linear-control-old-stop-confirmation",
+      new Date("2026-01-06"),
+      {
+        ...sessionPayload("session-2"),
+        occurredAt: "2026-01-06T00:00:00.000Z",
+        agentActivity: { signal: "stop" },
+      },
+    );
+    await receipt("linear-control-newer-turn", new Date("2026-01-07"), {
+      ...sessionPayload("session-2"),
+      occurredAt: "2026-01-07T00:00:00.000Z",
+      agentActivity: { type: "prompt" },
+    });
+    let staleConfirmationAttempts = 0;
+    assert.equal(
+      await database.confirmLinearAgentSessionStop(
+        {
+          organizationId,
+          providerEventReceiptId: oldStopReceipt,
+          agentSessionId: "session-2",
+          linearOrganizationId: "linear-stop-workspace",
+          eventOccurredAt: new Date("2026-01-06"),
+        },
+        async () => {
+          staleConfirmationAttempts += 1;
+        },
+      ),
+      false,
+    );
+    assert.equal(staleConfirmationAttempts, 0);
     const stopped = await database.createAcceptedLinearTriggerRun({
       ...runInput(oldSessionReceipt, "old-session"),
       linearTrigger: {
@@ -598,6 +631,7 @@ describe("trigger acceptance persistence", () => {
       outputContext: { provider: "linear" },
       rejection: { code: "missing_required", inputName: "priority" },
     });
+    await database.markProviderEventDropped(delayed.receiptId, "trigger_filters_rejected");
     await database.createAcceptedLinearTriggerRun({
       organizationId,
       projectId,

@@ -539,7 +539,6 @@ async function findLinearStopConnection(
       and(
         eq(schema.providerEventReceipts.provider, "linear"),
         eq(schema.providerEventReceipts.source, "linear.agent_session"),
-        isNull(schema.providerEventReceipts.droppedReason),
         isNotNull(schema.providerEventReceipts.connectionId),
         isNotNull(schema.providerEventReceipts.acceptedRoutes),
         lte(schema.providerEventReceipts.receivedAt, stoppedAt),
@@ -595,7 +594,6 @@ async function findLinearStopRoutes(
         eq(schema.providerEventReceipts.organizationId, organizationId),
         eq(schema.providerEventReceipts.provider, "linear"),
         eq(schema.providerEventReceipts.source, "linear.agent_session"),
-        isNull(schema.providerEventReceipts.droppedReason),
         isNotNull(schema.providerEventReceipts.acceptedRoutes),
         lte(schema.providerEventReceipts.receivedAt, stoppedAt),
         sql`${schema.providerEventReceipts.payload} ->> 'type' = 'agent_session'`,
