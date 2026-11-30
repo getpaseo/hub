@@ -60,6 +60,7 @@ class DaemonAgentCreateError extends DaemonAgentError {
       `Provider '${provider}' cannot preapprove exact MCP tools for unattended execution`,
       // Plugin providers that do not declare the permission.tool_policy capability.
       "Provider does not support permission.tool_policy",
+      `Provider '${provider}' cannot preapprove exact MCP tools: its connection does not offer permission.tool_policy`,
     ].some((message) => this.message === message || this.message.startsWith(`${message}; `));
   }
 }
