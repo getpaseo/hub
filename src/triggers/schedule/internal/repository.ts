@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseRuntime, QueryHandle, QueryRow } from "../../../db/runtime/index.js";
 import { acceptWorkflowRun } from "../../../db/workflow-intake.js";
-import { parseCompiledHubConfig } from "../../../config/compiler.js";
+import { parseCompiledHubConfig, type CompiledTrigger } from "../../../config/compiler.js";
 import { defaultInputs } from "../../invocation.js";
 import { RecurrenceSchema, nextOccurrence, type Recurrence } from "../recurrence.js";
 import type { ScheduleStore } from "../index.js";
@@ -14,7 +14,6 @@ interface DueSchedule extends QueryRow {
   normalized_configuration: unknown;
   recurrence: unknown;
   next_at: Date;
-  active_run_id: string | null;
 }
 
 export class ScheduleRepository implements ScheduleStore {
@@ -50,7 +49,7 @@ export class ScheduleRepository implements ScheduleStore {
       const due = await transaction.query<DueSchedule>(
         `select s.trigger_id, t.organization_id, t.runtime_project_id,
           p.active_configuration_revision_id as configuration_revision_id, r.normalized_configuration,
-          s.recurrence, s.next_at, s.active_run_id
+          s.recurrence, s.next_at
         from trigger_schedules s
         join organization_triggers t on t.id = s.trigger_id
         join projects p on p.id = t.runtime_project_id
@@ -63,24 +62,34 @@ export class ScheduleRepository implements ScheduleStore {
       let created = 0;
       for (const schedule of due.rows) {
         const recurrence = RecurrenceSchema.parse(schedule.recurrence);
-        const active =
-          schedule.active_run_id === null
-            ? undefined
-            : (
-                await transaction.query<{ status: string }>(
-                  "select status from trigger_runs where id = $1",
-                  [schedule.active_run_id],
-                )
-              ).rows[0];
-        let runId = schedule.active_run_id;
-        if (active?.status !== "running") {
-          runId = await enqueueOccurrence(transaction, schedule, now);
+        const configuration = parseCompiledHubConfig(schedule.normalized_configuration);
+        const trigger = configuration.triggers.find(({ on }) => on === "schedule.tick");
+        if (trigger === undefined) throw new Error("Scheduled trigger configuration is missing.");
+        const maxConcurrency = trigger.maxConcurrency ?? 1;
+        // The runtime project belongs to this trigger alone; manual runs in it do not count.
+        // The organization and status filters let Postgres read only running runs through
+        // trigger_runs_org_status_created_idx instead of the project's whole run history.
+        const activeCount = (
+          await transaction.query<{ count: number }>(
+            `select count(*)::integer as count
+             from trigger_runs tr
+             join provider_event_receipts r on r.id = tr.provider_event_receipt_id
+             where tr.organization_id = $1
+               and tr.status = 'running'
+               and tr.project_id = $2
+               and r.provider = 'schedule'
+               and r.source = 'schedule.tick'`,
+            [schedule.organization_id, schedule.runtime_project_id],
+          )
+        ).rows[0]!.count;
+        if (activeCount < maxConcurrency) {
+          await enqueueOccurrence(transaction, schedule, trigger, now);
           created++;
         }
-        await transaction.query(
-          "update trigger_schedules set next_at = $2, active_run_id = $3 where trigger_id = $1",
-          [schedule.trigger_id, nextOccurrence(recurrence, now), runId],
-        );
+        await transaction.query("update trigger_schedules set next_at = $2 where trigger_id = $1", [
+          schedule.trigger_id,
+          nextOccurrence(recurrence, now),
+        ]);
       }
       return created;
     });
@@ -90,11 +99,9 @@ export class ScheduleRepository implements ScheduleStore {
 async function enqueueOccurrence(
   transaction: QueryHandle,
   schedule: DueSchedule,
+  trigger: CompiledTrigger,
   now: Date,
-): Promise<string> {
-  const configuration = parseCompiledHubConfig(schedule.normalized_configuration);
-  const trigger = configuration.triggers.find(({ on }) => on === "schedule.tick");
-  if (trigger === undefined) throw new Error("Scheduled trigger configuration is missing.");
+): Promise<void> {
   const occurrence = schedule.next_at.toISOString();
   const deliveryId = `schedule:${schedule.trigger_id}:${occurrence}`;
   const receiptId = randomUUID();
@@ -126,7 +133,7 @@ async function enqueueOccurrence(
       ]),
     ],
   );
-  const accepted = await acceptWorkflowRun(transaction, {
+  await acceptWorkflowRun(transaction, {
     organizationId: schedule.organization_id,
     projectId: schedule.runtime_project_id,
     configurationRevisionId: schedule.configuration_revision_id,
@@ -141,5 +148,4 @@ async function enqueueOccurrence(
     stepIds: trigger.steps.map(({ id }) => id),
     createdAt: now,
   });
-  return accepted.id;
 }

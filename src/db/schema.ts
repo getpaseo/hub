@@ -1502,7 +1502,7 @@ export const organizationBillingCustomers = pgTable("organization_billing_custom
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
-/** Scheduling owns recurrence and one active run across revisions and disable/re-enable. */
+/** Scheduling owns recurrence and the next occurrence across revisions and disable/re-enable. */
 export const triggerSchedules = pgTable(
   "trigger_schedules",
   {
@@ -1511,6 +1511,8 @@ export const triggerSchedules = pgTable(
       .references(() => organizationTriggers.id, { onDelete: "cascade" }),
     recurrence: jsonb(),
     nextAt: timestamp("next_at", { withTimezone: true }),
+    // COMPAT(schedule-active-run): unused since max_concurrency (0.13). It stays one release so an
+    // older Hub can still write it during a rollback or rolling deploy. Drop it in the next release.
     activeRunId: uuid("active_run_id").references(() => triggerRuns.id, { onDelete: "set null" }),
   },
   (table) => [index("trigger_schedules_due_idx").on(table.nextAt)],
