@@ -1502,7 +1502,7 @@ export const organizationBillingCustomers = pgTable("organization_billing_custom
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
-/** Scheduling owns recurrence and one active run across revisions and disable/re-enable. */
+/** Scheduling owns recurrence and the next occurrence across revisions and disable/re-enable. */
 export const triggerSchedules = pgTable(
   "trigger_schedules",
   {
@@ -1511,7 +1511,6 @@ export const triggerSchedules = pgTable(
       .references(() => organizationTriggers.id, { onDelete: "cascade" }),
     recurrence: jsonb(),
     nextAt: timestamp("next_at", { withTimezone: true }),
-    activeRunId: uuid("active_run_id").references(() => triggerRuns.id, { onDelete: "set null" }),
   },
   (table) => [index("trigger_schedules_due_idx").on(table.nextAt)],
 );

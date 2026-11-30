@@ -204,6 +204,7 @@ const AuthoredTriggerSchema = z
     name: z.string().min(1),
     on: z.string().min(1),
     max_runtime: z.string().min(1),
+    max_concurrency: z.number().int().positive().optional(),
     steps: z.array(StepSchema).min(1),
     inputs: z.record(z.string(), AuthoredInputSchema).optional(),
     values: z.record(z.string(), z.string().min(1)).optional(),
@@ -313,6 +314,7 @@ export interface CompiledTrigger {
   sourceFile?: string | undefined;
   on: string;
   maxRuntimeMs: number;
+  maxConcurrency?: number | undefined;
   steps: CompiledSteps;
   inputs: Readonly<Record<string, CompiledInput>>;
   values: Readonly<Record<string, Expression>>;
@@ -452,6 +454,7 @@ const CompiledTriggerSchema: z.ZodType<CompiledTrigger> = z
     sourceFile: z.string().min(1).optional(),
     on: z.string().regex(EVENT_NAME),
     maxRuntimeMs: z.number().int().positive().max(MAX_DURATION_MS),
+    maxConcurrency: z.number().int().positive().optional(),
     steps: z.array(CompiledStepSchema),
     inputs: z.record(z.string(), CompiledInputSchema),
     values: z.record(z.string(), z.custom<Expression>(isExpression)),
@@ -567,6 +570,7 @@ function compileTrigger(
     maxRuntimeMs: compileAt([...triggerPath, "max_runtime"], () =>
       parseDurationMs(trigger.max_runtime, `trigger ${trigger.name} max_runtime`),
     ),
+    ...(trigger.max_concurrency === undefined ? {} : { maxConcurrency: trigger.max_concurrency }),
     steps,
     inputs,
     values,

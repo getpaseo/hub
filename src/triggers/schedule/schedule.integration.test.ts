@@ -75,6 +75,58 @@ describe.each(["embedded", "postgres"] as const)("schedule on %s", (kind) => {
     }
   });
 
+  it("enforces max_concurrency for overlapping scheduled ticks and responds to cap edits", async () => {
+    const fixture = await setup(kind);
+    try {
+      const { database, store } = fixture;
+      const concurrentYaml = scheduleYaml.replace(
+        "timezone: Europe/Berlin\n",
+        "timezone: Europe/Berlin\n    max_concurrency: 2\n",
+      );
+      const { trigger } = await store.save({ yaml: concurrentYaml, userId: null });
+
+      // Tick 1 starts run 1 (1 of 2 active).
+      const due1 = await fixture.due();
+      expect(await database.schedules.tick(due1)).toBe(1);
+      // Tick 2 starts run 2 while run 1 is still running (2 of 2 active).
+      const due2 = await fixture.due();
+      expect(await database.schedules.tick(due2)).toBe(1);
+      // Tick 3 skips while both runs are active, still advancing next_at.
+      const due3 = await fixture.due();
+      expect(await database.schedules.tick(due3)).toBe(0);
+      expect(await fixture.receipts()).toHaveLength(2);
+      expect((await fixture.due()).getTime()).toBeGreaterThan(due3.getTime());
+
+      // Finishing one of the two runs opens a slot for tick 4 while the other run stays active.
+      const receipts = await fixture.receipts();
+      const [run1] = await database.findTriggerRunsByProviderEventReceiptId(receipts[0]!.id);
+      const [run2] = await database.findTriggerRunsByProviderEventReceiptId(receipts[1]!.id);
+      await database.failWorkflowRun(run1!.id, "failed", "test_finished");
+
+      const due4 = await fixture.due();
+      expect(await database.schedules.tick(due4)).toBe(1);
+      expect(await fixture.receipts()).toHaveLength(3);
+
+      // Lowering max_concurrency back to 1 blocks new ticks while 2 runs remain active,
+      // and even after 1 finishes (still 1 running >= 1).
+      await store.save({ triggerId: trigger.id, yaml: scheduleYaml, userId: null });
+      const due5 = await fixture.due();
+      expect(await database.schedules.tick(due5)).toBe(0);
+
+      const allReceipts = await fixture.receipts();
+      const [run3] = await database.findTriggerRunsByProviderEventReceiptId(allReceipts[2]!.id);
+      await database.failWorkflowRun(run2!.id, "failed", "test_finished");
+      expect(await database.schedules.tick(await fixture.due())).toBe(0);
+
+      // Once the final active run completes, the default cap of 1 allows the next tick.
+      await database.failWorkflowRun(run3!.id, "failed", "test_finished");
+      expect(await database.schedules.tick(await fixture.due())).toBe(1);
+      expect(await fixture.receipts()).toHaveLength(4);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   it("persists finite exhaustion and retains one catch-up after the final occurrence", async () => {
     const fixture = await setup(kind);
     try {
