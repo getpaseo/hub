@@ -79,6 +79,7 @@ import type {
   AcceptSlackEventInput,
   UpdateLinearConnectionTokensInput,
   LinearConnectionRefreshOperation,
+  LinearAgentSessionTurnBoundaryInput,
   GitHubInstallationSyncOwner,
   GitHubInstallationSyncClaim,
   LinearAgentSessionStopConfirmationInput,
@@ -643,14 +644,13 @@ class PgDatabase implements Database {
            and not exists (
              select 1
              from provider_event_receipts newer
-             where newer.organization_id = stopped.organization_id
-               and newer.provider = stopped.provider
+             where newer.provider = stopped.provider
                and newer.source = 'linear.agent_session'
                and newer.accepted_routes is not null
                and newer.payload ->> 'type' = 'agent_session'
                and newer.payload ->> 'organizationId' = $5
                and newer.payload -> 'agentSession' ->> 'id' = $3
-               and newer.payload ->> 'occurredAt' > $6
+               and (newer.payload ->> 'occurredAt')::timestamptz > $6
                and newer.payload -> 'agentActivity' ->> 'signal' is distinct from 'stop'
            )
          returning stopped.id`,
@@ -671,14 +671,13 @@ class PgDatabase implements Database {
              exists (
                select 1
                from provider_event_receipts newer
-               where newer.organization_id = stopped.organization_id
-                 and newer.provider = stopped.provider
+               where newer.provider = stopped.provider
                  and newer.source = 'linear.agent_session'
                  and newer.accepted_routes is not null
                  and newer.payload ->> 'type' = 'agent_session'
                  and newer.payload ->> 'organizationId' = $4
                  and newer.payload -> 'agentSession' ->> 'id' = $3
-                 and newer.payload ->> 'occurredAt' > $5
+                 and (newer.payload ->> 'occurredAt')::timestamptz > $5
                  and newer.payload -> 'agentActivity' ->> 'signal' is distinct from 'stop'
              ) as "newerTurn"
            from provider_event_receipts stopped
@@ -736,6 +735,31 @@ class PgDatabase implements Database {
           );
         }
       }
+      throw toDatabaseError(error);
+    }
+  }
+
+  async hasLaterLinearAgentSessionTurn(
+    input: LinearAgentSessionTurnBoundaryInput,
+  ): Promise<boolean> {
+    try {
+      const result = await query<{ exists: boolean }>(
+        this.pool,
+        `select exists (
+           select 1
+           from provider_event_receipts receipt
+           where receipt.source = 'linear.agent_session'
+             and receipt.accepted_routes is not null
+             and receipt.payload ->> 'type' = 'agent_session'
+             and receipt.payload ->> 'organizationId' = $1
+             and receipt.payload -> 'agentSession' ->> 'id' = $2
+             and (receipt.payload ->> 'occurredAt')::timestamptz > $3
+             and receipt.payload -> 'agentActivity' ->> 'signal' is distinct from 'stop'
+         ) as "exists"`,
+        [input.linearOrganizationId, input.agentSessionId, input.eventOccurredAt],
+      );
+      return result.rows[0]?.exists === true;
+    } catch (error) {
       throw toDatabaseError(error);
     }
   }

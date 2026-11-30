@@ -72,12 +72,14 @@ export class ProviderEventAcceptanceRepository {
     return this.runtime.transaction(async (runtimeTransaction) => {
       const transaction = runtimeTransaction.drizzle();
       const stopSessionId = provider === "linear" ? linearAgentSessionStopId(input) : undefined;
+      const stopEventOccurredAt =
+        stopSessionId === undefined ? input.receivedAt : linearAgentSessionEventOccurredAt(input);
       const { connection, liveConnection } = await findProviderEventConnection(
         transaction,
         provider,
         externalId,
         stopSessionId,
-        input.receivedAt,
+        stopEventOccurredAt,
       );
       if (connection === undefined) {
         return { status: "dropped", receiptId: input.deliveryId, reason: `${provider}_unbound` };
@@ -158,7 +160,7 @@ export class ProviderEventAcceptanceRepository {
               connection.id,
               String(externalId),
               stopSessionId,
-              input.receivedAt,
+              stopEventOccurredAt,
             );
       const selectedRoutes = selectFirstRoutePerProject([...currentRoutes, ...cancellationRoutes]);
       if (selectedRoutes.length === 0) {
@@ -517,13 +519,15 @@ async function findLinearStopConnection(
       and(
         eq(schema.triggerRuns.status, "running"),
         eq(schema.providerEventReceipts.provider, "linear"),
+        eq(schema.providerEventReceipts.source, "linear.agent_session"),
         isNotNull(schema.providerEventReceipts.connectionId),
+        lte(linearReceiptOccurredAt(), stoppedAt),
         sql`${schema.triggerRuns.outputContext} ->> 'provider' = 'linear'`,
         sql`${schema.triggerRuns.outputContext} ->> 'linearOrganizationId' = ${linearOrganizationId}`,
         sql`${schema.triggerRuns.outputContext} ->> 'agentSessionId' = ${agentSessionId}`,
       ),
     )
-    .orderBy(desc(schema.providerEventReceipts.receivedAt))
+    .orderBy(desc(linearReceiptOccurredAt()), desc(schema.providerEventReceipts.receivedAt))
     .limit(1);
   if (running?.id !== null && running?.id !== undefined) {
     return { id: running.id, organizationId: running.organizationId };
@@ -541,12 +545,12 @@ async function findLinearStopConnection(
         eq(schema.providerEventReceipts.source, "linear.agent_session"),
         isNotNull(schema.providerEventReceipts.connectionId),
         isNotNull(schema.providerEventReceipts.acceptedRoutes),
-        lte(schema.providerEventReceipts.receivedAt, stoppedAt),
+        lte(linearReceiptOccurredAt(), stoppedAt),
         sql`${schema.providerEventReceipts.payload} ->> 'organizationId' = ${linearOrganizationId}`,
         sql`${schema.providerEventReceipts.payload} -> 'agentSession' ->> 'id' = ${agentSessionId}`,
       ),
     )
-    .orderBy(desc(schema.providerEventReceipts.receivedAt))
+    .orderBy(desc(linearReceiptOccurredAt()), desc(schema.providerEventReceipts.receivedAt))
     .limit(1);
   return accepted?.id === null || accepted?.id === undefined
     ? undefined
@@ -568,6 +572,13 @@ async function findLinearStopRoutes(
     })
     .from(schema.triggerRuns)
     .innerJoin(
+      schema.providerEventReceipts,
+      and(
+        eq(schema.providerEventReceipts.id, schema.triggerRuns.providerEventReceiptId),
+        eq(schema.providerEventReceipts.organizationId, schema.triggerRuns.organizationId),
+      ),
+    )
+    .innerJoin(
       schema.projects,
       and(
         eq(schema.projects.id, schema.triggerRuns.projectId),
@@ -578,6 +589,9 @@ async function findLinearStopRoutes(
       and(
         eq(schema.triggerRuns.organizationId, organizationId),
         eq(schema.triggerRuns.status, "running"),
+        eq(schema.providerEventReceipts.provider, "linear"),
+        eq(schema.providerEventReceipts.source, "linear.agent_session"),
+        lte(linearReceiptOccurredAt(), stoppedAt),
         sql`${schema.triggerRuns.outputContext} ->> 'provider' = 'linear'`,
         sql`${schema.triggerRuns.outputContext} ->> 'linearOrganizationId' = ${linearOrganizationId}`,
         sql`${schema.triggerRuns.outputContext} ->> 'agentSessionId' = ${agentSessionId}`,
@@ -595,13 +609,13 @@ async function findLinearStopRoutes(
         eq(schema.providerEventReceipts.provider, "linear"),
         eq(schema.providerEventReceipts.source, "linear.agent_session"),
         isNotNull(schema.providerEventReceipts.acceptedRoutes),
-        lte(schema.providerEventReceipts.receivedAt, stoppedAt),
+        lte(linearReceiptOccurredAt(), stoppedAt),
         sql`${schema.providerEventReceipts.payload} ->> 'type' = 'agent_session'`,
         sql`${schema.providerEventReceipts.payload} ->> 'organizationId' = ${linearOrganizationId}`,
         sql`${schema.providerEventReceipts.payload} -> 'agentSession' ->> 'id' = ${agentSessionId}`,
       ),
     )
-    .orderBy(desc(schema.providerEventReceipts.receivedAt));
+    .orderBy(desc(linearReceiptOccurredAt()), desc(schema.providerEventReceipts.receivedAt));
   const receiptRoutes = acceptedSessionReceipts.flatMap(({ acceptedRoutes }) =>
     (parseAcceptedRoutes(acceptedRoutes) ?? []).map((route) => ({
       projectId: route.projectId,
@@ -669,6 +683,21 @@ function linearConnectionUnavailable(
 
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function linearAgentSessionEventOccurredAt(input: { payload: unknown; receivedAt: Date }): Date {
+  if (isRecord(input.payload) && typeof input.payload["occurredAt"] === "string") {
+    const occurredAt = Date.parse(input.payload["occurredAt"]);
+    if (Number.isFinite(occurredAt)) return new Date(occurredAt);
+  }
+  return input.receivedAt;
+}
+
+function linearReceiptOccurredAt() {
+  return sql<Date>`coalesce(
+    (${schema.providerEventReceipts.payload} ->> 'occurredAt')::timestamptz,
+    ${schema.providerEventReceipts.receivedAt}
+  )`;
 }
 
 function eventFromReceipt(

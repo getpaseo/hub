@@ -804,6 +804,7 @@ describe("trigger acceptance persistence", () => {
 
     const reboundOrganizationId = "linear-stop-route-rebound-org";
     const reboundConnectionId = "50000000-0000-4000-8000-000000000004";
+    const reboundProjectId = "50000000-0000-4000-8000-000000000005";
     const rebindClient = await createPostgresQueryRuntime(databaseUrl);
     await rebindClient.query(`delete from linear_connections where id = $1`, [
       replacementConnectionId,
@@ -812,6 +813,11 @@ describe("trigger acceptance persistence", () => {
       `insert into organization (id, name, slug)
        values ($1, 'Linear Stop Rebound', 'linear-stop-rebound')`,
       [reboundOrganizationId],
+    );
+    await rebindClient.query(
+      `insert into projects (id, organization_id, name, slug)
+       values ($1, $2, 'Rebound', 'rebound')`,
+      [reboundProjectId, reboundOrganizationId],
     );
     await rebindClient.query(
       `insert into linear_connections
@@ -824,13 +830,64 @@ describe("trigger acceptance persistence", () => {
       [reboundConnectionId, reboundOrganizationId],
     );
     await rebindClient.close();
+    const reboundRevision = await database.insertProjectConfigurationRevision({
+      projectId: reboundProjectId,
+      sourceKind: "manual",
+      sourceEvidence: { kind: "test" },
+      normalizedConfiguration: { environments: [], triggers: [] },
+      contentHash: "linear-stop-rebound-session-config",
+    });
+    await database.activateProjectConfigurationRevision(reboundProjectId, reboundRevision.id, [
+      {
+        provider: "linear",
+        connectionId: reboundConnectionId,
+        resourceId: "linear-project",
+        triggerName: "agent-session",
+      },
+    ]);
+    const newerReboundTurn = await database.acceptLinearEvent({
+      linearOrganizationId: "linear-stop-workspace",
+      projectId: "linear-project",
+      deliveryId: "linear-newer-session-turn-after-tenant-rebind",
+      source: "linear.agent_session",
+      payload: sessionPayload("session-1", "2026-01-01T00:06:00.000Z"),
+      receivedAt: new Date("2026-01-01T00:06:00.000Z"),
+    });
+    assert.equal(newerReboundTurn.status, "accepted");
+    if (newerReboundTurn.status !== "accepted") {
+      throw new Error("expected the newer rebound session turn to be accepted");
+    }
+    await database.createAcceptedLinearTriggerRun({
+      organizationId: reboundOrganizationId,
+      projectId: reboundProjectId,
+      configurationRevisionId: reboundRevision.id,
+      providerEventReceiptId: newerReboundTurn.receiptId,
+      configuredTriggerName: "agent-session",
+      prompt: "Keep going",
+      inputs: {},
+      triggerContext: {},
+      outputContext: {
+        provider: "linear",
+        linearOrganizationId: "linear-stop-workspace",
+        issueId: "issue-1",
+        agentSessionId: "session-1",
+        threadRootCommentId: null,
+      },
+      deadlineAt: new Date("2099-01-01T00:00:00.000Z"),
+      stepIds: ["work"],
+      linearTrigger: {
+        kind: "agent_session",
+        externalId: "session-1",
+        eventOccurredAt: new Date("2026-01-01T00:06:00.000Z"),
+      },
+    });
     const stoppedAfterTenantRebind = await database.acceptLinearEvent({
       linearOrganizationId: "linear-stop-workspace",
       projectId: "linear-project",
       deliveryId: "linear-stop-session-stopped-after-tenant-rebind",
       source: "linear.agent_session",
-      payload: stopPayload("session-1"),
-      receivedAt: new Date("2026-01-01T00:05:00.000Z"),
+      payload: stopPayload("session-1", "2026-01-01T00:05:00.000Z"),
+      receivedAt: new Date("2026-01-01T00:07:00.000Z"),
     });
     assert.equal(stoppedAfterTenantRebind.status, "accepted");
     if (stoppedAfterTenantRebind.status !== "accepted") {
@@ -844,23 +901,42 @@ describe("trigger acceptance persistence", () => {
       })),
       [{ organizationId, projectId, configurationRevisionId: revision.id }],
     );
+    let staleStopConfirmationAttempts = 0;
+    assert.equal(
+      await database.confirmLinearAgentSessionStop(
+        {
+          organizationId,
+          providerEventReceiptId: stoppedAfterTenantRebind.receiptId,
+          linearOrganizationId: "linear-stop-workspace",
+          agentSessionId: "session-1",
+          eventOccurredAt: new Date("2026-01-01T00:05:00.000Z"),
+        },
+        async () => {
+          staleStopConfirmationAttempts += 1;
+        },
+      ),
+      false,
+    );
+    assert.equal(staleStopConfirmationAttempts, 0);
     await database.close();
   }, 120_000);
 });
 
-function sessionPayload(agentSessionId: string) {
+function sessionPayload(agentSessionId: string, occurredAt?: string) {
   return {
     type: "agent_session",
     organizationId: "linear-stop-workspace",
     agentSession: { id: agentSessionId },
+    ...(occurredAt === undefined ? {} : { occurredAt }),
   };
 }
 
-function stopPayload(agentSessionId: string) {
+function stopPayload(agentSessionId: string, occurredAt?: string) {
   return {
     type: "agent_session",
     agentSession: { id: agentSessionId },
     agentActivity: { signal: "stop" },
+    ...(occurredAt === undefined ? {} : { occurredAt }),
   };
 }
 

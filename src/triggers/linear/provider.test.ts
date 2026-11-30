@@ -477,6 +477,63 @@ describe("Linear trigger provider", () => {
     ]);
   });
 
+  it("does not let delayed terminal notifications close a newer agent-session turn", async () => {
+    const database = createMemoryDatabase();
+    const { project, revision, store } = await createActiveProjectConfiguration(
+      database,
+      agentSessionConfiguration(),
+      { organizationId: "hub-org" },
+    );
+    const client = new RecordingHistoryClient({ complete: true, comments: [] });
+    const provider = createLinearTriggerProvider({
+      configurationStoreForProject: () => store,
+      client,
+      database,
+    });
+    const original = agentSessionEvent({ occurredAt: "2026-01-02T00:01:00.000Z" });
+    const match = (
+      await provider.match(externalAgentSession(project.id, revision.id, original))
+    )[0];
+    if (!isAcceptedTriggerProviderMatch(match)) throw new Error("expected accepted match");
+    await persistLinearEvent(
+      database,
+      project.id,
+      "linear.agent_session",
+      "newer-turn-before-delayed-terminal-notification",
+      agentSessionEvent({
+        occurredAt: "2026-01-02T00:02:00.000Z",
+        agentActivity: {
+          id: "newer-activity",
+          type: "prompt",
+          body: "Please keep going",
+          createdAt: "2026-01-02T00:02:00.000Z",
+        },
+        prompt: "Please keep going",
+        parserMessage: "Please keep going",
+      }),
+    );
+
+    assert.deepEqual(
+      await provider.onAgentExecutionCompleted?.(
+        match.triggerContext,
+        match.outputContext,
+        { status: "succeeded", outputEmissions: {} },
+        { phase: "accepted" },
+      ),
+      { phase: "completed" },
+    );
+    assert.deepEqual(
+      await provider.onAgentExecutionFailed?.(
+        match.triggerContext,
+        match.outputContext,
+        "runner unavailable",
+        { phase: "accepted" },
+      ),
+      { phase: "failed" },
+    );
+    assert.deepEqual(client.createdActivities, []);
+  });
+
   it("does not close an agent session that a delivered reply already closed", async () => {
     const { match, acceptedState, provider, client } = await acceptedAgentSession();
     client.createdActivities.length = 0;

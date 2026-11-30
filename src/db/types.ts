@@ -568,12 +568,15 @@ export type LinearConnectionRefreshOperation<T> = (
   updateTokens: (input: LinearConnectionTokenUpdate) => Promise<void>,
 ) => Promise<T>;
 
-export interface LinearAgentSessionStopConfirmationInput {
-  organizationId: string;
-  providerEventReceiptId: string;
+export interface LinearAgentSessionTurnBoundaryInput {
   linearOrganizationId: string;
   agentSessionId: string;
   eventOccurredAt: Date;
+}
+
+export interface LinearAgentSessionStopConfirmationInput extends LinearAgentSessionTurnBoundaryInput {
+  organizationId: string;
+  providerEventReceiptId: string;
 }
 
 export type DisconnectConnectionResult =
@@ -1284,6 +1287,8 @@ export interface Database {
    * this delivery advanced at least one suppression row.
    */
   recordLinearTriggerSuppressions(input: RecordLinearTriggerSuppressionsInput): Promise<boolean>;
+  /** Whether an accepted prompt in this native session causally follows the supplied turn. */
+  hasLaterLinearAgentSessionTurn(input: LinearAgentSessionTurnBoundaryInput): Promise<boolean>;
   /**
    * Coalesces a Linear Stop response across processes. The network operation runs outside a
    * database connection; success is durable, while a failed operation releases its retry lease.

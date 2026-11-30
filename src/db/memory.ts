@@ -77,6 +77,7 @@ import type {
   DiscordConnectionRecord,
   SlackConnectionRecord,
   LinearConnectionRecord,
+  LinearAgentSessionTurnBoundaryInput,
   LinearAgentSessionStopConfirmationInput,
   GitHubRepositoryRecord,
   GitHubRepositorySnapshot,
@@ -487,11 +488,7 @@ class MemoryDatabase implements Database {
       ) {
         throw new Error("Linear stop confirmation receipt mismatch");
       }
-      if (
-        Array.from(this.providerEventReceipts.values()).some((candidate) =>
-          isLaterLinearAgentSessionTurn(candidate, receipt, input),
-        )
-      ) {
+      if (await this.hasLaterLinearAgentSessionTurn(input)) {
         return false;
       }
       const existing = this.linearStopConfirmations.get(input.providerEventReceiptId);
@@ -534,6 +531,14 @@ class MemoryDatabase implements Database {
       });
     });
     return true;
+  }
+
+  async hasLaterLinearAgentSessionTurn(
+    input: LinearAgentSessionTurnBoundaryInput,
+  ): Promise<boolean> {
+    return Array.from(this.providerEventReceipts.values()).some((candidate) =>
+      isLaterLinearAgentSessionTurn(candidate, input),
+    );
   }
 
   async createRejectedTriggerRun(
@@ -3776,16 +3781,22 @@ class MemoryDatabase implements Database {
       provider === "linear" && "linearOrganizationId" in input
         ? linearAgentSessionStopId(input)
         : undefined;
+    const stopEventOccurredAt =
+      stopSessionId === undefined ? input.receivedAt : linearAgentSessionEventOccurredAt(input);
     const cancellationRoutes =
       stopSessionId === undefined || !("linearOrganizationId" in input)
         ? []
         : [
             ...Array.from(this.triggerRuns.values()).flatMap((run) => {
               const project = this.projects.get(run.projectId);
+              const candidateReceipt = this.providerEventReceipts.get(run.providerEventReceiptId);
               return run.outcome === "accepted" &&
                 run.status === "running" &&
                 run.organizationId === organizationId &&
                 project !== undefined &&
+                candidateReceipt !== undefined &&
+                linearReceiptOccurredAt(candidateReceipt).getTime() <=
+                  stopEventOccurredAt.getTime() &&
                 matchesLinearSessionOutput(
                   run.outputContext,
                   input.linearOrganizationId,
@@ -3805,7 +3816,7 @@ class MemoryDatabase implements Database {
               candidate.organizationId === organizationId &&
               candidate.provider === "linear" &&
               candidate.source === "linear.agent_session" &&
-              candidate.receivedAt.getTime() <= input.receivedAt.getTime() &&
+              linearReceiptOccurredAt(candidate).getTime() <= stopEventOccurredAt.getTime() &&
               isRecord(candidate.payload) &&
               candidate.payload["organizationId"] === input.linearOrganizationId &&
               linearAgentSessionId(candidate) === stopSessionId
@@ -3855,13 +3866,28 @@ class MemoryDatabase implements Database {
   ): Pick<LinearConnectionRecord, "id" | "organizationId"> | undefined {
     const agentSessionId = linearAgentSessionStopId(input);
     if (agentSessionId === undefined) return undefined;
-    const running = Array.from(this.triggerRuns.values()).find((run) => {
-      return (
-        run.outcome === "accepted" &&
-        run.status === "running" &&
-        matchesLinearSessionOutput(run.outputContext, input.linearOrganizationId, agentSessionId)
-      );
-    });
+    const stoppedAt = linearAgentSessionEventOccurredAt(input);
+    const running = Array.from(this.triggerRuns.values())
+      .filter((run) => {
+        const receipt = this.providerEventReceipts.get(run.providerEventReceiptId);
+        return (
+          run.outcome === "accepted" &&
+          run.status === "running" &&
+          receipt !== undefined &&
+          receipt.provider === "linear" &&
+          receipt.source === "linear.agent_session" &&
+          linearReceiptOccurredAt(receipt).getTime() <= stoppedAt.getTime() &&
+          matchesLinearSessionOutput(run.outputContext, input.linearOrganizationId, agentSessionId)
+        );
+      })
+      .sort((left, right) => {
+        const leftReceipt = this.providerEventReceipts.get(left.providerEventReceiptId)!;
+        const rightReceipt = this.providerEventReceipts.get(right.providerEventReceiptId)!;
+        return (
+          linearReceiptOccurredAt(rightReceipt).getTime() -
+          linearReceiptOccurredAt(leftReceipt).getTime()
+        );
+      })[0];
     const runningReceipt =
       running === undefined
         ? undefined
@@ -3880,12 +3906,15 @@ class MemoryDatabase implements Database {
           receipt.connectionId !== null &&
           receipt.source === "linear.agent_session" &&
           receipt.acceptedRoutes !== null &&
-          receipt.receivedAt.getTime() <= input.receivedAt.getTime() &&
+          linearReceiptOccurredAt(receipt).getTime() <= stoppedAt.getTime() &&
           isRecord(receipt.payload) &&
           receipt.payload["organizationId"] === input.linearOrganizationId &&
           linearAgentSessionId(receipt) === agentSessionId,
       )
-      .sort((left, right) => right.receivedAt.getTime() - left.receivedAt.getTime())[0];
+      .sort(
+        (left, right) =>
+          linearReceiptOccurredAt(right).getTime() - linearReceiptOccurredAt(left).getTime(),
+      )[0];
     return accepted?.connectionId === null || accepted?.connectionId === undefined
       ? undefined
       : { id: accepted.connectionId, organizationId: accepted.organizationId };
@@ -3986,15 +4015,13 @@ function matchesLinearSessionOutput(
 
 function isLaterLinearAgentSessionTurn(
   candidate: ProviderEventReceiptRecord,
-  stopped: ProviderEventReceiptRecord,
-  input: LinearAgentSessionStopConfirmationInput,
+  input: LinearAgentSessionTurnBoundaryInput,
 ): boolean {
   if (
-    candidate.organizationId !== input.organizationId ||
-    candidate.provider !== stopped.provider ||
     candidate.source !== "linear.agent_session" ||
     candidate.acceptedRoutes === null ||
     !isRecord(candidate.payload) ||
+    candidate.payload["type"] !== "agent_session" ||
     candidate.payload["organizationId"] !== input.linearOrganizationId ||
     linearAgentSessionId(candidate) !== input.agentSessionId ||
     isLinearAgentSessionStop(candidate)
@@ -4005,6 +4032,18 @@ function isLaterLinearAgentSessionTurn(
   if (typeof occurredAt !== "string") return false;
   const candidateTime = Date.parse(occurredAt);
   return Number.isFinite(candidateTime) && candidateTime > input.eventOccurredAt.getTime();
+}
+
+function linearAgentSessionEventOccurredAt(input: { payload: unknown; receivedAt: Date }): Date {
+  if (isRecord(input.payload) && typeof input.payload["occurredAt"] === "string") {
+    const occurredAt = Date.parse(input.payload["occurredAt"]);
+    if (Number.isFinite(occurredAt)) return new Date(occurredAt);
+  }
+  return input.receivedAt;
+}
+
+function linearReceiptOccurredAt(receipt: ProviderEventReceiptRecord): Date {
+  return linearAgentSessionEventOccurredAt(receipt);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

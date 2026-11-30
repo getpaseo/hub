@@ -134,7 +134,14 @@ export interface LinearTriggerProviderOptions {
   }) => Promise<Pick<LinearConnectionRecord, "appUserId"> | undefined>;
   /** Receipt/run reads used to deduplicate session side effects. */
   database?: Pick<Database, "findProviderEventReceiptById" | "listTriggerRunsForLinearComments"> &
-    Partial<Pick<Database, "recordLinearTriggerSuppressions" | "confirmLinearAgentSessionStop">>;
+    Partial<
+      Pick<
+        Database,
+        | "recordLinearTriggerSuppressions"
+        | "confirmLinearAgentSessionStop"
+        | "hasLaterLinearAgentSessionTurn"
+      >
+    >;
   executions?: TriggerProviderExecutionControl;
 }
 
@@ -348,7 +355,8 @@ export function createLinearTriggerProvider(
       // emissions are left alone rather than risking a false "no reply" notice.
       if (
         result.outputEmissions !== undefined &&
-        (result.outputEmissions[LINEAR_REPLY_OUTPUT_TYPE] ?? 0) === 0
+        (result.outputEmissions[LINEAR_REPLY_OUTPUT_TYPE] ?? 0) === 0 &&
+        !(await linearSessionHasLaterTurn(options.database, triggerContext))
       ) {
         await options.client.createAgentActivity({
           linearOrganizationId: triggerContext.event.linear.organization.id,
@@ -362,10 +370,22 @@ export function createLinearTriggerProvider(
       return { phase: "completed" };
     },
     async onAgentExecutionFailed(triggerContext, _outputContext, reason, reactionState) {
-      return notifyLinearAgentFailure(options.client, triggerContext, reason, reactionState);
+      return notifyLinearAgentFailure(
+        options.client,
+        options.database,
+        triggerContext,
+        reason,
+        reactionState,
+      );
     },
     async onMachineTerminated(triggerContext, reason, reactionState) {
-      return notifyLinearAgentFailure(options.client, triggerContext, reason, reactionState);
+      return notifyLinearAgentFailure(
+        options.client,
+        options.database,
+        triggerContext,
+        reason,
+        reactionState,
+      );
     },
   };
 }
@@ -776,6 +796,7 @@ function linearTriggerOccurredAfter(triggerContext: unknown, stoppedAt: string):
 
 async function notifyLinearAgentFailure(
   client: Pick<LinearApiClient, "createAgentActivity"> | undefined,
+  database: LinearTriggerProviderOptions["database"],
   triggerContext: LinearTriggerContext,
   reason: string,
   reactionState: TriggerProviderReactionState | undefined,
@@ -785,12 +806,30 @@ async function notifyLinearAgentFailure(
   if (linearAgentReactionPhase(reactionState) === "failed") return reactionState;
   // The stop handler already confirmed the stop; an error would contradict it.
   if (reason === LINEAR_STOPPED_BY_USER_REASON) return { phase: "failed" };
+  if (await linearSessionHasLaterTurn(database, triggerContext)) return { phase: "failed" };
   await client.createAgentActivity({
     linearOrganizationId: triggerContext.event.linear.organization.id,
     agentSessionId: agentSession.id,
     content: { type: "error", body: linearFailureBody(reason) },
   });
   return { phase: "failed" };
+}
+
+async function linearSessionHasLaterTurn(
+  database: LinearTriggerProviderOptions["database"],
+  triggerContext: LinearTriggerContext,
+): Promise<boolean> {
+  if (database?.hasLaterLinearAgentSessionTurn === undefined) return false;
+  const agentSession = triggerContext.event.linear.agent_session ?? null;
+  const occurredAt = triggerContext.event.linear.occurred_at;
+  if (agentSession === null || occurredAt === null) return false;
+  const parsedOccurredAt = Date.parse(occurredAt);
+  if (!Number.isFinite(parsedOccurredAt)) return false;
+  return database.hasLaterLinearAgentSessionTurn({
+    linearOrganizationId: triggerContext.event.linear.organization.id,
+    agentSessionId: agentSession.id,
+    eventOccurredAt: new Date(parsedOccurredAt),
+  });
 }
 
 function linearFailureBody(reason: string): string {
