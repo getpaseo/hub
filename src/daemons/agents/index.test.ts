@@ -412,6 +412,11 @@ test.each([
   unsupportedPolicyReply,
   { errorCode: "unknown", error: unsupportedPolicy },
   { errorCode: "unknown", error: "Provider does not support permission.tool_policy" },
+  {
+    errorCode: "unknown",
+    error:
+      "Provider 'provider-from-daemon' cannot preapprove exact MCP tools: its connection does not offer permission.tool_policy",
+  },
   { errorCode: "tool_policy_unsupported", error: "Exact tool policy unsupported" },
 ])(
   "retries once without grants after the daemon reports unsupported policy ($errorCode: $error)",
