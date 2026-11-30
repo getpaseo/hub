@@ -1511,6 +1511,9 @@ export const triggerSchedules = pgTable(
       .references(() => organizationTriggers.id, { onDelete: "cascade" }),
     recurrence: jsonb(),
     nextAt: timestamp("next_at", { withTimezone: true }),
+    // COMPAT(schedule-active-run): unused since max_concurrency (0.13). It stays one release so an
+    // older Hub can still write it during a rollback or rolling deploy. Drop it in the next release.
+    activeRunId: uuid("active_run_id").references(() => triggerRuns.id, { onDelete: "set null" }),
   },
   (table) => [index("trigger_schedules_due_idx").on(table.nextAt)],
 );

@@ -877,6 +877,20 @@ describe("workflow compiler", () => {
     );
   });
 
+  it("accepts max_concurrency only on schedule.tick", () => {
+    const withConcurrency = (on: string) =>
+      configuration({
+        triggers: [{ ...configuration().triggers[0], on, max_concurrency: 2 }],
+      });
+    assert.equal(compileHubConfig(withConcurrency("schedule.tick")).triggers[0]?.maxConcurrency, 2);
+    for (const on of ["manual.run", "github.issue_comment"]) {
+      assert.throws(
+        () => compileHubConfig(withConcurrency(on)),
+        /max_concurrency is only supported for schedule\.tick/u,
+      );
+    }
+  });
+
   it("rejects workflow steps that resolve to non-daemon environments", () => {
     const trigger = configuration().triggers[0]!;
     assert.throws(

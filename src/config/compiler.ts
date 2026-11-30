@@ -210,7 +210,16 @@ const AuthoredTriggerSchema = z
     values: z.record(z.string(), z.string().min(1)).optional(),
     filters: AuthoredTriggerFilterSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((trigger, context) => {
+    if (trigger.max_concurrency !== undefined && trigger.on !== "schedule.tick") {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["max_concurrency"],
+        message: "max_concurrency is only supported for schedule.tick.",
+      });
+    }
+  });
 
 const AuthoredSchema = z
   .object({

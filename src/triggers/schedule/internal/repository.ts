@@ -67,16 +67,19 @@ export class ScheduleRepository implements ScheduleStore {
         if (trigger === undefined) throw new Error("Scheduled trigger configuration is missing.");
         const maxConcurrency = trigger.maxConcurrency ?? 1;
         // The runtime project belongs to this trigger alone; manual runs in it do not count.
+        // The organization and status filters let Postgres read only running runs through
+        // trigger_runs_org_status_created_idx instead of the project's whole run history.
         const activeCount = (
           await transaction.query<{ count: number }>(
             `select count(*)::integer as count
              from trigger_runs tr
              join provider_event_receipts r on r.id = tr.provider_event_receipt_id
-             where tr.project_id = $1
+             where tr.organization_id = $1
                and tr.status = 'running'
+               and tr.project_id = $2
                and r.provider = 'schedule'
                and r.source = 'schedule.tick'`,
-            [schedule.runtime_project_id],
+            [schedule.organization_id, schedule.runtime_project_id],
           )
         ).rows[0]!.count;
         if (activeCount < maxConcurrency) {
