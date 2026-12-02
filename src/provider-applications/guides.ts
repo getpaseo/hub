@@ -1,4 +1,4 @@
-import { SLACK_REQUIRED_BOT_SCOPES } from "../providers/slack/client.js";
+import { SLACK_REQUESTED_BOT_SCOPES } from "../providers/slack/client.js";
 import type { Provider, ProviderApplicationIdentity, ProviderApplicationStatus } from "./index.js";
 
 /**
@@ -694,12 +694,12 @@ export function guideUrl(origin: string, path: string): string {
 }
 
 /**
- * The manifest Slack reads. Scopes come from the same constant the running Slack integration
- * checks installations against, so a manifest the operator pastes can never ask for less than
- * Hub needs.
+ * The manifest Slack reads. Scopes come from the same constant Hub requests on install, so a
+ * manifest the operator pastes can never ask for less than Hub needs. `assistant_view` turns on
+ * Slack's agent features, which `assistant:write` needs.
  */
 export function slackManifest(origin: string, transport: "socket" | "webhook" = "socket"): string {
-  const scopes = SLACK_REQUIRED_BOT_SCOPES.map((scope) => `      - ${scope}`).join("\n");
+  const scopes = SLACK_REQUESTED_BOT_SCOPES.map((scope) => `      - ${scope}`).join("\n");
   const webhook =
     transport === "webhook"
       ? `  redirect_urls:\n    - ${origin}/api/integrations/slack/callback\n`
@@ -709,6 +709,8 @@ export function slackManifest(origin: string, transport: "socket" | "webhook" = 
   return `display_information:
   name: Paseo
 features:
+  assistant_view:
+    assistant_description: Runs your Paseo agents from Slack.
   bot_user:
     display_name: Paseo
     always_online: false

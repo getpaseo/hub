@@ -1,6 +1,8 @@
 display_information:
   name: Paseo
 features:
+  assistant_view:
+    assistant_description: Runs your Paseo agents from Slack.
   bot_user:
     display_name: Paseo
     always_online: false
@@ -16,6 +18,7 @@ oauth_config:
       - groups:history
       - reactions:write
       - users:read
+      - assistant:write
 settings:
   event_subscriptions:
     request_url: https://hub.example.com/api/integrations/slack/events
