@@ -562,7 +562,14 @@ describe("stopping runs from the provider", () => {
       ],
     });
 
-    assert.equal(await lifecycle.stopExecutionsForOutput(thread, "Stopped from Slack by U1"), 1);
+    const stopped = await lifecycle.stopAgentExecutions({
+      reason: "Stopped from Slack by U1",
+      matches: (work) => isThread(work.outputContext, thread),
+    });
+    assert.deepEqual(
+      stopped.executions.map((execution) => execution.id),
+      [EXECUTION_ID],
+    );
 
     assert.equal((await database.findAgentExecutionById(EXECUTION_ID))?.status, "failed");
     assert.equal(
@@ -571,10 +578,57 @@ describe("stopping runs from the provider", () => {
     );
     assert.deepEqual(connection.actions, ["interrupt"]);
     assert.deepEqual(failures, ["Stopped from Slack by U1"]);
-    assert.equal(await lifecycle.stopExecutionsForOutput(thread, "Stopped from Slack"), 0);
+    const again = await lifecycle.stopAgentExecutions({
+      reason: "Stopped from Slack",
+      matches: (work) => isThread(work.outputContext, thread),
+    });
+    assert.deepEqual(again.executions, []);
+    assert.deepEqual(connection.actions, ["interrupt"]);
+    await lifecycle.stop();
+  });
+
+  it("redrives the interrupt when a stop is pressed again after the daemon refused it", async () => {
+    const database = createMemoryDatabase({ now: () => new Date("2026-01-01T00:00:00.000Z") });
+    const thread = { provider: "slack", teamId: "T1", channelId: "C1", threadTs: "1.000001" };
+    await seedRunningExecution(database, EXECUTION_ID, "session-stop", thread);
+    const connection = new AcknowledgementConnection();
+    let refuse = true;
+    const control = connection.agents.control.bind(connection.agents);
+    connection.agents.control = async (agentId, workspaceId, action) => {
+      if (refuse) throw new Error("daemon refused the interrupt");
+      await control(agentId, workspaceId, action);
+    };
+    const lifecycle = createLifecycle(database, connection);
+    const stop = () =>
+      lifecycle.stopAgentExecutions({
+        reason: "Stopped from Slack",
+        matches: (work) => isThread(work.outputContext, thread),
+      });
+
+    await assert.rejects(stop(), /daemon refused the interrupt/);
+    assert.equal((await database.findAgentExecutionById(EXECUTION_ID))?.status, "failed");
+    assert.deepEqual(connection.actions, []);
+    assert.equal((await database.findAgentExecutionById(EXECUTION_ID))?.hubActionCompletedAt, null);
+
+    refuse = false;
+    const again = await stop();
+    assert.deepEqual(again.executions, []);
+    assert.deepEqual(connection.actions, ["interrupt"]);
+    assert.notEqual(
+      (await database.findAgentExecutionById(EXECUTION_ID))?.hubActionCompletedAt,
+      null,
+    );
     await lifecycle.stop();
   });
 });
+
+function isThread(outputContext: unknown, thread: Record<string, string>): boolean {
+  return (
+    typeof outputContext === "object" &&
+    outputContext !== null &&
+    Object.entries(thread).every(([key, value]) => Reflect.get(outputContext, key) === value)
+  );
+}
 
 async function seedRunningExecution(
   database: ReturnType<typeof createMemoryDatabase>,

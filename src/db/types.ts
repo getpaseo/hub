@@ -1477,10 +1477,6 @@ export interface Database {
     reactionState: JsonValue | null,
   ): Promise<AgentExecutionRecord>;
   findRunningAgentExecutionsForMachine(machineId: string): Promise<AgentExecutionRecord[]>;
-  /** Unfinished executions whose output context contains every given field. */
-  findActiveAgentExecutionsForOutputContext(
-    outputContext: Readonly<Record<string, string>>,
-  ): Promise<AgentExecutionRecord[]>;
   findPendingAgentExecutions(): Promise<AgentExecutionRecord[]>;
   findPendingHubActions(daemonId?: string): Promise<AgentExecutionRecord[]>;
   markAgentExecutionHubActionReady(
