@@ -695,8 +695,9 @@ export function guideUrl(origin: string, path: string): string {
 
 /**
  * The manifest Slack reads. Scopes come from the same constant Hub requests on install, so a
- * manifest the operator pastes can never ask for less than Hub needs. `assistant_view` turns on
- * Slack's agent features, which `assistant:write` needs.
+ * manifest the operator pastes can never ask for less than Hub needs. `agent_view` declares the
+ * app as a Slack agent, which `assistant:write` needs, and `agent_session_stopped` is what makes
+ * Slack show a stop button while an agent works.
  */
 export function slackManifest(origin: string, transport: "socket" | "webhook" = "socket"): string {
   const scopes = SLACK_REQUESTED_BOT_SCOPES.map((scope) => `      - ${scope}`).join("\n");
@@ -709,8 +710,8 @@ export function slackManifest(origin: string, transport: "socket" | "webhook" = 
   return `display_information:
   name: Paseo
 features:
-  assistant_view:
-    assistant_description: Runs your Paseo agents from Slack.
+  agent_view:
+    agent_description: Runs your Paseo agents from Slack.
   bot_user:
     display_name: Paseo
     always_online: false
@@ -722,6 +723,7 @@ settings:
   event_subscriptions:
 ${requestUrl}    bot_events:
       - app_mention
+      - agent_session_stopped
   interactivity:
     is_enabled: false
   org_deploy_enabled: false

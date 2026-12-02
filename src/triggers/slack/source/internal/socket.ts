@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { WebSocket, type RawData } from "ws";
 import { reportFailure } from "../../../../failures/index.js";
 import { logger } from "../../../../logger.js";
-import type { TriggerHandler, TriggerSource } from "../../../index.js";
+import type { TriggerHandler, TriggerSource, TriggerSourceControls } from "../../../index.js";
 import {
   intakeSlackEvent,
   SlackEventIntakeValidationError,
@@ -47,6 +47,7 @@ export interface SlackSocketSourceOptions extends SlackEventIntakeOptions {
 
 export function createSlackSocketSource(options: SlackSocketSourceOptions): SlackSocketSource {
   const handlers = new Set<TriggerHandler>();
+  let controls: TriggerSourceControls | undefined;
   const random = options.random ?? Math.random;
   let status: SlackDeliveryStatus = { state: "stopped" };
   let stopped = true;
@@ -152,8 +153,9 @@ export function createSlackSocketSource(options: SlackSocketSourceOptions): Slac
   };
 
   return {
-    async start(handler) {
+    async start(handler, sourceControls) {
       handlers.add(handler);
+      controls = sourceControls;
       if (!stopped) return;
       stopped = false;
       attempt = 0;
@@ -169,6 +171,7 @@ export function createSlackSocketSource(options: SlackSocketSourceOptions): Slac
       await supervisor;
       await frames;
       handlers.clear();
+      controls = undefined;
       status = { state: "stopped" };
     },
     status: () => status,
@@ -223,7 +226,7 @@ export function createSlackSocketSource(options: SlackSocketSourceOptions): Slac
       } else {
         const signatureHash = createHash("sha256").update(envelope.data.envelope_id).digest("hex");
         try {
-          await intakeSlackEvent(envelope.data.payload, signatureHash, handlers, options);
+          await intakeSlackEvent(envelope.data.payload, signatureHash, handlers, options, controls);
         } catch (error) {
           if (!(error instanceof SlackEventIntakeValidationError)) throw error;
           reportInvalidFrame(bytes);

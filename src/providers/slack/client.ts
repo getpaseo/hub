@@ -11,11 +11,12 @@ export const SLACK_REQUIRED_BOT_SCOPES = [
 ] as const;
 
 /**
- * Lets Hub show Slack's native "is working…" line while an agent runs. Requested on install but
- * not required, so a workspace connected before it was added keeps working without reinstalling.
+ * Lets Hub run a Slack agent session while an agent works: the working indicator and its stop
+ * button. Requested on install but not required, so a workspace connected before it was added
+ * keeps working without reinstalling.
  */
-export const SLACK_THREAD_STATUS_SCOPE = "assistant:write";
-export const SLACK_REQUESTED_BOT_SCOPES = [...SLACK_REQUIRED_BOT_SCOPES, SLACK_THREAD_STATUS_SCOPE];
+export const SLACK_AGENT_SESSION_SCOPE = "assistant:write";
+export const SLACK_REQUESTED_BOT_SCOPES = [...SLACK_REQUIRED_BOT_SCOPES, SLACK_AGENT_SESSION_SCOPE];
 
 const SlackOAuthResponseSchema = z
   .object({
