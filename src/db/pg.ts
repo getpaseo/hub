@@ -2369,6 +2369,28 @@ class PgDatabase implements Database {
     }
   }
 
+  async findActiveAgentExecutionsForOutputContext(
+    outputContext: Readonly<Record<string, string>>,
+  ): Promise<AgentExecutionRecord[]> {
+    try {
+      const rows = await query<AgentExecutionRow>(
+        this.pool,
+        `
+          select *
+          from agent_executions
+          where status in ('spawning', 'running')
+            and output_context @> $1::jsonb
+          order by started_at asc
+        `,
+        [JSON.stringify(outputContext)],
+      );
+
+      return rows.rows.map(toAgentExecutionRecord);
+    } catch (error) {
+      throw toDatabaseError(error);
+    }
+  }
+
   async findPendingAgentExecutions(): Promise<AgentExecutionRecord[]> {
     try {
       const rows = await query<AgentExecutionRow>(

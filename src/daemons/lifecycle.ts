@@ -1101,6 +1101,25 @@ export class DaemonDispatchLifecycle {
     );
   }
 
+  /**
+   * Fails every unfinished execution that replies to the given output, which interrupts its
+   * agent through the usual hub action. Used when a person stops a run from the provider.
+   */
+  async stopExecutionsForOutput(
+    outputContext: Readonly<Record<string, string>>,
+    reason: string,
+  ): Promise<number> {
+    const executions =
+      await this.options.database.findActiveAgentExecutionsForOutputContext(outputContext);
+    const stopped = await Promise.all(
+      executions.map(async (execution) => {
+        await this.waitForPendingStreamHandlers(execution.id);
+        return (await this.failAgentExecution(execution.id, reason)) !== undefined;
+      }),
+    );
+    return stopped.filter(Boolean).length;
+  }
+
   private async startAgentExecution(executionId: string): Promise<void> {
     const alreadyStarted = this.startedExecutions.has(executionId);
     this.startedExecutions.add(executionId);

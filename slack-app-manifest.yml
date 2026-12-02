@@ -1,8 +1,8 @@
 display_information:
   name: Paseo
 features:
-  assistant_view:
-    assistant_description: Runs your Paseo agents from Slack.
+  agent_view:
+    agent_description: Runs your Paseo agents from Slack.
   bot_user:
     display_name: Paseo
     always_online: false
@@ -21,6 +21,7 @@ settings:
   event_subscriptions:
     bot_events:
       - app_mention
+      - agent_session_stopped
   interactivity:
     is_enabled: false
   org_deploy_enabled: false

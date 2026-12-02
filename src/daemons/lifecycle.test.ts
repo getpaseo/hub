@@ -531,6 +531,83 @@ describe("durable Hub action acknowledgement state", () => {
   });
 });
 
+describe("stopping runs from the provider", () => {
+  it("fails and interrupts only the unfinished runs that reply to the given output", async () => {
+    const database = createMemoryDatabase({ now: () => new Date("2026-01-01T00:00:00.000Z") });
+    const thread = { provider: "slack", teamId: "T1", channelId: "C1", threadTs: "1.000001" };
+    const otherThread = { ...thread, threadTs: "2.000002" };
+    await seedRunningExecution(database, EXECUTION_ID, "session-stop", thread);
+    await seedRunningExecution(
+      database,
+      "00000000-0000-4000-8000-000000000002",
+      "session-other",
+      otherThread,
+    );
+    const failures: string[] = [];
+    const connection = new AcknowledgementConnection();
+    const lifecycle = createDaemonDispatchLifecycle({
+      database,
+      publicBaseUrl: "http://hub.test",
+      completionTokenSecret: "test-secret",
+      connectionForDaemon: (daemonId) => (daemonId === DAEMON_ID ? connection : undefined),
+      providers: [
+        {
+          name: "slack",
+          eventNames: ["slack.mention"],
+          match: () => Promise.resolve([]),
+          onAgentExecutionFailed: async (_context, _output, reason) => {
+            failures.push(reason);
+          },
+        },
+      ],
+    });
+
+    assert.equal(await lifecycle.stopExecutionsForOutput(thread, "Stopped from Slack by U1"), 1);
+
+    assert.equal((await database.findAgentExecutionById(EXECUTION_ID))?.status, "failed");
+    assert.equal(
+      (await database.findAgentExecutionById("00000000-0000-4000-8000-000000000002"))?.status,
+      "spawning",
+    );
+    assert.deepEqual(connection.actions, ["interrupt"]);
+    assert.deepEqual(failures, ["Stopped from Slack by U1"]);
+    assert.equal(await lifecycle.stopExecutionsForOutput(thread, "Stopped from Slack"), 0);
+    await lifecycle.stop();
+  });
+});
+
+async function seedRunningExecution(
+  database: ReturnType<typeof createMemoryDatabase>,
+  executionId: string,
+  sessionId: string,
+  outputContext: Record<string, string>,
+): Promise<void> {
+  await database.insertAgentExecution({
+    id: executionId,
+    organizationId: "org-stop-test",
+    projectId: "project-stop-test",
+    machineId: null,
+    daemonId: DAEMON_ID,
+    triggerContext: { provider: "slack" },
+    outputContext,
+    configurationRevisionId: "revision-stop-test",
+  });
+  await database.saveAgentSession({
+    id: sessionId,
+    organizationId: "org-stop-test",
+    projectId: "project-stop-test",
+    continuationKey: null,
+    daemonId: DAEMON_ID,
+    agentId: `agent-${sessionId}`,
+    workspaceId: "workspace",
+    compatibility: "test",
+    capabilityTokenHash: "test",
+    tools: [],
+    creationOptions: { provider: "codex", cwd: "/workspace", env: {} },
+  });
+  await database.attachExecutionToSession(executionId, sessionId);
+}
+
 /** Polls until the execution leaves `spawning`, and returns its last state either way. */
 async function settledExecution(
   read: () => Promise<AgentExecutionRecord | undefined>,

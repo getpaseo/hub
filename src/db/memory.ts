@@ -2119,6 +2119,19 @@ class MemoryDatabase implements Database {
     );
   }
 
+  async findActiveAgentExecutionsForOutputContext(
+    outputContext: Readonly<Record<string, string>>,
+  ): Promise<AgentExecutionRecord[]> {
+    return Array.from(this.agentExecutions.values()).filter((execution) => {
+      if (execution.status !== "spawning" && execution.status !== "running") return false;
+      const stored = execution.outputContext;
+      if (typeof stored !== "object" || stored === null) return false;
+      return Object.entries(outputContext).every(
+        ([key, value]) => Reflect.get(stored, key) === value,
+      );
+    });
+  }
+
   async findPendingAgentExecutions(): Promise<AgentExecutionRecord[]> {
     return Array.from(this.agentExecutions.values()).filter(
       (execution) => execution.status === "spawning" || execution.status === "running",
