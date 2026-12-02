@@ -225,6 +225,12 @@ export const TriggerExportSchema = z
     enabled: z.boolean(),
     format: z.enum(["single_run", "legacy_multistep"]),
     yaml: z.string(),
+    organizationId: z.uuid().optional(),
+    organizationSlug: z.string().optional(),
+    configurationDigest: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
   })
   .strict()
   .openapi("TriggerExport");
@@ -235,8 +241,19 @@ export const WebhookSecretSchema = z
   .strict()
   .openapi("WebhookSecret");
 
+export const TriggerExecutionQuerySchema = z.object({
+  executionId: z.uuid(),
+  runId: z.uuid(),
+  daemonId: z.uuid(),
+});
+
+export const TriggerExecutionStateSchema = z.object({
+  state: z.enum(["pending", "succeeded", "failed"]),
+  summary: z.string().optional(),
+});
+
 export const TriggerListSchema = z
-  .object({ triggers: z.array(TriggerExportSchema) })
+  .object({ triggers: z.array(TriggerExportSchema), executionRead: z.literal(true).optional() })
   .strict()
   .openapi("TriggerList");
 

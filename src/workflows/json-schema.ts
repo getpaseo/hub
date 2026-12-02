@@ -22,7 +22,11 @@ export function compileFinishExecutionArguments(
 ): CompiledJsonSchema {
   return compileJsonSchema(
     outputSchema === undefined
-      ? { type: "object", properties: {}, additionalProperties: false }
+      ? {
+          type: "object",
+          properties: { output: { type: "string", maxLength: 8_000 } },
+          additionalProperties: false,
+        }
       : finishExecutionArgumentsSchema(outputSchema),
   );
 }

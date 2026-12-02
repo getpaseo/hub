@@ -25,6 +25,19 @@ export function createPublicOperations(
   clock: DaemonClock = { nowDate: () => new Date() },
 ): PublicOperations {
   return {
+    async readTriggerExecution(authorization, input) {
+      try {
+        const execution = await repository.readTriggerExecution(
+          authorization.organizationId,
+          input,
+        );
+        return execution === undefined
+          ? { status: "execution_not_found" }
+          : { status: "execution_found", ...execution };
+      } catch (error) {
+        return storageUnavailableOrThrow(error);
+      }
+    },
     async rotateWebhookSecret(authorization, triggerId) {
       try {
         const result = await triggerCapability(
@@ -43,6 +56,7 @@ export function createPublicOperations(
         return {
           status: "listed",
           triggers: await triggerCapability(capabilities, authorization.organizationId).list(),
+          ...(authorization.scopes.includes("runs:read") ? { executionRead: true as const } : {}),
         };
       } catch (error) {
         return storageUnavailableOrThrow(error);

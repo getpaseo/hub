@@ -158,10 +158,13 @@ export interface PublicTrigger {
   enabled: boolean;
   format: "single_run" | "legacy_multistep";
   yaml: string;
+  organizationId?: string;
+  organizationSlug?: string;
+  configurationDigest?: string;
 }
 
 export type ListTriggersResult =
-  | { status: "listed"; triggers: readonly PublicTrigger[] }
+  | { status: "listed"; triggers: readonly PublicTrigger[]; executionRead?: true }
   | InfrastructureUnavailable;
 
 export type RotateWebhookSecretResult =
@@ -169,7 +172,27 @@ export type RotateWebhookSecretResult =
   | { status: "webhook_not_found" }
   | InfrastructureUnavailable;
 
+export interface TriggerExecutionLookup {
+  executionId: string;
+  runId: string;
+  daemonId: string;
+}
+
+export interface TriggerExecutionState {
+  state: "pending" | "succeeded" | "failed";
+  summary?: string;
+}
+
+export type TriggerExecutionResult =
+  | ({ status: "execution_found" } & TriggerExecutionState)
+  | { status: "execution_not_found" }
+  | InfrastructureUnavailable;
+
 export interface PublicOperations {
+  readTriggerExecution(
+    authorization: PublicAuthorization,
+    input: TriggerExecutionLookup,
+  ): Promise<TriggerExecutionResult>;
   rotateWebhookSecret(
     authorization: PublicAuthorization,
     triggerId: string,
@@ -204,6 +227,10 @@ export interface PublicOperations {
 }
 
 export interface PublicOperationRepository {
+  readTriggerExecution(
+    organizationId: string,
+    input: TriggerExecutionLookup,
+  ): Promise<TriggerExecutionState | undefined>;
   listActiveProjects(organizationId: string): Promise<readonly PublicProject[]>;
   listConfigurationResources(organizationId: string): Promise<ConfigurationResources>;
   listSetupResources(organizationId: string): Promise<SetupResources>;

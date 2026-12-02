@@ -53,7 +53,7 @@ export const finishExecutionToolName = "finish_execution" as const;
 
 function finishExecutionToolDescription(outputSchema: JsonValue | undefined): string {
   return outputSchema === undefined
-    ? "Completes this execution and records its optional structured output."
+    ? "Completes this execution and records its optional text summary."
     : "Completes this execution and records the configured structured output.";
 }
 

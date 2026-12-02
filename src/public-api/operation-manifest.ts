@@ -8,6 +8,7 @@ import type {
   ListSetupResourcesResult,
   ListProjectsResult,
   ListTriggersResult,
+  TriggerExecutionResult,
   RotateWebhookSecretResult,
   PublicOperations,
   ValidateConfigurationResult,
@@ -22,6 +23,8 @@ import {
   InstalledTriggerSchema,
   ProjectListSchema,
   TriggerListSchema,
+  TriggerExecutionQuerySchema,
+  TriggerExecutionStateSchema,
   ConfigurationResourcesSchema,
   SetupResourcesSchema,
   ValidatedConfigurationSchema,
@@ -34,6 +37,7 @@ import {
 export type PublicOperationId =
   | "rotateWebhookSecret"
   | "listTriggers"
+  | "readTriggerExecution"
   | "validateTrigger"
   | "installTrigger"
   | "listProjects"
@@ -49,6 +53,7 @@ export interface PublicOperationDefinition {
   method: "get" | "post";
   path: string;
   scope: ApiKeyScope;
+  querySchema?: typeof TriggerExecutionQuerySchema;
   requestSchema?:
     | typeof InstallConfigurationRequestSchema
     | typeof DispatchManualRunRequestSchema
@@ -61,6 +66,7 @@ export interface PublicOperationDefinition {
     | typeof ValidatedConfigurationSchema
     | typeof ProjectListSchema
     | typeof TriggerListSchema
+    | typeof TriggerExecutionStateSchema
     | typeof ConfigurationResourcesSchema
     | typeof SetupResourcesSchema
     | typeof DispatchedManualRunSchema
@@ -71,6 +77,7 @@ export interface PublicOperationDefinition {
     | "webhook-secret"
     | "trigger-validation"
     | "triggers"
+    | "trigger-execution"
     | "trigger-installation"
     | "projects"
     | "configuration-resources"
@@ -91,6 +98,7 @@ export interface PublicOperationDefinition {
     | RotateWebhookSecretResult
     | ListProjectsResult
     | ListTriggersResult
+    | TriggerExecutionResult
     | ValidateTriggerResult
     | InstallTriggerResult
     | ListConfigurationResourcesResult
@@ -150,6 +158,31 @@ export const publicOperationManifest: readonly PublicOperationDefinition[] = [
       503: "Hub authentication or storage is unavailable.",
     },
     invoke: (operations, authorization) => operations.listTriggers(authorization),
+  },
+  {
+    id: "readTriggerExecution",
+    method: "get",
+    path: "/api/v1/trigger-execution",
+    scope: "runs:read",
+    querySchema: TriggerExecutionQuerySchema,
+    successSchema: TriggerExecutionStateSchema,
+    successStatus: 200,
+    resultMapping: "trigger-execution",
+    summary: "Read the state of a trigger execution",
+    description:
+      "Returns the state and any summary of an organization execution by its run, daemon, and execution IDs.",
+    tag: "Runs",
+    responses: {
+      200: "The execution state.",
+      401: "The bearer credential is missing, malformed, or revoked.",
+      403: "The bearer credential lacks runs:read.",
+      404: "No execution matches the supplied IDs in the organization.",
+      400: "A query parameter is missing or invalid.",
+      500: "The operation failed unexpectedly.",
+      503: "Hub authentication or storage is unavailable.",
+    },
+    invoke: (operations, authorization, input) =>
+      operations.readTriggerExecution(authorization, TriggerExecutionQuerySchema.parse(input)),
   },
   {
     id: "validateTrigger",

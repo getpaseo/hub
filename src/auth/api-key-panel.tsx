@@ -86,6 +86,11 @@ const SCOPE_OPTIONS = [
     description: "Dispatch manual runs for a project",
   },
   {
+    value: "runs:read",
+    label: "Read run results",
+    description: "Read the state and summary of a known trigger execution",
+  },
+  {
     value: "daemons:enroll",
     label: "Enroll daemons",
     description: "Issue a daemon enrollment token",

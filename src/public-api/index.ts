@@ -9,6 +9,7 @@ import type {
   IssueEnrollmentTokenResult,
   ListProjectsResult,
   ListTriggersResult,
+  TriggerExecutionResult,
   RotateWebhookSecretResult,
   ListConfigurationResourcesResult,
   ListSetupResourcesResult,
@@ -24,6 +25,7 @@ import {
   InstalledTriggerSchema,
   ProjectListSchema,
   TriggerListSchema,
+  TriggerExecutionStateSchema,
   ConfigurationResourcesSchema,
   SetupResourcesSchema,
   ProblemSchema,
@@ -47,6 +49,7 @@ type PublicOperationResult =
   | ValidateTriggerResult
   | InstallTriggerResult
   | ListTriggersResult
+  | TriggerExecutionResult
   | ListProjectsResult
   | ListConfigurationResourcesResult
   | ListSetupResourcesResult
@@ -218,16 +221,26 @@ async function execute(
     }
     input = parsed.data;
   }
+  if (definition.querySchema !== undefined) {
+    const parsed = definition.querySchema.safeParse(
+      Object.fromEntries(new URL(request.url).searchParams),
+    );
+    if (!parsed.success) return validationProblem(requestId, parsed.error.issues);
+    input = parsed.data;
+  }
   const result = await definition.invoke(operations, access, input);
   if (definition.resultMapping === "triggers") {
     if (!isTriggersResult(result)) throw new Error("invalid triggers operation result");
     return triggersResponse(requestId, result);
   }
+  if (definition.resultMapping === "trigger-execution") {
+    return triggerExecutionResponse(requestId, result);
+  }
   return operationResponse(definition.resultMapping, requestId, result);
 }
 
 function operationResponse(
-  mapping: Exclude<PublicOperationDefinition["resultMapping"], "triggers">,
+  mapping: Exclude<PublicOperationDefinition["resultMapping"], "triggers" | "trigger-execution">,
   requestId: string,
   result: PublicOperationResult,
 ): Response {
@@ -269,6 +282,28 @@ function operationResponse(
   return assertNever(mapping);
 }
 
+function triggerExecutionResponse(requestId: string, result: PublicOperationResult): Response {
+  if (result.status === "execution_found") {
+    const response = success(requestId, 200, TriggerExecutionStateSchema, {
+      state: result.state,
+      ...(result.summary === undefined ? {} : { summary: result.summary }),
+    });
+    response.headers.set("cache-control", "no-store");
+    return response;
+  }
+  if (result.status === "execution_not_found") {
+    return problem(
+      requestId,
+      404,
+      "not_found",
+      "Not found",
+      "No matching execution belongs to this organization.",
+    );
+  }
+  if (result.status === "infrastructure_unavailable") return infrastructureProblem(requestId);
+  throw new Error("invalid execution operation result");
+}
+
 function webhookSecretResponse(requestId: string, result: PublicOperationResult): Response {
   if (result.status === "rotated") {
     const response = success(requestId, 200, WebhookSecretSchema, {
@@ -293,7 +328,10 @@ function webhookSecretResponse(requestId: string, result: PublicOperationResult)
 
 function triggersResponse(requestId: string, result: ListTriggersResult): Response {
   return result.status === "listed"
-    ? success(requestId, 200, TriggerListSchema, { triggers: result.triggers })
+    ? success(requestId, 200, TriggerListSchema, {
+        triggers: result.triggers,
+        ...(result.executionRead ? { executionRead: true } : {}),
+      })
     : infrastructureProblem(requestId);
 }
 

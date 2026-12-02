@@ -1,3 +1,7 @@
+import {
+  HUB_TRIGGER_EXECUTION_ENV,
+  triggerExecutionDigest,
+} from "../triggers/execution-identity.js";
 import { DaemonAgentError } from "./agents/index.js";
 import { AgentSessions, AgentSessionError } from "../agent-sessions/index.js";
 import type { AgentEvent } from "./agents/index.js";
@@ -599,11 +603,35 @@ export class DaemonDispatchLifecycle {
       provider,
       hubExecutionEnv.executionId,
     );
+    const { [HUB_TRIGGER_EXECUTION_ENV]: _authoredIdentity, ...env } = materialized.env;
+    const revision = await this.options.database.findProjectConfigurationRevision(
+      intent.projectId,
+      intent.configurationRevisionId,
+    );
+    const evidence = revision?.sourceEvidence;
+    if (
+      revision?.organizationId === intent.organizationId &&
+      evidence &&
+      typeof evidence === "object" &&
+      "kind" in evidence &&
+      evidence.kind === "organization_trigger_adapter" &&
+      "triggerId" in evidence &&
+      typeof evidence.triggerId === "string"
+    ) {
+      env[HUB_TRIGGER_EXECUTION_ENV] = JSON.stringify({
+        daemonId: intent.environment.daemonId,
+        organizationId: intent.organizationId,
+        triggerId: evidence.triggerId,
+        runId: intent.triggerRunId,
+        executionId: hubExecutionEnv.executionId,
+        configurationDigest: triggerExecutionDigest(revision),
+      });
+    }
     return buildCreateAgentOptions(
       materialized.intent,
       hubExecutionEnv,
       this.executionCapabilities,
-      materialized.env,
+      env,
     );
   }
 
@@ -1126,14 +1154,16 @@ export class DaemonDispatchLifecycle {
       existing.launchIntent?.outputSchema === undefined || options.output === undefined
         ? undefined
         : jsonValue(options.output);
+    const summary = typeof options.output === "string" ? options.output.trim().slice(0, 8_000) : "";
     const transition = await this.transitionTerminalAgentExecution(
       executionId,
       "succeeded",
       {
-        result:
-          structuredOutput === undefined
-            ? { status: "succeeded" }
-            : { status: "succeeded", output: options.output },
+        result: {
+          status: "succeeded",
+          ...(structuredOutput === undefined ? {} : { output: options.output }),
+          ...(summary === "" ? {} : { summary }),
+        },
         completedByAgent: options.completedByAgent === true,
       },
       {

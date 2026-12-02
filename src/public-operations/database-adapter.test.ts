@@ -61,6 +61,67 @@ describe("public manual-run project resolution", () => {
   });
 });
 
+describe("public trigger execution lookup", () => {
+  it("returns a summary only to the execution's organization and exact run and target daemon", async () => {
+    const database = createMemoryDatabase({ organizationIds: ["org-a", "org-b"] });
+    const execution = await database.insertAgentExecution({
+      organizationId: "org-a",
+      projectId: "project",
+      machineId: null,
+      daemonId: "daemon-a",
+      triggerContext: {},
+      outputContext: {},
+      configurationRevisionId: "revision",
+      launchIntent: {
+        kind: "launch_machine",
+        organizationId: "org-a",
+        projectId: "project",
+        triggerRunId: "run-a",
+        triggerName: "demo",
+        environmentName: "runner",
+        environment: {
+          kind: "daemon",
+          daemonId: "daemon-a",
+          authoredSlug: "runner",
+          cwd: "/workspace",
+        },
+        prompt: "Summarize the event",
+        agent: { provider: "codex", mode: "default" },
+        allowOutputs: [],
+        autoArchive: true,
+        background: false,
+        triggerContext: {},
+        outputContext: {},
+        configurationRevisionId: "revision",
+        hubConfig: { environments: [], triggers: [] },
+      },
+    });
+    const lookup = { executionId: execution.id, runId: "run-a", daemonId: "daemon-a" };
+    const repository = createDatabasePublicOperationRepository(database);
+    assert.deepEqual(await repository.readTriggerExecution("org-a", lookup), { state: "pending" });
+    await database.transitionAgentExecution(execution.id, "succeeded", {
+      result: {
+        status: "succeeded",
+        summary: "Verified summary",
+        output: { private: "not returned" },
+      },
+    });
+    assert.deepEqual(await repository.readTriggerExecution("org-a", lookup), {
+      state: "succeeded",
+      summary: "Verified summary",
+    });
+    assert.equal(await repository.readTriggerExecution("org-b", lookup), undefined);
+    assert.equal(
+      await repository.readTriggerExecution("org-a", { ...lookup, daemonId: "daemon-b" }),
+      undefined,
+    );
+    assert.equal(
+      await repository.readTriggerExecution("org-a", { ...lookup, runId: "run-b" }),
+      undefined,
+    );
+  });
+});
+
 function triggerYaml(enabled: boolean): string {
   return `name: deploy
 enabled: ${String(enabled)}

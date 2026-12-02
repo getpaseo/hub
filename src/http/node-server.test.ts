@@ -305,6 +305,7 @@ describe("HTTP failure ownership", () => {
     const operations: PublicOperations = {
       rotateWebhookSecret: failOperation,
       listTriggers: failOperation,
+      readTriggerExecution: failOperation,
       validateTrigger: failOperation,
       installTrigger: failOperation,
       listProjects: failOperation,

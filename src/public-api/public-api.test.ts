@@ -34,6 +34,7 @@ const authorization = {
     "configuration:validate",
     "configuration:install",
     "runs:dispatch",
+    "runs:read",
     "daemons:enroll",
   ] as const,
 };
@@ -130,6 +131,35 @@ describe("public API interface", () => {
       assert.equal(ProblemSchema.parse(await response.json()).code, code, name);
       if (expectedStatus === 401) assert.equal(response.headers.get("www-authenticate"), "Bearer");
     }
+  });
+
+  it("requires valid scoped identifiers to read a trigger execution state", async () => {
+    const ids = { executionId: randomUUID(), runId: randomUUID(), daemonId: randomUUID() };
+    const api = createPublicApi(
+      { status: "enabled", authenticator: authenticator() },
+      {
+        ...successfulOperations(),
+        readTriggerExecution: async (access, input) => {
+          assert.deepEqual(access.scopes, ["runs:read"]);
+          return {
+            status: input.runId === ids.runId ? "execution_found" : "execution_not_found",
+            state: "succeeded",
+          };
+        },
+      },
+    );
+    const lookup = (params: Record<string, string>) =>
+      api.handle(
+        new Request("https://hub.test/api/v1/trigger-execution?" + new URLSearchParams(params), {
+          headers: { authorization: "Bearer valid" },
+        }),
+      );
+    const response = await lookup(ids);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), { state: "succeeded" });
+    assert.equal((await lookup({ executionId: ids.executionId })).status, 400);
+    assert.equal((await lookup({ ...ids, runId: randomUUID() })).status, 404);
   });
 
   it("maps direct success representations and domain failures for every operation", async () => {
@@ -300,6 +330,7 @@ describe("generated public OpenAPI", () => {
       "/api/v1/manual-runs",
       "/api/v1/projects",
       "/api/v1/setup-resources",
+      "/api/v1/trigger-execution",
       "/api/v1/triggers",
       "/api/v1/triggers/install",
       "/api/v1/triggers/validate",
@@ -319,6 +350,7 @@ describe("generated public OpenAPI", () => {
         ["200", "401", "403", "500", "503"],
       ],
       "/api/v1/setup-resources": ["configuration:validate", ["200", "401", "403", "500", "503"]],
+      "/api/v1/trigger-execution": ["runs:read", ["200", "400", "401", "403", "404", "500", "503"]],
       "/api/v1/triggers": ["configuration:validate", ["200", "401", "403", "500", "503"]],
       "/api/v1/projects": ["projects:read", ["200", "401", "403", "500", "503"]],
       "/api/v1/manual-runs": [
@@ -331,6 +363,7 @@ describe("generated public OpenAPI", () => {
       const operation =
         path === "/api/v1/projects" ||
         path === "/api/v1/triggers" ||
+        path === "/api/v1/trigger-execution" ||
         path === "/api/v1/configuration-resources" ||
         path === "/api/v1/setup-resources"
           ? publicOpenApiDocument.paths?.[path]?.get
@@ -423,6 +456,7 @@ function authenticator(
 
 function successfulOperations(): PublicOperations {
   return {
+    readTriggerExecution: () => Promise.resolve({ status: "execution_found", state: "failed" }),
     rotateWebhookSecret: () => Promise.resolve({ status: "webhook_not_found" }),
     listTriggers: () =>
       Promise.resolve({

@@ -106,6 +106,7 @@ for (const definition of publicOperationManifest) {
     description: definition.description,
     tags: [definition.tag],
     security: [{ bearerAuth: [] }],
+    ...(definition.querySchema === undefined ? {} : { request: { query: definition.querySchema } }),
     ...(definition.requestSchema === undefined
       ? {}
       : {

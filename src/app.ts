@@ -1,3 +1,4 @@
+import { triggerExecutionDigest } from "./triggers/execution-identity.js";
 import { createExecutionLauncher } from "./agent-executions/launcher.js";
 import { createWebhookProvider, handleWebhookDelivery } from "./triggers/webhook/index.js";
 import { createScheduleSource, createScheduleProvider } from "./triggers/schedule/index.js";
@@ -401,14 +402,26 @@ function createAppPublicOperations(
         return {
           rotateWebhookSecret: (triggerId) => database.webhooks.rotate(organizationId, triggerId),
           async list() {
+            const organizationSlug = await database.findOrganizationSlugById(organizationId);
+            const organizationIdentity =
+              organizationSlug === undefined
+                ? { organizationId }
+                : { organizationId, organizationSlug };
             return Promise.all(
-              (await store.list()).map(async (trigger) => ({
-                id: trigger.id,
-                name: trigger.name,
-                enabled: trigger.enabled,
-                format: trigger.format,
-                yaml: (await store.activeRevision(trigger)).yaml,
-              })),
+              (await store.list()).map(async (trigger) => {
+                const revision = await store.activeRevision(trigger);
+                return Object.assign(
+                  {
+                    id: trigger.id,
+                    name: trigger.name,
+                    enabled: trigger.enabled,
+                    format: trigger.format,
+                    yaml: revision.yaml,
+                    configurationDigest: triggerExecutionDigest(revision),
+                  },
+                  organizationIdentity,
+                );
+              }),
             );
           },
           async validate(yaml) {

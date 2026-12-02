@@ -8,6 +8,29 @@ export function createDatabasePublicOperationRepository(
 ): PublicOperationRepository {
   const deploymentProjects = new DeploymentProjects(database);
   return {
+    async readTriggerExecution(organizationId, input) {
+      const execution = await database.findAgentExecutionById(input.executionId);
+      if (
+        execution?.organizationId !== organizationId ||
+        execution.daemonId !== input.daemonId ||
+        execution.launchIntent?.triggerRunId !== input.runId
+      )
+        return undefined;
+      const state =
+        execution.status === "succeeded" || execution.status === "failed"
+          ? execution.status
+          : "pending";
+      const result = execution.result;
+      const summary =
+        state === "succeeded" &&
+        result !== null &&
+        typeof result === "object" &&
+        "summary" in result &&
+        typeof result.summary === "string"
+          ? result.summary
+          : undefined;
+      return { state, ...(summary === undefined ? {} : { summary }) };
+    },
     async listActiveProjects(organizationId) {
       return (await database.listProjectsForOrganization(organizationId))
         .filter((project) => project.status === "active")
