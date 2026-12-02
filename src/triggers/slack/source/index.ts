@@ -28,7 +28,7 @@ export function createSlackEventSource(options: CreateSlackEventSourceOptions): 
       accept: (input) => options.accept(input),
     });
     return {
-      start: (handler) => webhook.start(handler),
+      start: (handler, controls) => webhook.start(handler, controls),
       stop: () => webhook.stop(),
       request: (request) => webhook.handle(request),
       status: () => ({ state: "stopped" }),

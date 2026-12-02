@@ -183,6 +183,48 @@ describe("Slack webhook", () => {
     assert.equal(dispatches, 0);
   });
 
+  it("stops the thread's runs when someone presses Slack's stop button", async () => {
+    let accepted = false;
+    const stops: Array<{ outputContext: Readonly<Record<string, string>>; reason: string }> = [];
+    const endpoint = source(() => {
+      accepted = true;
+      return Promise.reject(new Error("a stop is not a trigger"));
+    });
+    await endpoint.start(() => Promise.reject(new Error("a stop is not dispatched")), {
+      stopRunsForOutput: (outputContext, reason) => {
+        stops.push({ outputContext, reason });
+        return Promise.resolve(1);
+      },
+    });
+
+    const response = await endpoint.handle(request(stoppedEnvelope()));
+
+    assert.equal(response.status, 200);
+    assert.equal(accepted, false);
+    assert.deepEqual(stops, [
+      {
+        outputContext: {
+          provider: "slack",
+          teamId: "T123",
+          channelId: "C123",
+          threadTs: "1699999999.000001",
+        },
+        reason: "Stopped from Slack by U123",
+      },
+    ]);
+  });
+
+  it("acknowledges Slack's stop button when it cannot stop anything", async () => {
+    const endpoint = source(() => Promise.reject(new Error("a stop is not a trigger")));
+    await endpoint.start(() => Promise.reject(new Error("a stop is not dispatched")), {
+      stopRunsForOutput: () => Promise.reject(new Error("database offline")),
+    });
+    assert.equal((await endpoint.handle(request(stoppedEnvelope()))).status, 200);
+
+    const withoutControls = source(() => Promise.reject(new Error("a stop is not a trigger")));
+    assert.equal((await withoutControls.handle(request(stoppedEnvelope()))).status, 200);
+  });
+
   it("rejects unauthenticated, wrong-app, oversized, and unavailable handoffs", async () => {
     const endpoint = source(() => Promise.reject(new Error("database offline")));
     const unsigned = new Request("https://hub.test/api/integrations/slack/events", {
@@ -250,6 +292,24 @@ function mentionEnvelope() {
       ts: "1700000000.000100",
       thread_ts: "1699999999.000001",
       event_ts: "1700000000.000100",
+    },
+  };
+}
+
+function stoppedEnvelope() {
+  return {
+    type: "event_callback",
+    team_id: "T123",
+    api_app_id: APP_ID,
+    event_id: "Ev124",
+    event_time: 1_700_000_900,
+    event: {
+      type: "agent_session_stopped",
+      channel: "C123",
+      thread_ts: "1699999999.000001",
+      event_ts: "1700000000.000200",
+      streaming_message_ts: [],
+      user: "U123",
     },
   };
 }
