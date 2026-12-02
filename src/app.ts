@@ -290,8 +290,13 @@ export function createHubApplication(options: HubRuntimeOptions): HubApplication
         daemonModule === null || daemonModule === undefined
           ? undefined
           : {
-              stopRunsForOutput: (outputContext, reason) =>
-                daemonModule.lifecycle.stopExecutionsForOutput(outputContext, reason),
+              stopRunsForOutput: async (outputContext, reason) =>
+                (
+                  await daemonModule.lifecycle.stopAgentExecutions({
+                    reason,
+                    matches: (work) => outputContextContains(work.outputContext, outputContext),
+                  })
+                ).executions.length,
             };
       await Promise.all(
         activeSources.map(async (source) => source.start(workflowDispatcher, controls)),
@@ -635,4 +640,12 @@ function buildAppDispatcherOptions(
             daemonModule.lifecycle.notifyWorkflowRunTerminal(run),
         }),
   };
+}
+
+function outputContextContains(
+  stored: unknown,
+  expected: Readonly<Record<string, string>>,
+): boolean {
+  if (typeof stored !== "object" || stored === null) return false;
+  return Object.entries(expected).every(([key, value]) => Reflect.get(stored, key) === value);
 }
