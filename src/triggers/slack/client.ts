@@ -84,6 +84,14 @@ export interface SlackBotClient {
     messageTs: string;
     name: string;
   }): Promise<void>;
+  /** Shows, or with an empty `status` clears, Slack's "is working…" line under a thread. */
+  setThreadStatus?(input: {
+    organizationId: string;
+    teamId: string;
+    channelId: string;
+    threadTs: string;
+    status: string;
+  }): Promise<void>;
   readThreadMessages?(input: {
     organizationId: string;
     teamId: string;
@@ -341,6 +349,14 @@ export function createSlackBotClient(options: {
         "reactions.remove",
         { channel: input.channelId, timestamp: input.messageTs, name: input.name },
         ["no_reaction", ...SLACK_REACTION_TARGET_GONE],
+      ),
+    setThreadStatus: (input) =>
+      call(
+        input.organizationId,
+        input.teamId,
+        "assistant.threads.setStatus",
+        { channel_id: input.channelId, thread_ts: input.threadTs, status: input.status },
+        [...SLACK_REACTION_TARGET_GONE],
       ),
     readThreadMessages,
     lookupUserName,

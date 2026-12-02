@@ -116,7 +116,13 @@ export function createSlackTriggerProvider(options: {
   client: SlackBotClient;
   attachments?: AttachmentCapabilityRegistry;
   billingUrlForOrganization?: (organizationId: string) => Promise<string>;
+  /**
+   * Whether the workspace's install granted `assistant:write`. Without it Slack refuses the
+   * thread status call, so Hub skips it instead of logging a failure on every run.
+   */
+  threadStatusAvailable?: (organizationId: string, teamId: string) => Promise<boolean>;
 }): TriggerProvider<"slack", SlackTriggerContext, SlackOutputContext, SlackMaterializedContext> {
+  const threadStatus = createThreadStatus(options.client, options.threadStatusAvailable);
   return {
     name: "slack",
     eventNames: ["slack.mention"],
@@ -315,14 +321,17 @@ export function createSlackTriggerProvider(options: {
     async onAgentExecutionStarted(context, _outputContext, reactionState) {
       if (slackReactionPhase(reactionState) === "started") return reactionState;
       await replaceReaction(options.client, context.target, "eyes", "hourglass_flowing_sand");
+      await threadStatus.show(context.target);
       return { phase: "started" };
     },
     async onAgentExecutionCompleted(context, _outputContext, _result, reactionState) {
+      await threadStatus.clear(context.target);
       await removeReactionForPhase(options.client, context.target, reactionState, "started");
       await addReaction(options.client, context.target, "white_check_mark");
       return null;
     },
     async onAgentExecutionFailed(context, _output, reason, reactionState) {
+      await threadStatus.clear(context.target);
       await failWithNotice(
         options.client,
         context.target,
@@ -337,6 +346,7 @@ export function createSlackTriggerProvider(options: {
     },
     async onMachineTerminated(context, reason, reactionState) {
       if (reason === "launch_failed" || reason === "daemon_disconnected") {
+        await threadStatus.clear(context.target);
         await failWithNotice(
           options.client,
           context.target,
@@ -347,6 +357,42 @@ export function createSlackTriggerProvider(options: {
       }
       return reactionState;
     },
+  };
+}
+
+const SLACK_THREAD_STATUS_WORKING = "is working…";
+
+/**
+ * Slack's native "<app> is working…" line under the thread, shown while the agent runs. It is
+ * cosmetic on top of the reactions, so every failure is reported and swallowed. Slack clears it
+ * when the bot posts in the thread; Hub clears it too, for runs that finish without replying.
+ */
+function createThreadStatus(
+  client: SlackBotClient,
+  available: ((organizationId: string, teamId: string) => Promise<boolean>) | undefined,
+) {
+  async function set(target: SlackOutputContext, status: string): Promise<void> {
+    if (client.setThreadStatus === undefined || available === undefined) return;
+    try {
+      if (!(await available(target.organizationId, target.teamId))) return;
+      await client.setThreadStatus({
+        organizationId: target.organizationId,
+        teamId: target.teamId,
+        channelId: target.channelId,
+        threadTs: target.threadTs,
+        status,
+      });
+    } catch (error) {
+      reportFailure(
+        error,
+        { operation: "slack.thread.status", component: "triggers", provider: "slack" },
+        { diagnostic: { teamId: target.teamId, channelId: target.channelId } },
+      );
+    }
+  }
+  return {
+    show: (target: SlackOutputContext) => set(target, SLACK_THREAD_STATUS_WORKING),
+    clear: (target: SlackOutputContext) => set(target, ""),
   };
 }
 

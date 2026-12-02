@@ -10,6 +10,13 @@ export const SLACK_REQUIRED_BOT_SCOPES = [
   "users:read",
 ] as const;
 
+/**
+ * Lets Hub show Slack's native "is working…" line while an agent runs. Requested on install but
+ * not required, so a workspace connected before it was added keeps working without reinstalling.
+ */
+export const SLACK_THREAD_STATUS_SCOPE = "assistant:write";
+export const SLACK_REQUESTED_BOT_SCOPES = [...SLACK_REQUIRED_BOT_SCOPES, SLACK_THREAD_STATUS_SCOPE];
+
 const SlackOAuthResponseSchema = z
   .object({
     ok: z.boolean(),
@@ -65,7 +72,7 @@ export function createSlackConnectionClient(options: {
     authorizationUrl(state) {
       const parameters = new URLSearchParams({
         client_id: options.clientId,
-        scope: SLACK_REQUIRED_BOT_SCOPES.join(","),
+        scope: SLACK_REQUESTED_BOT_SCOPES.join(","),
         redirect_uri: redirectUri,
         state,
       });
