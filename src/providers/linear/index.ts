@@ -195,7 +195,7 @@ export function createLinearRegistration(
               type: LINEAR_REPLY_OUTPUT_TYPE,
               tool: linearReplyOutputTool,
               available: outputContextProvider("linear"),
-              execute: createLinearReplyExecutor({ client: api }),
+              execute: createLinearReplyExecutor({ client: api, database }),
             },
           ],
     requests: [{ name: "linear.events", handle: (request) => webhook.handle(request) }],

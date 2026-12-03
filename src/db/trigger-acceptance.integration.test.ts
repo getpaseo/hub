@@ -377,6 +377,18 @@ describe("trigger acceptance persistence", () => {
       false,
     );
     assert.equal(staleConfirmationAttempts, 0);
+    await receipt("linear-control-later-stop-boundary", new Date("2026-01-08"), {
+      ...sessionPayload("session-3"),
+      occurredAt: "2026-01-08T00:00:00.000Z",
+      agentActivity: { signal: "stop" },
+    });
+    const beforeLaterStop = {
+      agentSessionId: "session-3",
+      linearOrganizationId: "linear-stop-workspace",
+      eventOccurredAt: new Date("2026-01-07T00:00:00.000Z"),
+    };
+    assert.equal(await database.hasLaterLinearAgentSessionTurn(beforeLaterStop), false);
+    assert.equal(await database.hasLaterLinearAgentSessionTerminalBoundary(beforeLaterStop), true);
     const stopped = await database.createAcceptedLinearTriggerRun({
       ...runInput(oldSessionReceipt, "old-session"),
       linearTrigger: {

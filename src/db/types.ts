@@ -1289,6 +1289,10 @@ export interface Database {
   recordLinearTriggerSuppressions(input: RecordLinearTriggerSuppressionsInput): Promise<boolean>;
   /** Whether an accepted prompt in this native session causally follows the supplied turn. */
   hasLaterLinearAgentSessionTurn(input: LinearAgentSessionTurnBoundaryInput): Promise<boolean>;
+  /** Whether a later accepted prompt or Stop makes an older terminal notification stale. */
+  hasLaterLinearAgentSessionTerminalBoundary(
+    input: LinearAgentSessionTurnBoundaryInput,
+  ): Promise<boolean>;
   /**
    * Coalesces a Linear Stop response across processes. The network operation runs outside a
    * database connection; success is durable, while a failed operation releases its retry lease.

@@ -742,6 +742,19 @@ class PgDatabase implements Database {
   async hasLaterLinearAgentSessionTurn(
     input: LinearAgentSessionTurnBoundaryInput,
   ): Promise<boolean> {
+    return this.hasLaterLinearAgentSessionEvent(input, false);
+  }
+
+  async hasLaterLinearAgentSessionTerminalBoundary(
+    input: LinearAgentSessionTurnBoundaryInput,
+  ): Promise<boolean> {
+    return this.hasLaterLinearAgentSessionEvent(input, true);
+  }
+
+  private async hasLaterLinearAgentSessionEvent(
+    input: LinearAgentSessionTurnBoundaryInput,
+    includeStops: boolean,
+  ): Promise<boolean> {
     try {
       const result = await query<{ exists: boolean }>(
         this.pool,
@@ -754,9 +767,9 @@ class PgDatabase implements Database {
              and receipt.payload ->> 'organizationId' = $1
              and receipt.payload -> 'agentSession' ->> 'id' = $2
              and (receipt.payload ->> 'occurredAt')::timestamptz > $3
-             and receipt.payload -> 'agentActivity' ->> 'signal' is distinct from 'stop'
+             and ($4::boolean or receipt.payload -> 'agentActivity' ->> 'signal' is distinct from 'stop')
          ) as "exists"`,
-        [input.linearOrganizationId, input.agentSessionId, input.eventOccurredAt],
+        [input.linearOrganizationId, input.agentSessionId, input.eventOccurredAt, includeStops],
       );
       return result.rows[0]?.exists === true;
     } catch (error) {
@@ -1239,6 +1252,7 @@ class PgDatabase implements Database {
           const deadlineKind = deadlineForWorkflowCompletion(
             workflowDeadlineKind(execution, step, run, observedAt),
             input.executionStatus,
+            input.deadlineCondition,
           );
           if (deadlineKind === "whole_run") {
             const recovery = await timeoutWorkflowRunOnClient(client, run, observedAt);

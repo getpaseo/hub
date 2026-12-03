@@ -139,7 +139,7 @@ export interface LinearTriggerProviderOptions {
         Database,
         | "recordLinearTriggerSuppressions"
         | "confirmLinearAgentSessionStop"
-        | "hasLaterLinearAgentSessionTurn"
+        | "hasLaterLinearAgentSessionTerminalBoundary"
       >
     >;
   executions?: TriggerProviderExecutionControl;
@@ -356,7 +356,7 @@ export function createLinearTriggerProvider(
       if (
         result.outputEmissions !== undefined &&
         (result.outputEmissions[LINEAR_REPLY_OUTPUT_TYPE] ?? 0) === 0 &&
-        !(await linearSessionHasLaterTurn(options.database, triggerContext))
+        !(await linearSessionHasLaterTerminalBoundary(options.database, triggerContext))
       ) {
         await options.client.createAgentActivity({
           linearOrganizationId: triggerContext.event.linear.organization.id,
@@ -806,7 +806,9 @@ async function notifyLinearAgentFailure(
   if (linearAgentReactionPhase(reactionState) === "failed") return reactionState;
   // The stop handler already confirmed the stop; an error would contradict it.
   if (reason === LINEAR_STOPPED_BY_USER_REASON) return { phase: "failed" };
-  if (await linearSessionHasLaterTurn(database, triggerContext)) return { phase: "failed" };
+  if (await linearSessionHasLaterTerminalBoundary(database, triggerContext)) {
+    return { phase: "failed" };
+  }
   await client.createAgentActivity({
     linearOrganizationId: triggerContext.event.linear.organization.id,
     agentSessionId: agentSession.id,
@@ -815,17 +817,17 @@ async function notifyLinearAgentFailure(
   return { phase: "failed" };
 }
 
-async function linearSessionHasLaterTurn(
+async function linearSessionHasLaterTerminalBoundary(
   database: LinearTriggerProviderOptions["database"],
   triggerContext: LinearTriggerContext,
 ): Promise<boolean> {
-  if (database?.hasLaterLinearAgentSessionTurn === undefined) return false;
+  if (database?.hasLaterLinearAgentSessionTerminalBoundary === undefined) return false;
   const agentSession = triggerContext.event.linear.agent_session ?? null;
   const occurredAt = triggerContext.event.linear.occurred_at;
   if (agentSession === null || occurredAt === null) return false;
   const parsedOccurredAt = Date.parse(occurredAt);
   if (!Number.isFinite(parsedOccurredAt)) return false;
-  return database.hasLaterLinearAgentSessionTurn({
+  return database.hasLaterLinearAgentSessionTerminalBoundary({
     linearOrganizationId: triggerContext.event.linear.organization.id,
     agentSessionId: agentSession.id,
     eventOccurredAt: new Date(parsedOccurredAt),

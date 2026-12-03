@@ -537,7 +537,15 @@ class MemoryDatabase implements Database {
     input: LinearAgentSessionTurnBoundaryInput,
   ): Promise<boolean> {
     return Array.from(this.providerEventReceipts.values()).some((candidate) =>
-      isLaterLinearAgentSessionTurn(candidate, input),
+      isLaterLinearAgentSessionEvent(candidate, input, false),
+    );
+  }
+
+  async hasLaterLinearAgentSessionTerminalBoundary(
+    input: LinearAgentSessionTurnBoundaryInput,
+  ): Promise<boolean> {
+    return Array.from(this.providerEventReceipts.values()).some((candidate) =>
+      isLaterLinearAgentSessionEvent(candidate, input, true),
     );
   }
 
@@ -880,6 +888,7 @@ class MemoryDatabase implements Database {
       const deadlineKind = deadlineForWorkflowCompletion(
         workflowDeadlineKind(execution, step, run, observedAt),
         input.executionStatus,
+        input.deadlineCondition,
       );
       if (deadlineKind === "whole_run") {
         this.timeoutWorkflowRun(run.id, observedAt);
@@ -4013,9 +4022,10 @@ function matchesLinearSessionOutput(
   );
 }
 
-function isLaterLinearAgentSessionTurn(
+function isLaterLinearAgentSessionEvent(
   candidate: ProviderEventReceiptRecord,
   input: LinearAgentSessionTurnBoundaryInput,
+  includeStops: boolean,
 ): boolean {
   if (
     candidate.source !== "linear.agent_session" ||
@@ -4024,7 +4034,7 @@ function isLaterLinearAgentSessionTurn(
     candidate.payload["type"] !== "agent_session" ||
     candidate.payload["organizationId"] !== input.linearOrganizationId ||
     linearAgentSessionId(candidate) !== input.agentSessionId ||
-    isLinearAgentSessionStop(candidate)
+    (!includeStops && isLinearAgentSessionStop(candidate))
   ) {
     return false;
   }

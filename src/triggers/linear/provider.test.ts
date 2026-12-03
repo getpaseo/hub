@@ -534,6 +534,55 @@ describe("Linear trigger provider", () => {
     assert.deepEqual(client.createdActivities, []);
   });
 
+  it("does not let a delayed terminal failure contradict a later Stop", async () => {
+    const database = createMemoryDatabase();
+    const { project, revision, store } = await createActiveProjectConfiguration(
+      database,
+      agentSessionConfiguration(),
+      { organizationId: "hub-org" },
+    );
+    const client = new RecordingHistoryClient({ complete: true, comments: [] });
+    const provider = createLinearTriggerProvider({
+      configurationStoreForProject: () => store,
+      client,
+      database,
+    });
+    const original = agentSessionEvent({ occurredAt: "2026-01-02T00:01:00.000Z" });
+    const match = (
+      await provider.match(externalAgentSession(project.id, revision.id, original))
+    )[0];
+    if (!isAcceptedTriggerProviderMatch(match)) throw new Error("expected accepted match");
+    await persistLinearEvent(
+      database,
+      project.id,
+      "linear.agent_session",
+      "later-stop-before-delayed-terminal-failure",
+      agentSessionEvent({
+        occurredAt: "2026-01-02T00:02:00.000Z",
+        agentActivity: {
+          id: "stop-activity",
+          type: "prompt",
+          body: "Stop",
+          createdAt: "2026-01-02T00:02:00.000Z",
+          signal: "stop",
+        },
+        prompt: "Stop",
+        parserMessage: "Stop",
+      }),
+    );
+
+    assert.deepEqual(
+      await provider.onAgentExecutionFailed?.(
+        match.triggerContext,
+        match.outputContext,
+        "agent_interrupted",
+        { phase: "accepted" },
+      ),
+      { phase: "failed" },
+    );
+    assert.deepEqual(client.createdActivities, []);
+  });
+
   it("does not close an agent session that a delivered reply already closed", async () => {
     const { match, acceptedState, provider, client } = await acceptedAgentSession();
     client.createdActivities.length = 0;

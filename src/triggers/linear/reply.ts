@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { withExecutionLink } from "../../agent-executions/reply-link.js";
+import type { Database } from "../../db/types.js";
 import type { OutputExecutor, OutputToolDefinition } from "../../execution-capabilities/outputs.js";
 import type { LinearApiClient } from "../../providers/linear/client.js";
 
@@ -61,11 +62,28 @@ export const linearReplyOutputTool: OutputToolDefinition = {
  * Replies through the native agent session when present, otherwise through an issue comment,
  * threaded under the triggering comment's root when the context carries one.
  */
-export function createLinearReplyExecutor(options: { client: LinearApiClient }): OutputExecutor {
+export function createLinearReplyExecutor(options: {
+  client: LinearApiClient;
+  database?: Pick<
+    Database,
+    "findAgentExecutionById" | "hasLaterLinearAgentSessionTerminalBoundary"
+  >;
+}): OutputExecutor {
   return async function executeLinearReply(input) {
     const args = LinearReplyArgsSchema.parse(input.args);
     const context = LinearReplyOutputContextSchema.parse(input.outputContext);
     if (context.agentSessionId !== null) {
+      if (
+        args.kind === "response" &&
+        (await staleLinearAgentSessionReply(
+          options.database,
+          input.agentExecutionId,
+          context.linearOrganizationId,
+          context.agentSessionId,
+        ))
+      ) {
+        return;
+      }
       const choices = questionChoices(args);
       await options.client.createAgentActivity({
         linearOrganizationId: context.linearOrganizationId,
@@ -99,6 +117,36 @@ export function createLinearReplyExecutor(options: { client: LinearApiClient }):
   };
 }
 
+async function staleLinearAgentSessionReply(
+  database:
+    | Pick<Database, "findAgentExecutionById" | "hasLaterLinearAgentSessionTerminalBoundary">
+    | undefined,
+  agentExecutionId: string,
+  linearOrganizationId: string,
+  agentSessionId: string,
+): Promise<boolean> {
+  if (database === undefined) return false;
+  const execution = await database.findAgentExecutionById(agentExecutionId);
+  if (execution === undefined) throw new Error(`agent execution not found: ${agentExecutionId}`);
+  const occurredAt = linearTriggerOccurredAt(execution.triggerContext);
+  if (occurredAt === undefined) return false;
+  return database.hasLaterLinearAgentSessionTerminalBoundary({
+    linearOrganizationId,
+    agentSessionId,
+    eventOccurredAt: occurredAt,
+  });
+}
+
+function linearTriggerOccurredAt(triggerContext: unknown): Date | undefined {
+  if (!isRecord(triggerContext)) return undefined;
+  const event = triggerContext["event"];
+  if (!isRecord(event)) return undefined;
+  const linear = event["linear"];
+  if (!isRecord(linear) || typeof linear["occurred_at"] !== "string") return undefined;
+  const occurredAt = Date.parse(linear["occurred_at"]);
+  return Number.isFinite(occurredAt) ? new Date(occurredAt) : undefined;
+}
+
 /** Issue comments have no elicitation: a question with choices lists them in Markdown instead. */
 function commentBody(args: z.infer<typeof LinearReplyArgsSchema>): string {
   const choices = questionChoices(args);
@@ -110,4 +158,8 @@ function commentBody(args: z.infer<typeof LinearReplyArgsSchema>): string {
 /** Only a question carries choices; a duplicated choice would render twice in Linear's select. */
 function questionChoices(args: z.infer<typeof LinearReplyArgsSchema>): string[] {
   return args.kind === "question" ? [...new Set(args.options ?? [])] : [];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

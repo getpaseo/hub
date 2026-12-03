@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
+import { createMemoryDatabase } from "../../db/memory.js";
 import type { LinearApiClient } from "../../providers/linear/client.js";
 import { compileJsonSchema } from "../../workflows/json-schema.js";
 import { createLinearReplyExecutor, linearReplyOutputTool } from "./reply.js";
@@ -139,6 +140,49 @@ describe("Linear reply output", () => {
       },
     ]);
     assert.deepEqual(client.comments, []);
+  });
+
+  it("drops a terminal response from an execution whose session has a newer turn", async () => {
+    const client = new RecordingLinearClient();
+    const database = createMemoryDatabase();
+    await database.insertAgentExecution({
+      id: "execution-1",
+      organizationId: "hub-org",
+      projectId: "project-1",
+      machineId: null,
+      configurationRevisionId: "revision-1",
+      triggerContext: {
+        event: { linear: { occurred_at: "2026-01-02T00:01:00.000Z" } },
+      },
+      outputContext: sessionContext(),
+    });
+    const checkedBoundaries: unknown[] = [];
+    const execute = createLinearReplyExecutor({
+      client,
+      database: {
+        findAgentExecutionById: (id) => database.findAgentExecutionById(id),
+        hasLaterLinearAgentSessionTerminalBoundary: async (input) => {
+          checkedBoundaries.push(input);
+          return true;
+        },
+      },
+    });
+
+    await execute({
+      agentExecutionId: "execution-1",
+      toolType: "linear.reply",
+      args: { content: "This older turn is complete." },
+      outputContext: sessionContext(),
+    });
+
+    assert.deepEqual(checkedBoundaries, [
+      {
+        linearOrganizationId: "linear-org",
+        agentSessionId: "session-1",
+        eventOccurredAt: new Date("2026-01-02T00:01:00.000Z"),
+      },
+    ]);
+    assert.deepEqual(client.activities, []);
   });
 
   it("asks a question as an elicitation so the session awaits input", async () => {

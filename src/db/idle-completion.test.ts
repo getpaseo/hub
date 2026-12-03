@@ -210,6 +210,71 @@ describe("memory database idle deadline after an emitted output", () => {
     assert.equal((await fixture.database.findTriggerRunById(fixture.runId))?.status, "failed");
   });
 
+  it("keeps timer-driven idle failure on the deadline path", async () => {
+    const fixture = await workflowExecution({ emitted: false, requiredOutput: true });
+
+    const transition = await fixture.database.completeWorkflowAgentExecution({
+      executionId: fixture.executionId,
+      executionStatus: "failed",
+      stepStatus: "timed_out",
+      result: { status: "failed", reason: "step_idle_timeout" },
+      failureReason: "step_idle_timeout",
+      observedAt: AFTER_IDLE,
+      deadlineCondition: {
+        kind: "idle",
+        deadlineAt: IDLE_DEADLINE,
+        observedAt: AFTER_IDLE,
+      },
+    });
+
+    assert.equal(transition.deadlineKind, "step_idle");
+    assert.deepEqual(transition.execution.result, {
+      status: "failed",
+      reason: "step_idle_timeout",
+    });
+    const step = await fixture.database.findWorkflowStepRunById(fixture.stepId);
+    assert.deepEqual(
+      { status: step?.status, deadlineKind: step?.deadlineKind },
+      { status: "timed_out", deadlineKind: "step_idle" },
+    );
+    const run = await fixture.database.findTriggerRunById(fixture.runId);
+    if (run?.outcome !== "accepted") throw new Error("expected an accepted workflow run");
+    assert.deepEqual(
+      { status: run.status, deadlineKind: run.deadlineKind },
+      { status: "failed", deadlineKind: "step_idle" },
+    );
+  });
+
+  it("rechecks required outputs before applying a timer-driven idle failure", async () => {
+    const fixture = await workflowExecution({ emitted: true, requiredOutput: true });
+
+    const transition = await fixture.database.completeWorkflowAgentExecution({
+      executionId: fixture.executionId,
+      executionStatus: "failed",
+      stepStatus: "timed_out",
+      result: { status: "failed", reason: "step_idle_timeout" },
+      failureReason: "step_idle_timeout",
+      observedAt: AFTER_IDLE,
+      deadlineCondition: {
+        kind: "idle",
+        deadlineAt: IDLE_DEADLINE,
+        observedAt: AFTER_IDLE,
+      },
+    });
+
+    assert.equal(transition.transitioned, true);
+    assert.equal(transition.deadlineKind, undefined);
+    assert.deepEqual(
+      { status: transition.execution.status, result: transition.execution.result },
+      { status: "succeeded", result: { status: "succeeded" } },
+    );
+    assert.equal(
+      (await fixture.database.findWorkflowStepRunById(fixture.stepId))?.status,
+      "succeeded",
+    );
+    assert.equal((await fixture.database.findTriggerRunById(fixture.runId))?.status, "running");
+  });
+
   it("keeps coercing a late completion into an idle timeout without an emitted output", async () => {
     const fixture = await workflowExecution({ emitted: false, requiredOutput: true });
 
