@@ -1,5 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
-import { getRequest } from "@tanstack/react-start/server";
+import { getRequest, getResponse } from "@tanstack/react-start/server";
 import { isAPIError } from "better-auth/api";
 import { z } from "zod";
 import { respondOk, type Result } from "../contract/respond.js";
@@ -107,7 +107,7 @@ export const signIn = createServerFn({ method: "POST" })
     try {
       const application = await getApplication();
       if (application.signInEmail === undefined) throw new Error("auth unavailable");
-      await application.signInEmail(data, getRequest().headers);
+      await application.signInEmail(data, getRequest().headers, getResponse().headers);
       return respondOk({ state: "complete" });
     } catch (error) {
       if (isAPIError(error) && error.body?.code === "EMAIL_NOT_VERIFIED") {
@@ -138,6 +138,7 @@ export const signUp = createServerFn({ method: "POST" })
         { name: data.name, email: data.email, password: data.password },
         getRequest().headers,
         data.invitation,
+        getResponse().headers,
       );
       return respondOk({ state });
     } catch (error) {
@@ -183,7 +184,7 @@ export const resetPassword = createServerFn({ method: "POST" })
     try {
       const application = await getApplication();
       if (application.resetPassword === undefined) throw new Error("auth unavailable");
-      await application.resetPassword(data, getRequest().headers);
+      await application.resetPassword(data, getRequest().headers, getResponse().headers);
       return respondOk({});
     } catch (error) {
       if (isAPIError(error) && error.body?.code === "INVALID_TOKEN") {
@@ -210,7 +211,11 @@ export const setUpInstance = createServerFn({ method: "POST" })
     try {
       const application = await getApplication();
       if (application.claimInstance === undefined) throw new Error("auth unavailable");
-      const claim = await application.claimInstance(data, getRequest().headers);
+      const claim = await application.claimInstance(
+        data,
+        getRequest().headers,
+        getResponse().headers,
+      );
       return respondOk({ state: claim.status });
     } catch (error) {
       return respondWithFailure(error, accountContext("auth.setup_instance"), {
@@ -241,7 +246,7 @@ export const signOut = createServerFn({ method: "POST" }).handler(
     try {
       const application = await getApplication();
       if (application.signOut === undefined) throw new Error("auth unavailable");
-      await application.signOut(getRequest().headers);
+      await application.signOut(getRequest().headers, getResponse().headers);
       return respondOk({});
     } catch (error) {
       return respondWithFailure(error, accountContext("auth.sign_out"), {
@@ -258,7 +263,7 @@ export const changePassword = createServerFn({ method: "POST" })
     try {
       const application = await getApplication();
       if (application.changePassword === undefined) throw new Error("auth unavailable");
-      await application.changePassword(data, getRequest().headers);
+      await application.changePassword(data, getRequest().headers, getResponse().headers);
       return respondOk({});
     } catch (error) {
       if (isAPIError(error) && error.body?.code === "INVALID_PASSWORD") {

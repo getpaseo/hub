@@ -62,6 +62,35 @@ describe("trusted request origin metadata", () => {
       await observedOrigin({ trustedClientIpHeader: "fly-client-ip" }, headers),
       "https://hub.example.test",
     );
+    assert.equal(
+      await observedOrigin(
+        { trustedClientIpHeader: "x-forwarded-for" },
+        { host: "hub.example.test", "x-forwarded-proto": "https" },
+      ),
+      "https://hub.example.test",
+    );
+  });
+
+  it("constructs the internal Request URL using the trusted origin", async () => {
+    assert.equal(
+      await observedRequestUrl(
+        {
+          trustedClientIpHeader: "x-forwarded-for",
+          canonicalRequestOrigin: "https://hub.example.test",
+        },
+        { host: "internal:3000", "x-forwarded-proto": "https" },
+        "/_serverFn/signIn?next=%2F",
+      ),
+      "https://hub.example.test/_serverFn/signIn?next=%2F",
+    );
+    assert.equal(
+      await observedRequestUrl(
+        { trustedClientIpHeader: "x-forwarded-for" },
+        { host: "hub.example.test", "x-forwarded-proto": "https" },
+        "/_serverFn/signIn",
+      ),
+      "https://hub.example.test/_serverFn/signIn",
+    );
   });
 
   it("uses the configured public origin instead of caller-controlled proxy metadata", async () => {
@@ -412,17 +441,33 @@ async function observedOrigin(
   options: { trustedClientIpHeader?: string; canonicalRequestOrigin?: string },
   headers: Record<string, string>,
 ): Promise<string> {
-  const server = createFetchServer(
-    (request) => new Response(request.headers.get(TRUSTED_REQUEST_ORIGIN_HEADER)),
-    options,
+  return observedRequest(options, headers, "/", (request) =>
+    request.headers.get(TRUSTED_REQUEST_ORIGIN_HEADER),
   );
+}
+
+async function observedRequestUrl(
+  options: { trustedClientIpHeader?: string; canonicalRequestOrigin?: string },
+  headers: Record<string, string>,
+  path: string,
+): Promise<string> {
+  return observedRequest(options, headers, path, (request) => request.url);
+}
+
+async function observedRequest(
+  options: { trustedClientIpHeader?: string; canonicalRequestOrigin?: string },
+  headers: Record<string, string>,
+  path: string,
+  select: (request: Request) => string | null,
+): Promise<string> {
+  const server = createFetchServer((request) => new Response(select(request)), options);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("server did not bind");
   try {
     return await new Promise<string>((resolve, reject) => {
       const outgoing = httpRequest(
-        { host: "127.0.0.1", port: address.port, path: "/", headers },
+        { host: "127.0.0.1", port: address.port, path, headers },
         (incoming) => {
           const chunks: Buffer[] = [];
           incoming.on("data", (chunk: Buffer) => chunks.push(chunk));

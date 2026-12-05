@@ -22,8 +22,8 @@ export class BrowserAccountSetupFaults {
     if (claimInstance === undefined) return auth;
     return {
       ...auth,
-      claimInstance: (operator, headers) => {
-        if (!this.armed) return claimInstance(operator, headers);
+      claimInstance: (operator, headers, responseHeaders) => {
+        if (!this.armed) return claimInstance(operator, headers, responseHeaders);
         this.armed = false;
         // Thrown where the real thing throws, so the server function answers with its own error
         // result and the browser sees the response it would see from a genuine failure.

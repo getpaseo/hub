@@ -251,6 +251,66 @@ describe("first-run claim at the browser boundary", () => {
       await instance.close();
     }
   }, 120_000);
+
+  it("forwards Secure session Set-Cookie headers for claim, signIn, and signOut behind an HTTPS proxy", async () => {
+    const publicOrigin = "https://hub.example.test";
+    const instance = await startInstance(postgres, "https_proxy_cookies", "invite_only", {
+      baseURL: publicOrigin,
+      trustedClientIpHeader: "x-forwarded-for",
+    });
+    try {
+      const proxyRequestHeaders = () =>
+        new Headers({
+          origin: publicOrigin,
+          host: "hub.example.test",
+          "x-forwarded-proto": "https",
+          "x-forwarded-for": "203.0.113.10",
+          [TRUSTED_REQUEST_ORIGIN_HEADER]: publicOrigin,
+        });
+
+      const claimResponseHeaders = new Headers();
+      assert.deepEqual(
+        await instance.auth.claimInstance!(operator, proxyRequestHeaders(), claimResponseHeaders),
+        { status: "claimed" },
+      );
+      const claimCookies = claimResponseHeaders.getSetCookie();
+      assert.equal(claimCookies.length, 1);
+      assert.match(claimCookies[0]!, /^__Secure-better-auth\.session_token=/u);
+      assert.match(claimCookies[0]!, /;\s*Secure\b/iu);
+
+      const signInResponseHeaders = new Headers();
+      assert.equal(
+        await instance.auth.signInEmail!(operator, proxyRequestHeaders(), signInResponseHeaders),
+        "complete",
+      );
+      const signInCookies = signInResponseHeaders.getSetCookie();
+      assert.equal(signInCookies.length, 1);
+      assert.match(signInCookies[0]!, /^__Secure-better-auth\.session_token=/u);
+      assert.match(signInCookies[0]!, /;\s*Secure\b/iu);
+
+      const sessionCookie = signInCookies[0]!.split(";")[0]!;
+      const accountResponse = await instance.auth.browserAccount!(
+        new Request(`${publicOrigin}/api/auth/paseo/state`, {
+          headers: { cookie: sessionCookie },
+        }),
+      );
+      assert.equal(accountResponse.status, 200);
+      const accountState = accountStateSchema.parse(await accountResponse.json());
+      assert.equal(accountState.status, "appSetupRequired");
+      assert.equal(accountState.account?.email, operator.email);
+
+      const signOutHeaders = proxyRequestHeaders();
+      signOutHeaders.set("cookie", sessionCookie);
+      const signOutResponseHeaders = new Headers();
+      await instance.auth.signOut!(signOutHeaders, signOutResponseHeaders);
+      const signOutCookies = signOutResponseHeaders.getSetCookie();
+      assert.ok(signOutCookies.length >= 1);
+      assert.match(signOutCookies[0]!, /^__Secure-better-auth\.session_token=/u);
+      assert.match(signOutCookies[0]!, /;\s*Max-Age=0\b/iu);
+    } finally {
+      await instance.close();
+    }
+  }, 120_000);
 });
 
 interface RunningInstance {
@@ -264,6 +324,7 @@ async function startInstance(
   postgres: StartedPostgreSqlContainer,
   name: string,
   registrationMode: InstanceAuthPolicy["registrationMode"] = "invite_only",
+  overrides: { baseURL?: string; trustedClientIpHeader?: string } = {},
 ): Promise<RunningInstance> {
   const url = await isolatedDatabaseUrl(postgres.getConnectionUri(), name);
   const database: Database = await createDatabase(url);
@@ -276,7 +337,10 @@ async function startInstance(
     locks: testDatabaseLocks(database),
     entitlements: entitlements.service,
     secret: "first-run-claim-secret-at-least-32-characters",
-    baseURL: ORIGIN,
+    baseURL: overrides.baseURL ?? ORIGIN,
+    ...(overrides.trustedClientIpHeader === undefined
+      ? {}
+      : { trustedClientIpHeader: overrides.trustedClientIpHeader }),
     policy: { registrationMode, organizationCreation: "disabled", bootstrap: undefined },
   });
   return {
