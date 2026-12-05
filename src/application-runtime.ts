@@ -162,17 +162,17 @@ async function createOwnedApplicationRuntime(
       }
       return options.auth.browserAccount(request);
     },
-    signInEmail(data, headers) {
+    signInEmail(data, headers, responseHeaders) {
       if (options.database === null || options.auth?.signInEmail === undefined) {
         return Promise.reject(new Error("auth unavailable"));
       }
-      return options.auth.signInEmail(data, headers);
+      return options.auth.signInEmail(data, headers, responseHeaders);
     },
-    signUpEmail(data, headers, invitationId) {
+    signUpEmail(data, headers, invitationId, responseHeaders) {
       if (options.database === null || options.auth?.signUpEmail === undefined) {
         return Promise.reject(new Error("auth unavailable"));
       }
-      return options.auth.signUpEmail(data, headers, invitationId);
+      return options.auth.signUpEmail(data, headers, invitationId, responseHeaders);
     },
     sendVerificationEmail(email, headers, invitationId) {
       if (options.database === null || options.auth?.sendVerificationEmail === undefined) {
@@ -186,17 +186,17 @@ async function createOwnedApplicationRuntime(
       }
       return options.auth.requestPasswordReset(email, headers);
     },
-    resetPassword(data, headers) {
+    resetPassword(data, headers, responseHeaders) {
       if (options.database === null || options.auth?.resetPassword === undefined) {
         return Promise.reject(new Error("auth unavailable"));
       }
-      return options.auth.resetPassword(data, headers);
+      return options.auth.resetPassword(data, headers, responseHeaders);
     },
-    claimInstance(operator, headers) {
+    claimInstance(operator, headers, responseHeaders) {
       if (options.database === null || options.auth?.claimInstance === undefined) {
         return Promise.reject(new Error("auth unavailable"));
       }
-      return options.auth.claimInstance(operator, headers);
+      return options.auth.claimInstance(operator, headers, responseHeaders);
     },
     completeAppOnboarding(request) {
       if (options.database === null || options.auth?.completeAppOnboarding === undefined) {
@@ -204,17 +204,17 @@ async function createOwnedApplicationRuntime(
       }
       return options.auth.completeAppOnboarding(request);
     },
-    signOut(headers) {
+    signOut(headers, responseHeaders) {
       if (options.database === null || options.auth?.signOut === undefined) {
         return Promise.reject(new Error("auth unavailable"));
       }
-      return options.auth.signOut(headers);
+      return options.auth.signOut(headers, responseHeaders);
     },
-    changePassword(data, headers) {
+    changePassword(data, headers, responseHeaders) {
       if (options.database === null || options.auth?.changePassword === undefined) {
         return Promise.reject(new Error("auth unavailable"));
       }
-      return options.auth.changePassword(data, headers);
+      return options.auth.changePassword(data, headers, responseHeaders);
     },
     organizationResources(request) {
       if (resources === null || options.auth === null) {

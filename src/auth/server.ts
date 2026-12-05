@@ -1,7 +1,6 @@
 import { betterAuth } from "better-auth";
 import { APIError, getOAuthState } from "better-auth/api";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
-import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { z } from "zod";
 import * as schema from "../db/schema.js";
 import type { DatabaseRuntime } from "../db/runtime/index.js";
@@ -48,22 +47,33 @@ export interface AuthServer {
   signInEmail?(
     data: { email: string; password: string; invitation?: string | undefined },
     headers: Headers,
+    responseHeaders?: Headers,
   ): Promise<"complete">;
   signUpEmail?(
     data: { name: string; email: string; password: string },
     headers: Headers,
     invitationId?: string,
+    responseHeaders?: Headers,
   ): Promise<"complete" | "verificationRequired">;
   sendVerificationEmail?(email: string, headers: Headers, invitationId?: string): Promise<void>;
   requestPasswordReset?(email: string, headers: Headers): Promise<void>;
-  resetPassword?(data: { token: string; newPassword: string }, headers: Headers): Promise<void>;
-  signOut?(headers: Headers): Promise<void>;
+  resetPassword?(
+    data: { token: string; newPassword: string },
+    headers: Headers,
+    responseHeaders?: Headers,
+  ): Promise<void>;
+  signOut?(headers: Headers, responseHeaders?: Headers): Promise<void>;
   changePassword?(
     data: { currentPassword: string; newPassword: string },
     headers: Headers,
+    responseHeaders?: Headers,
   ): Promise<void>;
   /** Creates the first operator on a pristine instance and signs the browser in. */
-  claimInstance?(operator: InitialOperator, headers: Headers): Promise<InstanceClaim>;
+  claimInstance?(
+    operator: InitialOperator,
+    headers: Headers,
+    responseHeaders?: Headers,
+  ): Promise<InstanceClaim>;
   completeAppOnboarding?(request: Request): Promise<void>;
   resources(
     request: Request,
@@ -243,7 +253,7 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
         },
       },
     },
-    plugins: [paseoOrganizationPlugin(), tanstackStartCookies()],
+    plugins: [paseoOrganizationPlugin()],
   });
   const sessions = {
     async read(headers: Headers): Promise<AccountSession | undefined> {
@@ -337,25 +347,29 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
       }
       return access.handle(request);
     },
-    async signInEmail(data, headers) {
+    async signInEmail(data, headers, responseHeaders) {
       requireBrowserOrigin(headers, headersBrowserOrigin(headers, browserOrigin));
-      await auth.api.signInEmail({
+      const result = await auth.api.signInEmail({
         body: {
           email: data.email,
           password: data.password,
           callbackURL: accountCallback(options.baseURL, data.invitation),
         },
         headers,
+        returnHeaders: true,
       });
+      forwardSetCookies(result.headers, responseHeaders);
       return "complete";
     },
-    async signUpEmail(data, headers, invitationId) {
+    async signUpEmail(data, headers, invitationId, responseHeaders) {
       requireBrowserOrigin(headers, headersBrowserOrigin(headers, browserOrigin));
       await registration.withAdmission(data.email, invitationId, async () => {
-        await auth.api.signUpEmail({
+        const result = await auth.api.signUpEmail({
           body: { ...data, callbackURL: accountCallback(options.baseURL, invitationId) },
           headers,
+          returnHeaders: true,
         });
+        forwardSetCookies(result.headers, responseHeaders);
       });
       return accountMailer === undefined ? "complete" : "verificationRequired";
     },
@@ -373,21 +387,24 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
         headers,
       });
     },
-    async resetPassword(data, headers) {
+    async resetPassword(data, headers, responseHeaders) {
       requireBrowserOrigin(headers, headersBrowserOrigin(headers, browserOrigin));
-      await auth.api.resetPassword({ body: data, headers });
+      const result = await auth.api.resetPassword({ body: data, headers, returnHeaders: true });
+      forwardSetCookies(result.headers, responseHeaders);
     },
-    async claimInstance(operator, headers) {
+    async claimInstance(operator, headers, responseHeaders) {
       requireBrowserOrigin(headers, headersBrowserOrigin(headers, browserOrigin));
       const claim = await instanceSetup.claim(operator);
       if (claim.status !== "claimed") return claim;
       // The account exists and owns the instance the moment the claim commits; signing in here
       // is what turns that into the operator's browser session. A failure past this point costs
       // them a sign-in, never the claim.
-      await auth.api.signInEmail({
+      const result = await auth.api.signInEmail({
         body: { email: operator.email, password: operator.password },
         headers,
+        returnHeaders: true,
       });
+      forwardSetCookies(result.headers, responseHeaders);
       return claim;
     },
     async completeAppOnboarding(request) {
@@ -400,18 +417,21 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
       if (!account.isInstanceOperator) throw new Error("forbidden");
       await appOnboarding.complete();
     },
-    async signOut(headers) {
+    async signOut(headers, responseHeaders) {
       requireBrowserOrigin(headers, headersBrowserOrigin(headers, browserOrigin));
-      await auth.api.signOut({ headers });
+      const result = await auth.api.signOut({ headers, returnHeaders: true });
+      forwardSetCookies(result.headers, responseHeaders);
     },
-    async changePassword(data, headers) {
+    async changePassword(data, headers, responseHeaders) {
       requireBrowserOrigin(headers, headersBrowserOrigin(headers, browserOrigin));
       const session = await sessions.read(headers);
       if (session === undefined) throw new Error("unauthenticated");
-      await auth.api.changePassword({
+      const result = await auth.api.changePassword({
         body: { ...data, revokeOtherSessions: true },
         headers,
+        returnHeaders: true,
       });
+      forwardSetCookies(result.headers, responseHeaders);
       await options.database.query(
         `update "user" set must_change_password = false, updated_at = now() where id = $1`,
         [session.userId],
@@ -596,4 +616,11 @@ function rejectCrossOriginCookieMutation(
 
 function authBoundaryError(message: string, code: string): Response {
   return Response.json({ message, code }, { status: 403 });
+}
+
+function forwardSetCookies(source: Headers, target: Headers | undefined): void {
+  if (target === undefined) return;
+  for (const cookie of source.getSetCookie()) {
+    target.append("set-cookie", cookie);
+  }
 }

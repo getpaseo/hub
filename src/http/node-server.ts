@@ -216,10 +216,10 @@ function toRequest(
   onBodyCancelled: () => void,
 ): Request {
   const method = incoming.method ?? "GET";
-  const origin = `http://${incoming.headers.host ?? "localhost"}`;
+  const origin = requestOrigin(incoming, options);
   const headers = requestHeaders(incoming);
   headers.set(INTERNAL_CLIENT_ADDRESS_HEADER, clientAddress);
-  headers.set(TRUSTED_REQUEST_ORIGIN_HEADER, requestOrigin(incoming, options));
+  headers.set(TRUSTED_REQUEST_ORIGIN_HEADER, origin);
   const base = { method, headers } satisfies RequestInit;
   if (method === "GET" || method === "HEAD") {
     return new Request(new URL(incoming.url ?? "/", origin), base);
@@ -300,9 +300,7 @@ function requestOrigin(incoming: IncomingMessage, options: FetchRequestOptions):
   }
   const forwardedProtocol = firstForwardedValue(incoming.headers["x-forwarded-proto"]);
   const forwardedHost = firstForwardedValue(incoming.headers["x-forwarded-host"]);
-  return forwardedProtocol === undefined || forwardedHost === undefined
-    ? validatedOrigin(directProtocol, directHost)
-    : validatedOrigin(forwardedProtocol, forwardedHost);
+  return validatedOrigin(forwardedProtocol ?? directProtocol, forwardedHost ?? directHost);
 }
 
 function parseHttpOrigin(value: string): string {

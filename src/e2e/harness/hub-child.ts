@@ -290,9 +290,11 @@ async function main(): Promise<void> {
     testTriggerRoutes: true,
     auth: (request) => auth.handle(request),
     browserAccount: (request) => auth.browserAccount!(request),
-    signInEmail: (data, headers) => auth.signInEmail!(data, headers),
-    signUpEmail: (data, headers) => auth.signUpEmail!(data, headers),
-    signOut: (headers) => auth.signOut!(headers),
+    signInEmail: (data, headers, responseHeaders) =>
+      auth.signInEmail!(data, headers, responseHeaders),
+    signUpEmail: (data, headers, invitationId, responseHeaders) =>
+      auth.signUpEmail!(data, headers, invitationId, responseHeaders),
+    signOut: (headers, responseHeaders) => auth.signOut!(headers, responseHeaders),
     organizationResources: (request) => auth.resources(request, resources),
     connectionStatus: () =>
       Promise.resolve(Response.json({ error: "provider_not_configured" }, { status: 409 })),

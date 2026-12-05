@@ -89,22 +89,33 @@ export interface ApplicationRuntime {
   signInEmail?(
     data: { email: string; password: string; invitation?: string | undefined },
     headers: Headers,
+    responseHeaders?: Headers,
   ): Promise<"complete">;
   signUpEmail?(
     data: { name: string; email: string; password: string },
     headers: Headers,
     invitationId?: string,
+    responseHeaders?: Headers,
   ): Promise<"complete" | "verificationRequired">;
   sendVerificationEmail?(email: string, headers: Headers, invitationId?: string): Promise<void>;
   requestPasswordReset?(email: string, headers: Headers): Promise<void>;
-  resetPassword?(data: { token: string; newPassword: string }, headers: Headers): Promise<void>;
-  signOut?(headers: Headers): Promise<void>;
+  resetPassword?(
+    data: { token: string; newPassword: string },
+    headers: Headers,
+    responseHeaders?: Headers,
+  ): Promise<void>;
+  signOut?(headers: Headers, responseHeaders?: Headers): Promise<void>;
   changePassword?(
     data: { currentPassword: string; newPassword: string },
     headers: Headers,
+    responseHeaders?: Headers,
   ): Promise<void>;
   /** First-run only: creates the instance's operator and organization, then signs them in. */
-  claimInstance?(operator: InitialOperator, headers: Headers): Promise<InstanceClaim>;
+  claimInstance?(
+    operator: InitialOperator,
+    headers: Headers,
+    responseHeaders?: Headers,
+  ): Promise<InstanceClaim>;
   completeAppOnboarding?(request: Request): Promise<void>;
   organizationResources(request: Request): Promise<OrganizationResourceReader>;
   webhook(request: Request): Promise<Response>;
