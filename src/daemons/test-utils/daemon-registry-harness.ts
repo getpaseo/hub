@@ -549,7 +549,6 @@ function daemonRecord(): DaemonRecord {
     slug: "replacement-daemon",
     machineId: randomUUID(),
     serverId: randomUUID(),
-    daemonPublicKey: "public-key",
     credentialVerifier: "verifier",
     permissions: ["hub.execute"],
     registeredByApiKeyId: null,

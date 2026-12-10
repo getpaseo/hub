@@ -590,7 +590,6 @@ describe("database migration application", () => {
         idempotencyKey: randomUUID(),
         tokenVerifier: createHash("sha256").update(fixture.token).digest("base64url"),
         serverId: "phase-one-server",
-        daemonPublicKey: "phase-one-public-key",
         credentialVerifier: "phase-one-credential",
         permissions: ["hub.execute"],
         now: new Date(),
@@ -1440,6 +1439,47 @@ describe("database migration application", () => {
     } finally {
       await database.close();
     }
+  }, 120_000);
+
+  it("clears stored daemon pairing public keys and makes daemon_public_key nullable", async () => {
+    const url = await createHistoricalBaseline({
+      postgres,
+      prefix: "daemon_public_key_cleared",
+      through: "0054_terminal_notification_retries",
+    });
+    await poolQuery(
+      url,
+      `insert into organization (id, name, slug)
+         values ('org-pairing-key', 'Pairing Key Org', 'pairing-key-org');
+       insert into machines (id, org_id, source, status)
+         values ('50000000-0000-4000-8000-000000000001', 'org-pairing-key',
+                 '{"kind":"daemon","daemonId":"50000000-0000-4000-8000-000000000002"}', 'alive');
+       insert into daemons
+         (id, idempotency_key, enrollment_verifier, slug, machine_id, organization_id,
+          server_id, daemon_public_key, credential_verifier, scopes, status)
+       values
+         ('50000000-0000-4000-8000-000000000002', 'enrollment-pairing-key',
+          'verifier-pairing-key', 'daemon-pairing-key',
+          '50000000-0000-4000-8000-000000000001', 'org-pairing-key',
+          'server-pairing-key', 'existing-pairing-public-key', 'credential-pairing-key',
+          '["hub.execute"]', 'active')`,
+    );
+
+    const database = await createDatabase(url);
+    await database.close();
+
+    const rows = await poolQuery<{ daemon_public_key: string | null }>(
+      url,
+      `select daemon_public_key from daemons where id = '50000000-0000-4000-8000-000000000002'`,
+    );
+    assert.equal(rows.rows[0]?.daemon_public_key, null);
+
+    const column = await poolQuery<{ is_nullable: string }>(
+      url,
+      `select is_nullable from information_schema.columns
+       where table_name = 'daemons' and column_name = 'daemon_public_key'`,
+    );
+    assert.equal(column.rows[0]?.is_nullable, "YES");
   }, 120_000);
 });
 

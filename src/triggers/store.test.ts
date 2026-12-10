@@ -215,7 +215,6 @@ async function enrolledDatabase(): Promise<Database> {
     suggestedSlug: "devbox",
     tokenVerifier: "token-verifier",
     serverId: "server",
-    daemonPublicKey: "public-key",
     credentialVerifier: "credential-verifier",
     permissions: ["hub.execute"],
     now: new Date("2026-08-29T21:00:00.000Z"),

@@ -647,7 +647,7 @@ export const daemons = pgTable(
     machineId: uuid("machine_id").notNull(),
     organizationId: text("organization_id").notNull(),
     serverId: text("server_id").notNull(),
-    daemonPublicKey: text("daemon_public_key").notNull(),
+    daemonPublicKey: text("daemon_public_key"),
     credentialVerifier: text("credential_verifier").notNull(),
     permissions: jsonb("scopes").$type<string[]>().notNull(),
     registeredByApiKeyId: uuid("registered_by_api_key_id"),

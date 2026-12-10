@@ -15,7 +15,7 @@ const enrollmentBody = z
     idempotencyKey: z.string(),
     hostname: z.string().trim().min(1).max(253).optional(),
     serverId: z.string(),
-    daemonPublicKey: z.string(),
+    daemonPublicKey: z.string().optional(),
     credentialVerifier: z.string(),
     permissions: z.array(z.string().min(1)).optional(),
     scopes: z.array(z.literal("hub.execution.*")).max(1).optional(),
@@ -149,7 +149,6 @@ export async function enrollDaemon(
     daemonId: input.data.daemonId,
     idempotencyKey: input.data.idempotencyKey,
     serverId: input.data.serverId,
-    daemonPublicKey: input.data.daemonPublicKey,
     credentialVerifier: input.data.credentialVerifier,
     suggestedSlug:
       input.data.hostname === undefined ? fallbackSlug : slugify(input.data.hostname, fallbackSlug),

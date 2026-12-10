@@ -303,6 +303,39 @@ export class HubHarness {
     return { daemonId: enrollment.daemonId, scopes: enrollment.scopes };
   }
 
+  async enrollDaemonWithPublicKey(daemonPublicKey?: string): Promise<{
+    daemonId: string;
+    storedPublicKey: string | null;
+  }> {
+    const issued = await this.issueEnrollment();
+    if (issued.status !== 201 || !("token" in issued)) {
+      throw new Error("Enrollment token was not issued");
+    }
+    const daemon = TestDaemon.create(this.origin);
+    const enrollment = await daemon.enroll(
+      issued.token,
+      undefined,
+      ["hub.execute"],
+      daemonPublicKey,
+    );
+    const storedPublicKey = await this.storedDaemonPublicKey(enrollment.daemonId);
+    return { daemonId: enrollment.daemonId, storedPublicKey };
+  }
+
+  async storedDaemonPublicKey(daemonId: string): Promise<string | null> {
+    if (this.postgres === undefined) throw new Error("Postgres is unavailable");
+    const client = await createPostgresQueryRuntime(this.postgres.getConnectionUri());
+    try {
+      const result = await client.query<{ daemon_public_key: string | null }>(
+        `select daemon_public_key from daemons where id = $1`,
+        [daemonId],
+      );
+      return result.rows[0]?.daemon_public_key ?? null;
+    } finally {
+      await client.close();
+    }
+  }
+
   async updateConnectedDaemonPermissions(
     permissions: readonly string[],
     credential?: string,
@@ -1699,7 +1732,6 @@ export class HubHarness {
       daemonId: "00000000-0000-4000-8000-0000000000dd",
       idempotencyKey: "seed-daemon-idempotency",
       serverId: "seed-server",
-      daemonPublicKey: "seed-public-key",
       credentialVerifier: "seed-credential-verifier",
       permissions: ["hub.execute"],
       now: new Date(),
@@ -2209,6 +2241,7 @@ class TestDaemon {
     token: string,
     hostname?: string,
     permissions: readonly string[] = ["hub.execute"],
+    daemonPublicKey?: string,
   ): Promise<Enrollment> {
     const response = await fetch(`${this.origin}/api/daemons/enroll`, {
       method: "POST",
@@ -2220,7 +2253,7 @@ class TestDaemon {
         daemonId: this.daemonId,
         idempotencyKey: this.idempotencyKey,
         serverId: randomUUID(),
-        daemonPublicKey: "public-key",
+        ...(daemonPublicKey === undefined ? {} : { daemonPublicKey }),
         credentialVerifier: createHash("sha256").update(this.credential).digest("base64url"),
         ...(hostname === undefined ? {} : { hostname }),
         permissions,
