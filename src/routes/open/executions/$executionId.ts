@@ -1,3 +1,4 @@
+import { splitRequestPath } from "../../../base-path.js";
 import { createFileRoute } from "@tanstack/react-router";
 import { getApplication } from "../../../server/runtime.js";
 
@@ -7,7 +8,7 @@ export const Route = createFileRoute("/open/executions/$executionId")({
   server: {
     handlers: {
       GET: async ({ request }) => {
-        const id = new URL(request.url).pathname.split("/")[3] ?? "";
+        const id = splitRequestPath(new URL(request.url).pathname)[3] ?? "";
         return (await getApplication()).operations.handleExecutionLauncher(request, id);
       },
     },

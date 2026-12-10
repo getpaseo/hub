@@ -1,4 +1,5 @@
 import { DaemonAgents } from "./agents/index.js";
+import { joinBasePath, readBasePath } from "../base-path.js";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
@@ -632,7 +633,14 @@ export function createDaemonUpgradeHandler(
     head: Buffer,
   ): Promise<void> {
     const url = new URL(request.url ?? "/", "http://localhost");
-    if (url.pathname !== "/api/daemons/socket") {
+    const socketPath =
+      readBasePath() === "/"
+        ? "/api/daemons/socket"
+        : joinBasePath(readBasePath(), "/api/daemons/socket");
+    const strippedPath = url.pathname.startsWith(`${readBasePath()}/`)
+      ? url.pathname.slice(readBasePath().length)
+      : url.pathname;
+    if (url.pathname !== socketPath && strippedPath !== "/api/daemons/socket") {
       socket.destroy();
       return;
     }

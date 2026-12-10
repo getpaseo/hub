@@ -3,6 +3,7 @@ import { APIError, getOAuthState } from "better-auth/api";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { z } from "zod";
+import { joinBasePath, readBasePath } from "../base-path.js";
 import * as schema from "../db/schema.js";
 import type { DatabaseRuntime } from "../db/runtime/index.js";
 import type { Locks } from "../db/runtime/locks/index.js";
@@ -531,14 +532,14 @@ function requestBrowserOrigin(request: Request, fallback: string): string {
 }
 
 function accountCallback(baseURL: string, invitationId?: string): string {
-  const callback = new URL("/", baseURL);
+  const callback = new URL(joinBasePath(readBasePath(), "/"), baseURL);
   callback.searchParams.set("auth", "email-verification");
   if (invitationId !== undefined) callback.searchParams.set("invitation", invitationId);
   return callback.toString();
 }
 
 function passwordResetCallback(baseURL: string): string {
-  const callback = new URL("/", baseURL);
+  const callback = new URL(joinBasePath(readBasePath(), "/"), baseURL);
   callback.searchParams.set("auth", "password-reset");
   return callback.toString();
 }

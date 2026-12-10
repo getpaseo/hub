@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { joinBasePath, readBasePath } from "../../base-path.js";
 import { reportFailure } from "../../failures/index.js";
 import { DiscordSnowflakeSchema } from "../../discord/snowflake.js";
 
@@ -33,7 +34,10 @@ export function createDiscordConnectionClient(input: {
 }): DiscordConnectionClient {
   const request = input.fetch ?? fetch;
   const baseUrl = "https://discord.com";
-  const callback = new URL("/api/integrations/discord/callback", input.publicBaseUrl).toString();
+  const callback = new URL(
+    joinBasePath(readBasePath(), "/api/integrations/discord/callback"),
+    input.publicBaseUrl,
+  ).toString();
   return {
     authorizationUrl(state) {
       const url = new URL("/oauth2/authorize", baseUrl);

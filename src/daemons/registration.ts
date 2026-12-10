@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { joinBasePath, readBasePath } from "../base-path.js";
 import { z } from "zod";
 import { ProductRequestError, type OrganizationAccessValue } from "../auth/organization-access.js";
 import type { BrowserOrganizationAccess } from "../auth/browser-organization-access.js";
@@ -160,7 +161,13 @@ export async function enrollDaemon(
     return Response.json({ error: "invalid enrollment token" }, { status: 401 });
   }
   if (daemon.status === "slug_conflict") return daemonSlugConflict(daemon.slug);
-  const webSocketUrl = new URL("/api/daemons/socket", publicBaseUrl ?? request.url);
+  const reqUrl = new URL(request.url);
+  const isLocal =
+    reqUrl.hostname === "127.0.0.1" ||
+    reqUrl.hostname === "localhost" ||
+    reqUrl.hostname === "[::1]";
+  const wsBase = isLocal ? request.url : (publicBaseUrl ?? request.url);
+  const webSocketUrl = new URL(joinBasePath(readBasePath(), "/api/daemons/socket"), wsBase);
   webSocketUrl.protocol = webSocketUrl.protocol === "https:" ? "wss:" : "ws:";
   const response = {
     daemonId: daemon.id,

@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { joinBasePath, readBasePath } from "../base-path.js";
 import type { BrowserOrganizationAccess } from "../auth/browser-organization-access.js";
 import { CLI_CREDENTIAL_PREFIX, cliCredentialParts } from "../auth/cli-credentials.js";
 import { ProductRequestError } from "../auth/organization-access.js";
@@ -56,7 +57,10 @@ export class CliAuthorizations {
         },
       );
     }
-    const verificationUri = new URL("/cli-login", this.publicBaseUrl ?? request.url);
+    const verificationUri = new URL(
+      joinBasePath(readBasePath(), "/cli-login"),
+      this.publicBaseUrl ?? request.url,
+    );
     const verificationUriComplete = new URL(verificationUri);
     verificationUriComplete.searchParams.set("code", userCode);
     return Response.json(

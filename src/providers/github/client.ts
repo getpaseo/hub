@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { joinBasePath, readBasePath } from "../../base-path.js";
 import type { GitHubAuth } from "../../auth/github.js";
 
 export interface GitHubInstallationIdentity {
@@ -85,7 +86,10 @@ export function createGitHubConnectionClient(input: {
   const request = input.fetch ?? fetch;
   const web = (path: string) => githubUrl(input.webBaseUrl ?? "https://github.com", path);
   const api = (path: string) => githubUrl(input.apiBaseUrl ?? "https://api.github.com", path);
-  const callback = new URL("/api/integrations/github/callback", input.publicBaseUrl).toString();
+  const callback = new URL(
+    joinBasePath(readBasePath(), "/api/integrations/github/callback"),
+    input.publicBaseUrl,
+  ).toString();
   return {
     installationUrl(state) {
       const url = web(`/apps/${input.appSlug}/installations/new`);
