@@ -111,7 +111,6 @@ async function main(): Promise<void> {
       daemonId: seededDaemonId,
       idempotencyKey: "hub-e2e-seed-daemon-idempotency",
       serverId: "hub-e2e-seed-server",
-      daemonPublicKey: "hub-e2e-seed-public-key",
       credentialVerifier: "hub-e2e-seed-credential-verifier",
       permissions: ["hub.execute"],
       now: new Date(),

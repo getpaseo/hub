@@ -609,7 +609,6 @@ async function setup(kind: "embedded" | "postgres") {
     suggestedSlug: "devbox",
     tokenVerifier: "schedule-test-token",
     serverId: randomUUID(),
-    daemonPublicKey: "public",
     credentialVerifier: "credential",
     permissions: ["hub.execute"],
     now: new Date(),

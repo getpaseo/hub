@@ -120,6 +120,16 @@ describe("daemon enrollment and execution", () => {
     assert.equal(second.slug, `studio-mac-local-${second.daemonId.slice(0, 8)}`);
   });
 
+  it("enrolls without daemonPublicKey and never persists a supplied daemonPublicKey in Postgres", async () => {
+    const omitted = await hub.enrollDaemonWithPublicKey(undefined);
+    const supplied = await hub.enrollDaemonWithPublicKey("raw-pairing-public-key");
+
+    assert.equal(omitted.storedPublicKey, null);
+    assert.equal(supplied.storedPublicKey, null);
+    assert.equal(Object.hasOwn(await hub.daemon(omitted.daemonId), "daemonPublicKey"), false);
+    assert.equal(Object.hasOwn(await hub.daemon(supplied.daemonId), "daemonPublicKey"), false);
+  });
+
   it("rejects invalid and revoked credentials on reconnect", async () => {
     await hub.connectDaemon();
     assert.equal(await hub.invalidCredentialReconnectStatus(), 403);

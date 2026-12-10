@@ -168,7 +168,6 @@ async function enrollConnectedOnlyDaemon(database: Database): Promise<void> {
     idempotencyKey: "connected-only",
     suggestedSlug: "laptop",
     serverId: "server-2",
-    daemonPublicKey: "public-key",
     credentialVerifier: "credential-verifier",
     permissions: [],
     now: new Date("2026-09-21T11:00:00.000Z"),

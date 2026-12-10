@@ -181,7 +181,6 @@ async function enrollTestDaemon(database: ReturnType<typeof createMemoryDatabase
     daemonId: "runner-00000000",
     idempotencyKey: "runner-idempotency",
     serverId: "server-1",
-    daemonPublicKey: "public-key",
     credentialVerifier: "credential-verifier",
     permissions: ["hub.execute"],
     now: new Date("2026-08-06T11:00:00.000Z"),

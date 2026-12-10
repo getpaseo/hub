@@ -172,7 +172,6 @@ async function setup() {
       suggestedSlug: "devbox",
       tokenVerifier: "test-webhook-enrollment",
       serverId: randomUUID(),
-      daemonPublicKey: "public",
       credentialVerifier: "credential",
       permissions: ["hub.execute"],
       now: new Date(),

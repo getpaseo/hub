@@ -25,7 +25,6 @@ function daemonRecord(secret: string): DaemonRecord {
     slug: "negotiation-daemon",
     machineId: randomUUID(),
     serverId: randomUUID(),
-    daemonPublicKey: "public-key",
     credentialVerifier: createHash("sha256").update(secret).digest("base64url"),
     permissions: ["hub.execute"],
     registeredByApiKeyId: null,
