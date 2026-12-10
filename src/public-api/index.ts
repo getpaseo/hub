@@ -32,6 +32,7 @@ import {
   WebhookSecretSchema,
   type Problem,
 } from "./contracts.js";
+import { normalizeBasePath } from "../base-path.js";
 import { publicOpenApiDocument } from "./openapi.js";
 import {
   publicOperation,
@@ -65,6 +66,15 @@ export type PublicApiComposition =
   | { status: "enabled"; authenticator: OperationAuthenticator }
   | { status: "unavailable" };
 
+export /** Drops a configured base-path prefix so canonical routes match on prefixed and bare paths alike. */
+function stripBasePath(basePath: string, pathname: string): string {
+  if (basePath === "" || basePath === "/") return pathname;
+  const normalized = normalizeBasePath(basePath);
+  if (pathname === normalized) return "/";
+  if (pathname.startsWith(`${normalized}/`)) return pathname.slice(normalized.length);
+  return pathname;
+}
+
 export function createPublicApi(
   composition: PublicApiComposition,
   operations: PublicOperations | null,
@@ -75,8 +85,10 @@ export function createPublicApi(
   return {
     handle(request) {
       const url = new URL(request.url);
+      const basePath = (process.env["PASEO_HUB_BASE_PATH"] || "").replace(/\/$/, "");
+      const pathname = stripBasePath(basePath, url.pathname);
       const requestId = request.headers.get("x-request-id")?.trim() || randomUUID();
-      const pathRoutes = publicOperationManifest.filter((route) => route.path === url.pathname);
+      const pathRoutes = publicOperationManifest.filter((route) => route.path === pathname);
       if (pathRoutes.length === 0) {
         return Promise.resolve(
           problem(

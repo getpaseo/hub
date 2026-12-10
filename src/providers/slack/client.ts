@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { joinBasePath, readBasePath } from "../../base-path.js";
 
 export const SLACK_REQUIRED_BOT_SCOPES = [
   "app_mentions:read",
@@ -59,7 +60,10 @@ export function createSlackConnectionClient(options: {
   fetch?: typeof fetch;
 }): SlackConnectionClient {
   const request = options.fetch ?? fetch;
-  const redirectUri = new URL("/api/integrations/slack/callback", options.publicBaseUrl).toString();
+  const redirectUri = new URL(
+    joinBasePath(readBasePath(), "/api/integrations/slack/callback"),
+    options.publicBaseUrl,
+  ).toString();
 
   return {
     authorizationUrl(state) {
