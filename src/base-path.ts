@@ -25,3 +25,17 @@ export function joinBasePath(basePath: string, path: string): string {
   if (path === DEFAULT_BASE_PATH) return basePath;
   return `${basePath}${path}`;
 }
+
+/**
+ * Splits a request pathname into segments with any configured base-path
+ * prefix removed first, so index-based extraction in route handlers
+ * ("/webhooks/$endpointId" -> segment 2) works identically whether the
+ * request arrived bare or behind a path-prefixing proxy.
+ */
+export function splitRequestPath(pathname: string): string[] {
+  const basePath = readBasePath();
+  if (basePath === DEFAULT_BASE_PATH) return pathname.split("/");
+  if (pathname === basePath) return pathname.slice(basePath.length).split("/");
+  if (pathname.startsWith(`${basePath}/`)) return pathname.slice(basePath.length).split("/");
+  return pathname.split("/");
+}
