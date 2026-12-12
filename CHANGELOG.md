@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Feishu and Lark: save a self-built app under **Apps** (or set `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, `FEISHU_VERIFICATION_TOKEN`, `FEISHU_ENCRYPT_KEY`, and optionally `FEISHU_DOMAIN=lark`), send its events to `/api/integrations/feishu/events`, and `feishu.mention` starts a run when someone mentions the bot in a group chat. Filters work as on `discord.mention`, and `feishu.reply` answers the message with rendered Markdown. ([#275](https://github.com/getpaseo/hub/issues/275))
+
 ## 0.12.0 - 2026-11-26
 
 Upgrade your Paseo daemons to v0.17.5 before you upgrade Hub. Hub 0.12.0 applies five additive database migrations (0050 to 0054) on start. No environment variable is required.

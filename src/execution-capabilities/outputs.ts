@@ -60,16 +60,7 @@ function finishExecutionToolDescription(outputSchema: JsonValue | undefined): st
     : "Completes this execution and records the configured structured output.";
 }
 
-export const replyOutputTool: OutputToolDefinition = {
-  name: "reply",
-  description: "Sends a reply to the conversation that triggered this execution.",
-  inputSchema: {
-    type: "object",
-    properties: { content: { type: "string", minLength: 1 } },
-    required: ["content"],
-    additionalProperties: false,
-  },
-};
+export { replyOutputTool } from "./reply-tool.js";
 
 export function outputContextProvider(provider: string): (outputContext: unknown) => boolean {
   return (outputContext) =>
