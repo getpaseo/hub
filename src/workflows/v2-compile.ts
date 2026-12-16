@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { load } from "js-yaml";
+import { z } from "zod";
 import { WorkflowValidationError, type AgentSpecIR, type WorkflowIR } from "@getpaseo/workflows";
 import { compileWorkflowObject, WorkflowYamlError } from "@getpaseo/workflows/yaml";
 import type { CompiledEnvironment } from "../config/compiler.js";
@@ -9,9 +10,26 @@ import {
   type TriggerDocumentIssue,
 } from "../triggers/configuration/index.js";
 import { IDENTIFIER } from "../triggers/configuration/schema.js";
+import { GitHubAuthorAssociationSchema } from "../triggers/github/author-association.js";
 import { toHubJsonRecord } from "./json-bridge.js";
 import { isRecord } from "./step-context.js";
-import { GitHubAuthorAssociationSchema } from "../triggers/github/author-association.js";
+
+/**
+ * Single strict schema for `version: 2` GitHub trigger filters, shared by deploy-time
+ * validation and runtime matching so the two key sets can never drift apart.
+ */
+export const V2GitHubTriggerFilterSchema = z
+  .object({
+    repo: z.string().min(1).optional(),
+    label: z.string().min(1).optional(),
+    labels: z.array(z.string().min(1)).min(1).optional(),
+    from_users: z.array(z.string().min(1)).min(1).optional(),
+    author_associations: z.array(GitHubAuthorAssociationSchema).min(1).optional(),
+    pattern: z.string().min(1).optional(),
+    contains: z.string().min(1).optional(),
+    exclude_contains: z.string().min(1).optional(),
+  })
+  .strict();
 
 export interface CompiledWorkflowV2AgentTarget {
   readonly stateId: string;
@@ -252,14 +270,6 @@ function toTriggerAgentConfig(agent: AgentSpecIR | undefined): TriggerAgentConfi
   };
 }
 
-const STRING_FILTER_KEYS = new Set(["repo", "label", "pattern", "contains", "exclude_contains"]);
-const STRING_ARRAY_FILTER_KEYS = new Set([
-  "labels",
-  "exclude_labels",
-  "from_users",
-  "author_associations",
-]);
-
 function isSupportedV2TriggerEvent(eventName: string): boolean {
   return eventName === "manual.run" || eventName.startsWith("github.");
 }
@@ -287,33 +297,22 @@ function collectV2FilterIssues(
   filters: Readonly<Record<string, unknown>>,
   issues: TriggerDocumentIssue[],
 ): void {
-  for (const [key, value] of Object.entries(filters)) {
-    if (STRING_FILTER_KEYS.has(key) && (typeof value !== "string" || value.trim().length === 0)) {
+  if (eventName === "manual.run") {
+    if (Object.keys(filters).length > 0) {
       issues.push({
-        path: ["on", eventName, "filters", key],
-        message: `filter "${key}" must be a non-empty string`,
+        path: ["on", eventName, "filters"],
+        message: "manual.run triggers do not accept filters",
       });
-      continue;
     }
-    if (
-      STRING_ARRAY_FILTER_KEYS.has(key) &&
-      (!Array.isArray(value) || !value.every((entry) => typeof entry === "string"))
-    ) {
+    return;
+  }
+  const parsed = V2GitHubTriggerFilterSchema.safeParse(filters);
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) {
       issues.push({
-        path: ["on", eventName, "filters", key],
-        message: `filter "${key}" must be an array of strings`,
+        path: ["on", eventName, "filters", ...issue.path.map((segment) => String(segment))],
+        message: issue.message,
       });
-      continue;
-    }
-    if (key === "author_associations" && Array.isArray(value)) {
-      for (let idx = 0; idx < value.length; idx += 1) {
-        if (!GitHubAuthorAssociationSchema.safeParse(value[idx]).success) {
-          issues.push({
-            path: ["on", eventName, "filters", key, idx],
-            message: `invalid GitHub author_association "${String(value[idx])}"`,
-          });
-        }
-      }
     }
   }
 }

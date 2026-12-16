@@ -13,7 +13,6 @@ import {
 import type { Logger } from "pino";
 import { NormalizedGitHubEventSchema, type NormalizedGitHubEvent } from "../auth/github-events.js";
 import type { JsonValue } from "../config/compiler.js";
-import type { TriggerFilter } from "../config/index.js";
 import { DatabaseUnavailableError } from "../db/errors.js";
 import type {
   AcceptedTriggerRunRecord,
@@ -30,7 +29,6 @@ import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { reportFailure } from "../failures/index.js";
 import { logger as defaultLogger } from "../logger.js";
 import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
-import { GitHubAuthorAssociationSchema } from "../triggers/github/author-association.js";
 import { classifyGitHubEvent } from "../triggers/github/classification.js";
 import { matchTriggers } from "../triggers/github/match.js";
 import type { TriggerDispatchOutcome } from "../triggers/index.js";
@@ -39,6 +37,7 @@ import { HubGateSink } from "./hub-gate-sink.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { isRecord, isRecoverablePreHandoffExecution, readFailureReason } from "./step-context.js";
+import { V2GitHubTriggerFilterSchema } from "./v2-compile.js";
 
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_WORKER_INTERVAL_MS = 250;
@@ -131,7 +130,9 @@ export class WorkflowV2Engine {
       throw new DatabaseUnavailableError();
     }
 
-    const ghEvent = event.source.startsWith("github.") ? toNormalizedGitHubEvent(event) : undefined;
+    const ghEvent = event.source.startsWith("github.")
+      ? parseNormalizedGitHubEvent(event)
+      : undefined;
     const ghSemanticEvent =
       ghEvent === undefined ? undefined : classifyGitHubEvent(ghEvent).semanticEvent;
     const normalized = await this.normalizeProviderEvent(database, event, ghEvent, ghSemanticEvent);
@@ -1068,92 +1069,11 @@ function resolveMatchingBinding(
   return undefined;
 }
 
-function githubWebhookEventTypeFromSource(source: string): string {
-  if (source === "github.issue_created" || source === "github.issue_label_added") return "issues";
-  if (
-    source === "github.pull_request_created" ||
-    source === "github.pull_request_ready_for_review" ||
-    source === "github.pull_request_synchronized" ||
-    source === "github.pull_request_label_added"
-  ) {
-    return "pull_request";
-  }
-  if (
-    source === "github.issue_comment_created" ||
-    source === "github.pull_request_comment_created"
-  ) {
-    return "issue_comment";
-  }
-  return source.startsWith("github.") ? source.slice("github.".length) : source;
-}
-
-function toNormalizedGitHubEvent(event: DurableProviderEvent): NormalizedGitHubEvent | undefined {
+function parseNormalizedGitHubEvent(
+  event: DurableProviderEvent,
+): NormalizedGitHubEvent | undefined {
   const parsed = NormalizedGitHubEventSchema.safeParse(event.payload);
-  if (parsed.success) return parsed.data;
-  if (!isRecord(event.payload)) return undefined;
-  const repo = readPayloadRepo(event.payload);
-  const resourceNumber = event.resourceId === null ? NaN : Number(event.resourceId);
-  const repositoryRecord = isRecord(event.payload["repository"])
-    ? event.payload["repository"]
-    : undefined;
-  const payloadRepoId =
-    typeof repositoryRecord?.["id"] === "number" ? repositoryRecord["id"] : undefined;
-  const repositoryId =
-    Number.isInteger(resourceNumber) && resourceNumber > 0 ? resourceNumber : (payloadRepoId ?? 1);
-  const installationRecord = isRecord(event.payload["installation"])
-    ? event.payload["installation"]
-    : undefined;
-  const installationId =
-    typeof installationRecord?.["id"] === "number" ? installationRecord["id"] : 0;
-  return {
-    id: event.deliveryId,
-    type: githubWebhookEventTypeFromSource(event.source),
-    repo: repo ?? "",
-    repositoryId,
-    installationId,
-    payload: event.payload,
-    createdAt: event.receivedAt.toISOString(),
-  };
-}
-
-function readStringArray(value: unknown): readonly string[] | undefined {
-  if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) {
-    return undefined;
-  }
-  return value;
-}
-
-function toV1GitHubTriggerFilter(
-  filters: Readonly<Record<string, unknown>> | undefined,
-): TriggerFilter | undefined {
-  if (filters === undefined) return undefined;
-  const rawAssociations = readStringArray(filters["author_associations"]);
-  const authorAssociations = rawAssociations
-    ?.map((entry) => GitHubAuthorAssociationSchema.safeParse(entry))
-    .filter((parsed) => parsed.success)
-    .map((parsed) => parsed.data);
-  if (
-    rawAssociations !== undefined &&
-    (authorAssociations === undefined || authorAssociations.length !== rawAssociations.length)
-  ) {
-    return undefined;
-  }
-  const fromUsers = readStringArray(filters["from_users"]);
-  const labels = readStringArray(filters["labels"]);
-  const excludeLabels = readStringArray(filters["exclude_labels"]);
-  return {
-    ...(typeof filters["repo"] === "string" ? { repo: filters["repo"] } : {}),
-    ...(typeof filters["label"] === "string" ? { label: filters["label"] } : {}),
-    ...(labels === undefined ? {} : { labels }),
-    ...(excludeLabels === undefined ? {} : { exclude_labels: excludeLabels }),
-    ...(fromUsers === undefined ? {} : { from_users: fromUsers }),
-    ...(authorAssociations === undefined ? {} : { author_associations: authorAssociations }),
-    ...(typeof filters["pattern"] === "string" ? { pattern: filters["pattern"] } : {}),
-    ...(typeof filters["contains"] === "string" ? { contains: filters["contains"] } : {}),
-    ...(typeof filters["exclude_contains"] === "string"
-      ? { exclude_contains: filters["exclude_contains"] }
-      : {}),
-  };
+  return parsed.success ? parsed.data : undefined;
 }
 
 function matchBindingOrDropReason(input: {
@@ -1183,49 +1103,29 @@ function matchBindingOrDropReason(input: {
     }
   }
 
-  if (ghEvent === undefined) {
+  if (ghEvent === undefined || filters === undefined) {
+    return "trigger_filters_rejected";
+  }
+
+  const parsedFilter = V2GitHubTriggerFilterSchema.safeParse(filters);
+  if (!parsedFilter.success) {
     return "trigger_filters_rejected";
   }
 
   // Reuse v1's canonical GitHub event classifier and trigger matcher (actor ownership on
   // author_associations, closed-by-default actor gate, title+body text matching, labels.every).
-  const v1Filter = toV1GitHubTriggerFilter(filters);
   const matches = matchTriggers(
     {
       triggers: [
         {
           name: workflowId,
           on: matchedEventName,
-          ...(v1Filter === undefined ? {} : { filters: v1Filter }),
+          filters: parsedFilter.data,
         },
       ],
     },
     ghEvent,
     connectionId,
   );
-  if (matches.length === 0) {
-    return "trigger_filters_rejected";
-  }
-
-  const excludeLabels = v1Filter?.exclude_labels;
-  if (excludeLabels !== undefined && excludeLabels.length > 0) {
-    const classified = classifyGitHubEvent(ghEvent);
-    const hasExcluded = excludeLabels.some((excluded) =>
-      classified.labels.some(
-        (actual) => excluded.localeCompare(actual, undefined, { sensitivity: "accent" }) === 0,
-      ),
-    );
-    if (hasExcluded) return "trigger_filters_rejected";
-  }
-
-  return undefined;
-}
-
-function readPayloadRepo(payload: Readonly<Record<string, unknown>>): string | undefined {
-  if (typeof payload["repo"] === "string") return payload["repo"];
-  const repository = payload["repository"];
-  if (isRecord(repository) && typeof repository["full_name"] === "string") {
-    return repository["full_name"];
-  }
-  return undefined;
+  return matches.length === 0 ? "trigger_filters_rejected" : undefined;
 }

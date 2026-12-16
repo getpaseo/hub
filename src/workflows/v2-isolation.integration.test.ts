@@ -884,6 +884,35 @@ states:
         );
       }
 
+      // Unknown / typo filter keys (e.g. `lables`) are rejected strictly at validate time.
+      await assert.rejects(
+        () =>
+          fx.triggerStore.validate(`version: 2
+name: bad-filter-typo
+on:
+  github.issue_label_added:
+    filters:
+      from_users:
+        - "*"
+      lables:
+        - bug
+initial: a
+states:
+  a:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "hi"
+    on:
+      ok:
+        terminal: done
+`),
+        TriggerDocumentError,
+      );
+
       // Malformed filter shapes (labels as string instead of string[]) are refused at validate time.
       await assert.rejects(
         () =>
@@ -1011,14 +1040,22 @@ states:
         installationId: 99001,
         repositoryId: 555001,
         deliveryId: "gh-v2-match-1",
-        source: "github.issue_label_added",
+        source: "github.issues",
         repo: "acme/app",
         payload: {
-          action: "labeled",
-          label: { name: "factory-v2" },
-          issue: { number: 128, title: "Fix bug" },
-          repository: { full_name: "acme/app" },
-          sender: { id: 7, login: "alice", type: "User" },
+          id: "gh-v2-match-1",
+          type: "issues",
+          repo: "acme/app",
+          repositoryId: 555001,
+          installationId: 99001,
+          createdAt: currentTime.toISOString(),
+          payload: {
+            action: "labeled",
+            label: { name: "factory-v2" },
+            issue: { number: 128, title: "Fix bug" },
+            repository: { id: 555001, full_name: "acme/app" },
+            sender: { id: 7, login: "alice", type: "User" },
+          },
         },
         receivedAt: currentTime,
       });
@@ -1057,14 +1094,22 @@ states:
         installationId: 99001,
         repositoryId: 555001,
         deliveryId: "gh-v2-miss-1",
-        source: "github.issue_label_added",
+        source: "github.issues",
         repo: "acme/app",
         payload: {
-          action: "labeled",
-          label: { name: "unrelated" },
-          issue: { number: 129, title: "Other" },
-          repository: { full_name: "acme/app" },
-          sender: { id: 7, login: "alice", type: "User" },
+          id: "gh-v2-miss-1",
+          type: "issues",
+          repo: "acme/app",
+          repositoryId: 555001,
+          installationId: 99001,
+          createdAt: currentTime.toISOString(),
+          payload: {
+            action: "labeled",
+            label: { name: "unrelated" },
+            issue: { number: 129, title: "Other" },
+            repository: { id: 555001, full_name: "acme/app" },
+            sender: { id: 7, login: "alice", type: "User" },
+          },
         },
         receivedAt: currentTime,
       });
