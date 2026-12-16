@@ -1101,6 +1101,60 @@ export class DaemonDispatchLifecycle {
     );
   }
 
+  /**
+   * Stops the unfinished executions a person asked to stop from the provider: each fails with
+   * `reason`, which interrupts its agent through the usual hub action. `projectId`, when given,
+   * limits the scan to one project.
+   *
+   * `matches` selects on the work's trigger/output context or on its workflow run id, which is
+   * resolved through the execution's step run (null outside a workflow run).
+   */
+  async stopAgentExecutions(input: {
+    projectId?: string;
+    reason: string;
+    matches: (work: {
+      outputContext: unknown;
+      triggerContext?: unknown;
+      triggerRunId: string | null;
+    }) => boolean;
+  }): Promise<{ executions: AgentExecutionRecord[] }> {
+    const inProject = (execution: AgentExecutionRecord) =>
+      input.projectId === undefined || execution.projectId === input.projectId;
+    const matching = async (candidates: readonly AgentExecutionRecord[]) =>
+      (
+        await Promise.all(
+          candidates.filter(inProject).map(async (execution) =>
+            input.matches({
+              outputContext: execution.outputContext,
+              triggerContext: execution.triggerContext,
+              triggerRunId: await this.triggerRunIdOf(execution),
+            })
+              ? execution
+              : undefined,
+          ),
+        )
+      ).filter((execution) => execution !== undefined);
+
+    const executions = await matching(await this.options.database.findPendingAgentExecutions());
+    const stopped = await Promise.all(
+      executions.map(async (execution) => {
+        await this.waitForPendingStreamHandlers(execution.id);
+        return this.failAgentExecution(execution.id, input.reason);
+      }),
+    );
+    // A failed daemon control leaves the stopped execution's interrupt pending, and the scan
+    // above no longer sees a terminal execution. Pressing stop again redrives that interrupt.
+    const pendingHubActions = await matching(await this.options.database.findPendingHubActions());
+    await Promise.all(pendingHubActions.map((execution) => this.reconcileHubAction(execution)));
+    return { executions: stopped.filter((execution) => execution !== undefined) };
+  }
+
+  private async triggerRunIdOf(execution: AgentExecutionRecord): Promise<string | null> {
+    if (execution.workflowStepRunId === null) return null;
+    const step = await this.options.database.findWorkflowStepRunById(execution.workflowStepRunId);
+    return step?.triggerRunId ?? null;
+  }
+
   private async startAgentExecution(executionId: string): Promise<void> {
     const alreadyStarted = this.startedExecutions.has(executionId);
     this.startedExecutions.add(executionId);

@@ -25,8 +25,23 @@ export type TriggerHandler = (
   trigger: DurableProviderEvent,
 ) => Promise<TriggerDispatchOutcome | void>;
 
+/**
+ * What a source may ask of the runs it started, beyond reporting new events. A provider's own
+ * stop control (Slack's stop button) arrives as an event on the same connection as the trigger.
+ */
+export interface TriggerSourceControls {
+  /**
+   * Stops every unfinished run whose output context contains `outputContext`, and returns how
+   * many it stopped. Each stopped run fails with `reason`, which interrupts its agent.
+   */
+  stopRunsForOutput(
+    outputContext: Readonly<Record<string, string>>,
+    reason: string,
+  ): Promise<number>;
+}
+
 export interface TriggerSource {
-  start(handler: TriggerHandler): Promise<void>;
+  start(handler: TriggerHandler, controls?: TriggerSourceControls): Promise<void>;
   stop(): Promise<void>;
 }
 

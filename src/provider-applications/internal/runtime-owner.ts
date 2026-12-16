@@ -14,7 +14,12 @@ import type {
   TriggerProviderResources,
 } from "../../providers/registration.js";
 import { createSlackRegistration } from "../../providers/slack/index.js";
-import type { TriggerHandler, TriggerProvider, TriggerSource } from "../../triggers/index.js";
+import type {
+  TriggerHandler,
+  TriggerProvider,
+  TriggerSource,
+  TriggerSourceControls,
+} from "../../triggers/index.js";
 import type {
   Provider,
   ProviderApplicationConfiguration,
@@ -31,6 +36,7 @@ interface Slot {
   identity: ProviderApplicationIdentity | undefined;
   triggerResources: TriggerProviderResources | undefined;
   handler: TriggerHandler | undefined;
+  controls: TriggerSourceControls | undefined;
 }
 
 interface ActiveRegistration {
@@ -165,7 +171,7 @@ export class DynamicProviderRuntime implements ProviderRuntimeOwner {
     return {
       start: async () => {
         if (slot.handler === undefined) return;
-        await startSources(active, slot.handler);
+        await startSources(active, slot.handler, slot.controls);
       },
       beginConnection: async (request) => {
         const response = await registration.connection.actions["start"]?.(request);
@@ -310,12 +316,14 @@ export class DynamicProviderRuntime implements ProviderRuntimeOwner {
   private stableRegistration(provider: Provider): ProviderRegistration {
     const slot = this.slot(provider);
     const source: TriggerSource = {
-      start: async (handler) => {
+      start: async (handler, controls) => {
         slot.handler = handler;
-        if (slot.active !== undefined) await startSources(slot.active, handler);
+        slot.controls = controls;
+        if (slot.active !== undefined) await startSources(slot.active, handler, controls);
       },
       stop: async () => {
         slot.handler = undefined;
+        slot.controls = undefined;
         if (slot.active !== undefined) {
           slot.active.acceptingEvents = false;
           await stopSources(slot.active);
@@ -624,6 +632,7 @@ function emptySlot(): Slot {
     identity: undefined,
     triggerResources: undefined,
     handler: undefined,
+    controls: undefined,
   };
 }
 
@@ -639,15 +648,21 @@ function eventNames(provider: Provider): TriggerProvider["eventNames"] {
   return GITHUB_TRIGGER_SOURCE_NAMES;
 }
 
-async function startSources(active: ActiveRegistration, handler: TriggerHandler): Promise<void> {
+async function startSources(
+  active: ActiveRegistration,
+  handler: TriggerHandler,
+  controls: TriggerSourceControls | undefined,
+): Promise<void> {
   if (active.sourcesStarted) return;
   const started: TriggerSource[] = [];
   try {
     for (const source of active.registration.sources) {
-      await source.start((trigger) =>
-        active.acceptingEvents
-          ? handler(trigger)
-          : Promise.reject(new Error("provider source was retired")),
+      await source.start(
+        (trigger) =>
+          active.acceptingEvents
+            ? handler(trigger)
+            : Promise.reject(new Error("provider source was retired")),
+        controls,
       );
       started.push(source);
     }
