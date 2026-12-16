@@ -26,14 +26,6 @@ import { buildWaitCiKey, matchesWaitCiEvent } from "./webhook-match.js";
 
 export const WAIT_CI_OUTCOMES = ["green", "red", "dirty_or_behind", "timeout"] as const;
 
-const FAILING_CHECK_CONCLUSIONS = new Set([
-  "failure",
-  "timed_out",
-  "cancelled",
-  "action_required",
-  "startup_failure",
-]);
-
 const PASSING_CHECK_CONCLUSIONS = new Set(["success", "neutral", "skipped", "stale"]);
 
 const GREEN_ELIGIBLE_MERGEABLE_STATES = new Set(["clean", "has_hooks", "unstable", "blocked"]);
@@ -65,19 +57,10 @@ export function createWaitCiStep(client: GitHubWorkflowApiClient): IntegrationSt
     );
     const pr = await client.getPullRequest({ ...target, prNumber: parsedInput.pr_number });
     if (pr.state !== "open") {
-      const reason = pr.merged
-        ? `Pull request #${String(pr.number)} was already merged`
-        : `Pull request #${String(pr.number)} is closed`;
-      return {
-        status: "completed",
-        outcome: "red",
-        output: {
-          head_sha: pr.headSha,
-          mergeable_state: pr.merged ? "merged" : "closed",
-          failed_checks: [],
-          failure_summary: reason,
-        },
-      };
+      return evaluatePullRequestCi(pr, parsedInput.head_sha, [], {
+        state: "pending",
+        statuses: [],
+      });
     }
     if (pr.headSha !== parsedInput.head_sha) {
       return {
@@ -262,7 +245,7 @@ function collectFailedChecks(
   for (const run of checkRuns) {
     if (run.status !== "completed") continue;
     const conclusion = (run.conclusion ?? "failure").toLowerCase();
-    if (FAILING_CHECK_CONCLUSIONS.has(conclusion) || !PASSING_CHECK_CONCLUSIONS.has(conclusion)) {
+    if (!PASSING_CHECK_CONCLUSIONS.has(conclusion)) {
       failed.push({
         name: run.name,
         conclusion,

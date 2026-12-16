@@ -26,7 +26,6 @@ export interface DispatcherOptions {
   configurationRevisionId?: string;
   leaseMs?: number;
   workerIntervalMs?: number;
-  integrationPollIntervalMs?: number;
   now?: () => Date;
   onWorkflowDeadlineExceeded?: DurableWorkflowEngineOptions["onWorkflowDeadlineExceeded"];
   onCancelExecution?: (execution: AgentExecutionRecord, reason: string) => Promise<void>;
@@ -149,9 +148,6 @@ function buildV2EngineOptions(options: DispatcherOptions): WorkflowV2EngineOptio
     ...(options.workerIntervalMs === undefined
       ? {}
       : { workerIntervalMs: options.workerIntervalMs }),
-    ...(options.integrationPollIntervalMs === undefined
-      ? {}
-      : { integrationPollIntervalMs: options.integrationPollIntervalMs }),
     ...(options.now === undefined ? {} : { now: options.now }),
   };
 }

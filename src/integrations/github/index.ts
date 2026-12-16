@@ -69,6 +69,7 @@ export function createGitHubWorkflowIntegration(
   const waitCiStep: HubIntegrationStepSpec = {
     ...createWaitCiStep(options.client),
     matchesWaitEvent: matchesWaitCiEvent,
+    coalesceSignals: true,
     waitPoll: {
       defaultIntervalMs: DEFAULT_GITHUB_WAIT_CI_POLL_INTERVAL_MS,
       buildEvent: ({ attemptId, waitKey, waitInput, now }) => ({

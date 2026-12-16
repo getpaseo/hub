@@ -3834,7 +3834,10 @@ class MemoryDatabase implements Database {
     if (receiptId !== undefined) {
       const receipt = this.providerEventReceipts.get(receiptId);
       if (receipt === undefined) throw new Error("provider receipt unavailable");
-      if (receipt.droppedReason !== null) {
+      if (
+        receipt.droppedReason !== null &&
+        receipt.droppedReason !== WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON
+      ) {
         return { status: "dropped", receiptId, reason: receipt.droppedReason };
       }
       if (receipt.acceptedRoutes === null) return { status: "duplicate", receiptId };

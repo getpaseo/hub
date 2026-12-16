@@ -1610,11 +1610,37 @@ states:
       );
       assert.equal(runsForSignalReceipt.length, 0);
 
-      // Signal-only receipt is marked retention-eligible and reaped after 7 days by ReceiptRetention.
+      // Signal-only receipt is marked retention-eligible, still replays as accepted/signalOnly
+      // on GitHub redelivery (never blocking a sibling active route), and is reaped after 7 days.
       const signalReceipt = await fx.database.findProviderEventReceiptById(
         signalAccepted.receiptId,
       );
       assert.equal(signalReceipt?.droppedReason, WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON);
+      const replayedAfterMarked = await fx.database.acceptGitHubEvent({
+        installationId: fx.installationId,
+        repositoryId: fx.repositoryId,
+        deliveryId: "stale-rev-check-suite-green",
+        signatureHash: "sig-stale-3",
+        source: "github.check_suite",
+        repo: "getpaseo/paseo",
+        payload: {
+          id: "stale-rev-check-suite-green",
+          type: "check_suite",
+          repo: "getpaseo/paseo",
+          repositoryId: fx.repositoryId,
+          installationId: fx.installationId,
+          payload: {
+            action: "completed",
+            repository: { id: fx.repositoryId, full_name: "getpaseo/paseo" },
+            installation: { id: fx.installationId },
+            check_suite: { head_sha: "sha-99", pull_requests: [{ number: 99 }] },
+          },
+          createdAt: now.toISOString(),
+        },
+        receivedAt: now,
+      });
+      assert.equal(replayedAfterMarked.status, "accepted");
+      assert.equal(replayedAfterMarked.events[0]?.signalOnly, true);
       const retention = new ReceiptRetention(fx.runtime);
       const retentionBatch = await retention.runBatch(
         new Date(now.getTime() + 8 * 24 * 60 * 60_000),

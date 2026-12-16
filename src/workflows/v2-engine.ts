@@ -70,7 +70,6 @@ export interface WorkflowV2EngineOptions {
   ) => Promise<JsonValue | null | void>;
   readonly leaseMs?: number;
   readonly workerIntervalMs?: number;
-  readonly integrationPollIntervalMs?: number;
   readonly now?: () => Date;
   readonly logger?: Pick<Logger, "info" | "warn" | "error">;
 }
@@ -83,7 +82,6 @@ export interface WorkflowV2EngineOptions {
 export class WorkflowV2Engine {
   private readonly leaseMs: number;
   private readonly workerIntervalMs: number;
-  private readonly integrationPollIntervalMs: number | undefined;
   private readonly now: () => Date;
   private readonly logger: Pick<Logger, "info" | "warn" | "error">;
   private readonly integrations: readonly HubWorkflowIntegration[];
@@ -95,7 +93,6 @@ export class WorkflowV2Engine {
   constructor(private readonly options: WorkflowV2EngineOptions) {
     this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
     this.workerIntervalMs = options.workerIntervalMs ?? DEFAULT_WORKER_INTERVAL_MS;
-    this.integrationPollIntervalMs = options.integrationPollIntervalMs;
     this.now = options.now ?? (() => new Date());
     this.logger = options.logger ?? defaultLogger;
     this.integrations = options.integrations ?? [];
@@ -426,7 +423,7 @@ export class WorkflowV2Engine {
       const integration = this.integrations.find((item) => item.id === entry.integrationId);
       const waitPoll = integration?.steps?.[entry.stepName]?.waitPoll;
       if (waitPoll === undefined) continue;
-      const intervalMs = this.integrationPollIntervalMs ?? waitPoll.defaultIntervalMs;
+      const intervalMs = waitPoll.defaultIntervalMs;
       const pollEvent = waitPoll.buildEvent({
         attemptId: entry.attemptId,
         waitKey: entry.waitKey,
@@ -452,7 +449,7 @@ export class WorkflowV2Engine {
     for (const integration of this.integrations) {
       for (const step of Object.values(integration.steps ?? {})) {
         if (step.waitPoll === undefined) continue;
-        const intervalMs = this.integrationPollIntervalMs ?? step.waitPoll.defaultIntervalMs;
+        const intervalMs = step.waitPoll.defaultIntervalMs;
         if (minIntervalMs === undefined || intervalMs < minIntervalMs) {
           minIntervalMs = intervalMs;
         }
@@ -1416,6 +1413,10 @@ function matchingWaitSignature(
     const stepSpec = integration?.steps?.[wait.stepName];
     if (stepSpec?.onEvent === undefined) continue;
     if (stepSpec.matchesWaitEvent === undefined || stepSpec.matchesWaitEvent(event, wait.input)) {
+      // Only coalesce when every matched wait step explicitly opts in (re-reads external state).
+      if (stepSpec.coalesceSignals !== true) {
+        return undefined;
+      }
       matchedAttempts.push(entry.attemptId);
     }
   }

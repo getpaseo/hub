@@ -5,6 +5,7 @@ import {
   isGitHubWaitSignalSource,
 } from "../integrations/github/index.js";
 import { linearConnectionRequiresReauthorization } from "../providers/linear/client.js";
+import { WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON } from "../triggers/drop-reason.js";
 import type { DatabaseRuntime, DrizzleHandle } from "./runtime/index.js";
 import * as schema from "./schema.js";
 import { ConnectionRepository, replaceGitHubRepositories } from "./connections.js";
@@ -510,7 +511,10 @@ async function findReceipt(
 function replayProviderReceipt(
   receipt: typeof schema.providerEventReceipts.$inferSelect,
 ): ProviderEventAcceptance {
-  if (receipt.droppedReason !== null) {
+  if (
+    receipt.droppedReason !== null &&
+    receipt.droppedReason !== WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON
+  ) {
     return { status: "dropped", receiptId: receipt.id, reason: receipt.droppedReason };
   }
   const routes = parseAcceptedRoutes(receipt.acceptedRoutes);
