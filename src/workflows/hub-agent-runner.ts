@@ -70,10 +70,13 @@ export interface HubAgentRunnerOptions {
 export class HubAgentRunner implements AgentRunnerContract {
   private readonly now: () => Date;
   private readonly logger: Pick<Logger, "warn" | "error">;
+  /** When `onCancelExecution` is wired, `DaemonDispatchLifecycle` owns session-aware lease release. */
+  private readonly ownsAuthorityRelease: boolean;
 
   constructor(private readonly options: HubAgentRunnerOptions) {
     this.now = options.now ?? (() => new Date());
     this.logger = options.logger ?? defaultLogger;
+    this.ownsAuthorityRelease = options.onCancelExecution === undefined;
   }
 
   async start(request: AgentStepReq): Promise<AgentStepRes> {
@@ -139,18 +142,20 @@ export class HubAgentRunner implements AgentRunnerContract {
       execution !== undefined &&
       (execution.status === "spawning" || execution.status === "running")
     ) {
+      let hubAction: "interrupt" | "archive" | null = null;
+      if (execution.daemonId !== null) {
+        hubAction = execution.launchIntent?.autoArchive === true ? "archive" : "interrupt";
+      }
       await this.options.database.transitionAgentExecution(execution.id, "failed", {
         result: { status: "failed", reason },
-        hubAction: execution.daemonId === null ? null : "interrupt",
+        hubAction,
       });
       if (this.options.onCancelExecution !== undefined) {
-        // DaemonDispatchLifecycle owns session-aware ExecutionAuthority release and daemon interrupt.
         await this.options.onCancelExecution(execution, reason);
         return;
       }
     }
-    // Only release directly when no lifecycle owner handles release (pre-handoff or standalone).
-    if (this.options.onCancelExecution === undefined || execution === undefined) {
+    if (this.ownsAuthorityRelease || execution === undefined) {
       await this.releaseAuthority(executionId);
     }
   }
@@ -161,15 +166,11 @@ export class HubAgentRunner implements AgentRunnerContract {
       return { status: "failed", error: `agent execution not found: ${executionId}` };
     }
     if (execution.status === "succeeded") {
-      if (this.options.onCancelExecution === undefined) {
-        await this.releaseAuthority(execution.id);
-      }
+      await this.releaseAuthorityIfOwned(execution.id);
       return completedResultFromExecution(execution);
     }
     if (execution.status === "failed") {
-      if (this.options.onCancelExecution === undefined) {
-        await this.releaseAuthority(execution.id);
-      }
+      await this.releaseAuthorityIfOwned(execution.id);
       return {
         status: "failed",
         error: readFailureReason(execution.result) ?? "agent_execution_failed",
@@ -178,7 +179,8 @@ export class HubAgentRunner implements AgentRunnerContract {
     return { status: "running", executionId: execution.id };
   }
 
-  async releaseExecutionAuthority(executionId: string): Promise<void> {
+  async releaseAuthorityIfOwned(executionId: string): Promise<void> {
+    if (!this.ownsAuthorityRelease) return;
     await this.releaseAuthority(executionId);
   }
 
@@ -205,15 +207,11 @@ export class HubAgentRunner implements AgentRunnerContract {
     execution: Pick<AgentExecutionRecord, "id" | "status" | "result">,
   ): Promise<AgentStepRes> {
     if (execution.status === "succeeded") {
-      if (this.options.onCancelExecution === undefined) {
-        await this.releaseAuthority(execution.id);
-      }
+      await this.releaseAuthorityIfOwned(execution.id);
       return completedResultFromExecution(execution);
     }
     if (execution.status === "failed") {
-      if (this.options.onCancelExecution === undefined) {
-        await this.releaseAuthority(execution.id);
-      }
+      await this.releaseAuthorityIfOwned(execution.id);
       return {
         status: "failed",
         error: readFailureReason(execution.result) ?? "agent_execution_failed",
@@ -340,15 +338,11 @@ export class HubAgentRunner implements AgentRunnerContract {
       throw new Error(`durable dispatch returned a different execution: ${execution.id}`);
     }
     if (execution.status === "succeeded") {
-      if (this.options.onCancelExecution === undefined) {
-        await this.releaseAuthority(execution.id);
-      }
+      await this.releaseAuthorityIfOwned(execution.id);
       return completedResultFromExecution(execution);
     }
     if (execution.status === "failed") {
-      if (this.options.onCancelExecution === undefined) {
-        await this.releaseAuthority(execution.id);
-      }
+      await this.releaseAuthorityIfOwned(execution.id);
       return {
         status: "failed",
         error: readFailureReason(execution.result) ?? "agent_execution_failed",

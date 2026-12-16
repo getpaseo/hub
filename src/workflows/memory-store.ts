@@ -411,7 +411,8 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       state.terminalOutputs = structuredClone(input.terminalOutputs);
     }
     const terminal = isTerminalWorkflowStatus(input.status);
-    const notifyTerminal = terminal && input.status !== "cancelled";
+    const notifyTerminal =
+      terminal && (input.status !== "cancelled" || input.terminalReason === "whole_run_timeout");
     if (terminal) {
       this.backing.workflowWakeups.delete(input.runId);
       for (const [attemptId, wait] of this.waitsByAttempt.entries()) {

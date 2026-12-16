@@ -257,8 +257,10 @@ export class DaemonDispatchLifecycle {
     ) {
       return null;
     }
-    // Cancelled / superseded runs do not post failure reactions to the provider.
-    if (run.status === "cancelled") return run.reactionState;
+    // Superseded / user-cancelled runs stay silent; whole-run timeouts still notify failure.
+    if (run.status === "cancelled" && run.failureReason !== "whole_run_timeout") {
+      return run.reactionState;
+    }
     const provider = this.findProviderForTriggerContext(run.triggerContext);
     if (provider === undefined) return run.reactionState;
     if (run.status === "succeeded") {

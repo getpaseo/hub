@@ -858,6 +858,32 @@ states:
         TriggerDocumentError,
       );
 
+      // Unsupported slack.mention and discord.mention triggers are refused at validate/install time.
+      for (const unsupportedEvent of ["slack.mention", "discord.mention"]) {
+        await assert.rejects(
+          () =>
+            fx.triggerStore.validate(`version: 2
+name: bad-${unsupportedEvent.replace(".", "-")}
+on:
+  ${unsupportedEvent}: {}
+initial: a
+states:
+  a:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "hi"
+    on:
+      ok:
+        terminal: done
+`),
+          TriggerDocumentError,
+        );
+      }
+
       // Malformed filter shapes (labels as string instead of string[]) are refused at validate time.
       await assert.rejects(
         () =>
@@ -1213,19 +1239,25 @@ states:
       await v2Engine.processAvailable();
       await agent2Started;
 
-      // Live daemon received the interrupt command for agent-1!
+      // Live daemon received the archive control command (matching autoArchive default: true) for agent-1!
       assert.deepEqual(interruptedCalls, [
-        { agentId: "agent-1", workspaceId: "ws-1", action: "interrupt" },
+        { agentId: "agent-1", workspaceId: "ws-1", action: "archive" },
       ]);
       // ExecutionAuthority was released EXACTLY ONCE (zero double-release)!
       assert.deepEqual(releasedAuthorities, [run1ExecId]);
 
-      // Cancelled run does NOT trigger a "workflow_failed" reaction.
+      // Superseded run does NOT trigger a "workflow_failed" reaction, whereas whole_run_timeout does.
       const cancelledRun1 = await fx.database.findTriggerRunById(run1!.id);
       assert.ok(cancelledRun1?.outcome === "accepted");
       assert.equal(cancelledRun1.status, "cancelled");
       await daemonModule.lifecycle.notifyWorkflowRunTerminal(cancelledRun1);
       assert.deepEqual(failedNotifications, []);
+
+      await daemonModule.lifecycle.notifyWorkflowRunTerminal({
+        ...cancelledRun1,
+        failureReason: "whole_run_timeout",
+      });
+      assert.deepEqual(failedNotifications, ["whole_run_timeout"]);
       await daemonModule.lifecycle.stop();
     } finally {
       await fx.close();

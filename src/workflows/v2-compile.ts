@@ -259,13 +259,8 @@ const STRING_ARRAY_FILTER_KEYS = new Set([
   "author_associations",
 ]);
 
-function isUnsupportedV2TriggerEvent(eventName: string): boolean {
-  return (
-    eventName === "schedule.tick" ||
-    eventName.startsWith("schedule.") ||
-    eventName === "webhook.received" ||
-    eventName.startsWith("webhook.")
-  );
+function isSupportedV2TriggerEvent(eventName: string): boolean {
+  return eventName === "manual.run" || eventName.startsWith("github.");
 }
 
 function collectV2EventBindingIssues(
@@ -273,10 +268,10 @@ function collectV2EventBindingIssues(
   issues: TriggerDocumentIssue[],
 ): void {
   for (const [eventName, binding] of Object.entries(bindings)) {
-    if (isUnsupportedV2TriggerEvent(eventName)) {
+    if (!isSupportedV2TriggerEvent(eventName)) {
       issues.push({
         path: ["on", eventName],
-        message: `"${eventName}" triggers are not supported in version: 2 workflows yet`,
+        message: `"${eventName}" triggers are not supported in version: 2 workflows yet (supported: manual.run, github.*)`,
       });
       continue;
     }

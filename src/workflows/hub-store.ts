@@ -577,7 +577,8 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
 
       const dbStatus = toDbRunStatus(input.status);
       const terminal = isTerminalTriggerRunStatus(dbStatus);
-      const notifyTerminal = terminal && dbStatus !== "cancelled";
+      const notifyTerminal =
+        terminal && (dbStatus !== "cancelled" || input.terminalReason === "whole_run_timeout");
       const prevData = readStateData(run.state_data);
       const nextData: StoredStateData = {
         ...prevData,

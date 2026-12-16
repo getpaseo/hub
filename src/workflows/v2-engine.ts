@@ -615,10 +615,7 @@ export class WorkflowV2Engine {
       await scopedStore.setAttemptExecutionId(step.id, executionIdForEngine);
     }
 
-    // Only release ExecutionAuthority directly when no DaemonDispatchLifecycle owns session-aware release.
-    if (this.options.onCancelExecution === undefined) {
-      await runner.releaseExecutionAuthority(execution.id);
-    }
+    await runner.releaseAuthorityIfOwned(execution.id);
 
     const scopedEngine = this.createScopedEngine(scopedStore, [workflowIr], runner);
     if (execution.status === "succeeded") {
@@ -1056,9 +1053,9 @@ function matchBindingOrDropReason(
     }
   }
 
-  // Match v1's closed-by-default actor gate for GitHub triggers: unless `from_users` or
-  // `author_associations` is explicitly configured, admit nobody.
-  if (event.type.startsWith("github.") && !admitsGitHubActor(event, filters)) {
+  // Without a registered integration trigger matcher, only `github.*` events are admitted
+  // here (and use v1's closed-by-default actor gate requiring `from_users` or `author_associations`).
+  if (!event.type.startsWith("github.") || !admitsGitHubActor(event, filters)) {
     return "trigger_filters_rejected";
   }
 
