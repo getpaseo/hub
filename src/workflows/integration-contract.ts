@@ -24,6 +24,4 @@ export interface HubIntegrationStepSpec extends IntegrationStepSpec {
 
 export interface HubWorkflowIntegration extends WorkflowIntegration {
   readonly steps?: Readonly<Record<string, HubIntegrationStepSpec>>;
-  /** Pure check whether an inbound provider event source can wake a wait owned by this integration. */
-  readonly acceptsSignalSource?: (source: string) => boolean;
 }

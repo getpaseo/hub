@@ -76,6 +76,7 @@ import type {
   GitHubRepositoryRecord,
   GitHubRepositorySnapshot,
   OrganizationConnectionUsage,
+  ProviderEventRouteSnapshot,
   ProjectTriggerRoute,
   MigrateProjectTriggersInput,
   OrganizationTriggerRecord,
@@ -121,7 +122,14 @@ import {
   mergeOverrides,
 } from "../entitlements/catalog.js";
 import { toProviderEventReceiptRecordSummary } from "./mappers.js";
-import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
+import {
+  GITHUB_WORKFLOW_INTEGRATION_ID,
+  isGitHubWaitSignalSource,
+} from "../integrations/github/index.js";
+import {
+  WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON,
+  type ProviderEventDropReasonCode,
+} from "../triggers/drop-reason.js";
 
 const OUTPUT_ATTEMPT_LEASE_MS = 5 * 60_000;
 
@@ -138,6 +146,7 @@ export interface MemoryDatabaseOptions {
     role: "owner" | "admin" | "member";
   }[];
   now?: () => Date;
+  githubConnections?: readonly GitHubConnectionRecord[];
   slackConnections?: readonly SlackConnectionRecord[];
 }
 
@@ -307,6 +316,9 @@ class MemoryDatabase implements Database {
 
   constructor(private readonly options: MemoryDatabaseOptions = {}) {
     this.organizationIds = new Set(options.organizationIds);
+    for (const connection of options.githubConnections ?? []) {
+      this.githubConnections.set(connection.installationId, connection);
+    }
     for (const connection of options.slackConnections ?? []) {
       this.slackConnections.set(connection.teamId, connection);
     }
@@ -322,6 +334,8 @@ class MemoryDatabase implements Database {
       workflowWaits: this.workflowWaits,
       workflowGates: this.workflowGates,
       workflowOutputs: this.workflowOutputs,
+      pendingV2Signals: this.pendingV2Signals,
+      lastV2WaitPolls: this.lastV2WaitPolls,
       scope,
       now: () => this.now(),
     });
@@ -637,12 +651,17 @@ class MemoryDatabase implements Database {
     return true;
   }
 
-  async listSuspendedV2IntegrationWaitsForPoll(): Promise<
-    readonly import("./types.js").SuspendedV2IntegrationWaitForPoll[]
-  > {
-    const results: import("./types.js").SuspendedV2IntegrationWaitForPoll[] = [];
+  async listDueV2IntegrationWaitsForPoll(
+    now: Date,
+    pollIntervalMs: number,
+  ): Promise<readonly import("./types.js").DueV2IntegrationWaitForPoll[]> {
+    const cutoffMs = now.getTime() - pollIntervalMs;
+    const results: import("./types.js").DueV2IntegrationWaitForPoll[] = [];
     for (const entry of this.workflowWaits.values()) {
       if (entry.wait.kind !== "integration") continue;
+      if (entry.wait.wakeAt !== undefined && entry.wait.wakeAt.getTime() <= now.getTime()) {
+        continue;
+      }
       const run = this.triggerRuns.get(entry.runId);
       if (
         run === undefined ||
@@ -654,7 +673,11 @@ class MemoryDatabase implements Database {
       }
       const step = this.workflowStepRuns.get(entry.attemptId);
       if (step === undefined || step.status !== "waiting") continue;
-      const lastPollAt = this.lastV2WaitPolls.get(`${entry.runId}:${entry.attemptId}`);
+      const baseline =
+        this.lastV2WaitPolls.get(`${entry.runId}:${entry.attemptId}`) ??
+        step.startedAt ??
+        run.createdAt;
+      if (baseline.getTime() > cutoffMs) continue;
       results.push({
         runId: entry.runId,
         attemptId: entry.attemptId,
@@ -663,8 +686,6 @@ class MemoryDatabase implements Database {
         waitKey: entry.wait.waitKey,
         input: entry.wait.input,
         ...(entry.wait.wakeAt === undefined ? {} : { wakeAt: entry.wait.wakeAt }),
-        startedAt: step.startedAt ?? run.createdAt,
-        ...(lastPollAt === undefined ? {} : { lastPollAt }),
       });
     }
     return results;
@@ -1532,12 +1553,17 @@ class MemoryDatabase implements Database {
     });
   }
 
-  async clearProviderEventDropped(providerEventReceiptId: string): Promise<void> {
+  async markProviderEventWaitSignal(providerEventReceiptId: string): Promise<void> {
     const receipt = this.providerEventReceipts.get(providerEventReceiptId);
     if (receipt === undefined) return;
+    for (const run of this.triggerRuns.values()) {
+      if (run.providerEventReceiptId === providerEventReceiptId && run.outcome === "accepted") {
+        return;
+      }
+    }
     this.providerEventReceipts.set(providerEventReceiptId, {
       ...receipt,
-      droppedReason: null,
+      droppedReason: WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON,
     });
   }
 
@@ -3812,10 +3838,9 @@ class MemoryDatabase implements Database {
         return { status: "dropped", receiptId, reason: receipt.droppedReason };
       }
       if (receipt.acceptedRoutes === null) return { status: "duplicate", receiptId };
-      return {
-        status: "accepted",
-        receiptId,
-        events: receipt.acceptedRoutes.map((route) => ({
+      const replayedEvents: DurableProviderEvent[] = [];
+      for (const route of receipt.acceptedRoutes) {
+        replayedEvents.push({
           providerEventReceiptId: receipt.id,
           organizationId: receipt.organizationId,
           projectId: route.projectId,
@@ -3826,7 +3851,13 @@ class MemoryDatabase implements Database {
           receivedAt: receipt.receivedAt,
           connectionId: route.connectionId,
           resourceId: route.resourceId,
-        })),
+          ...(route.signalOnly === true ? { signalOnly: true } : {}),
+        });
+      }
+      return {
+        status: "accepted",
+        receiptId,
+        events: replayedEvents,
       };
     }
     if (organizationId === undefined || connectionId === undefined) {
@@ -3867,7 +3898,14 @@ class MemoryDatabase implements Database {
           : [];
       },
     );
-    if (routes.length === 0) {
+    const waitRoute = this.findSuspendedV2WaitRoute(
+      provider,
+      organizationId,
+      connectionId,
+      resourceId,
+      input,
+    );
+    if (routes.length === 0 && waitRoute === undefined) {
       this.providerEventReceipts.set(receipt.id, {
         ...receipt,
         droppedReason: "no_project_route",
@@ -3879,26 +3917,96 @@ class MemoryDatabase implements Database {
       if (!projectRoutes.has(route.projectId)) projectRoutes.set(route.projectId, route);
     }
 
-    const events: DurableProviderEvent[] = [...projectRoutes.values()].map((route) => ({
-      providerEventReceiptId: receipt.id,
-      organizationId,
-      projectId: route.projectId,
-      configurationRevisionId: this.projects.get(route.projectId)!.activeConfigurationRevisionId!,
-      deliveryId: input.deliveryId,
-      source: input.source,
-      payload: input.payload,
-      receivedAt: input.receivedAt,
-      connectionId,
-      resourceId: route.resourceId,
-    }));
-    const acceptedRoutes = events.map((event) => ({
-      projectId: event.projectId,
-      configurationRevisionId: event.configurationRevisionId,
-      connectionId: event.connectionId,
-      resourceId: event.resourceId,
-    }));
+    const events: DurableProviderEvent[] = [];
+    for (const route of projectRoutes.values()) {
+      events.push({
+        providerEventReceiptId: receipt.id,
+        organizationId,
+        projectId: route.projectId,
+        configurationRevisionId: this.projects.get(route.projectId)!.activeConfigurationRevisionId!,
+        deliveryId: input.deliveryId,
+        source: input.source,
+        payload: input.payload,
+        receivedAt: input.receivedAt,
+        connectionId,
+        resourceId: route.resourceId,
+      });
+    }
+    if (waitRoute !== undefined) {
+      events.push({
+        providerEventReceiptId: receipt.id,
+        organizationId,
+        projectId: waitRoute.projectId,
+        configurationRevisionId: waitRoute.configurationRevisionId,
+        deliveryId: input.deliveryId,
+        source: input.source,
+        payload: input.payload,
+        receivedAt: input.receivedAt,
+        connectionId: waitRoute.connectionId,
+        resourceId: waitRoute.resourceId,
+        signalOnly: true,
+      });
+    }
+    const acceptedRoutes: ProviderEventRouteSnapshot[] = [];
+    for (const event of events) {
+      acceptedRoutes.push({
+        projectId: event.projectId,
+        configurationRevisionId: event.configurationRevisionId,
+        connectionId: event.connectionId,
+        resourceId: event.resourceId,
+        ...(event.signalOnly === true ? { signalOnly: true as const } : {}),
+      });
+    }
     this.providerEventReceipts.set(receipt.id, { ...receipt, acceptedRoutes });
     return { status: "accepted", events, receiptId: receipt.id };
+  }
+
+  private findSuspendedV2WaitRoute(
+    provider: "github" | "slack" | "discord" | "linear",
+    organizationId: string,
+    connectionId: string,
+    resourceId: string | null,
+    input: { source: string; repo?: string | null | undefined },
+  ): ProviderEventRouteSnapshot | undefined {
+    if (
+      provider !== GITHUB_WORKFLOW_INTEGRATION_ID ||
+      !isGitHubWaitSignalSource(input.source) ||
+      typeof input.repo !== "string" ||
+      input.repo.length === 0
+    ) {
+      return undefined;
+    }
+    const targetRepo = input.repo.toLowerCase();
+    for (const entry of this.workflowWaits.values()) {
+      if (
+        entry.wait.kind !== "integration" ||
+        entry.wait.integrationId !== GITHUB_WORKFLOW_INTEGRATION_ID
+      ) {
+        continue;
+      }
+      const waitRepo = entry.wait.input["repo"];
+      if (typeof waitRepo !== "string" || waitRepo.toLowerCase() !== targetRepo) continue;
+      const run = this.triggerRuns.get(entry.runId);
+      if (
+        run === undefined ||
+        run.outcome !== "accepted" ||
+        run.organizationId !== organizationId ||
+        run.workflowVersion !== 2 ||
+        (run.status !== "waiting" && run.status !== "paused")
+      ) {
+        continue;
+      }
+      const step = this.workflowStepRuns.get(entry.attemptId);
+      if (step === undefined || step.status !== "waiting") continue;
+      return {
+        projectId: run.projectId,
+        configurationRevisionId: run.configurationRevisionId,
+        connectionId,
+        resourceId,
+        signalOnly: true,
+      };
+    }
+    return undefined;
   }
 
   private findReceiptId(

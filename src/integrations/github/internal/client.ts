@@ -7,6 +7,7 @@ export interface GitHubPullRequestState {
   readonly number: number;
   readonly state: "open" | "closed";
   readonly merged: boolean;
+  readonly mergeCommitSha?: string | null;
   readonly draft?: boolean;
   readonly headSha: string;
   readonly headRef: string;
@@ -18,6 +19,7 @@ export interface GitHubPullRequestState {
 
 export interface GitHubCheckRun {
   readonly id?: number;
+  readonly appId?: number;
   readonly name: string;
   readonly status: string;
   readonly conclusion: string | null;
@@ -78,6 +80,7 @@ const PullRequestApiSchema = z
     number: z.number().int().positive(),
     state: z.enum(["open", "closed"]),
     merged: z.boolean().optional(),
+    merge_commit_sha: z.string().nullable().optional(),
     draft: z.boolean().optional(),
     mergeable: z.boolean().nullable().optional(),
     mergeable_state: z.string().nullable().optional(),
@@ -115,6 +118,13 @@ const CheckRunsResponseSchema = z
       z
         .object({
           id: z.number().int().positive().optional(),
+          app: z
+            .object({
+              id: z.number().int().positive(),
+            })
+            .passthrough()
+            .nullable()
+            .optional(),
           name: z.string(),
           status: z.string(),
           conclusion: z.string().nullable().optional(),
@@ -128,6 +138,7 @@ const CheckRunsResponseSchema = z
 const CombinedStatusResponseSchema = z
   .object({
     state: z.string(),
+    total_count: z.number().int().nonnegative().optional(),
     statuses: z.array(
       z
         .object({
@@ -176,6 +187,7 @@ export function createOctokitGitHubWorkflowApiClient(input: {
         number: pr.number,
         state: pr.state,
         merged: pr.merged === true,
+        ...(pr.merge_commit_sha === undefined ? {} : { mergeCommitSha: pr.merge_commit_sha }),
         ...(pr.draft === undefined ? {} : { draft: pr.draft }),
         headSha: pr.head.sha,
         headRef: pr.head.ref,
@@ -204,6 +216,7 @@ export function createOctokitGitHubWorkflowApiClient(input: {
         for (const run of parsed.check_runs) {
           runs.push({
             ...(run.id === undefined ? {} : { id: run.id }),
+            ...(run.app?.id === undefined ? {} : { appId: run.app.id }),
             name: run.name,
             status: run.status,
             conclusion: run.conclusion ?? null,
@@ -222,23 +235,34 @@ export function createOctokitGitHubWorkflowApiClient(input: {
 
     async getCombinedStatus(req) {
       const octokit = await octokitFor(req);
-      const response = await octokit.request("GET /repos/{owner}/{repo}/commits/{ref}/status", {
-        owner: req.owner,
-        repo: req.repo,
-        ref: req.ref,
-        per_page: CHECK_RUNS_PAGE_SIZE,
-      });
-      const parsed = CombinedStatusResponseSchema.parse(response.data);
+      let combinedState = "pending";
       const statuses: GitHubCommitStatus[] = [];
-      for (const status of parsed.statuses) {
-        statuses.push(
-          status.target_url === undefined || status.target_url === null
-            ? { context: status.context, state: status.state }
-            : { context: status.context, state: status.state, targetUrl: status.target_url },
-        );
+      for (let page = 1; page <= MAX_CHECK_RUNS_PAGES; page += 1) {
+        const response = await octokit.request("GET /repos/{owner}/{repo}/commits/{ref}/status", {
+          owner: req.owner,
+          repo: req.repo,
+          ref: req.ref,
+          per_page: CHECK_RUNS_PAGE_SIZE,
+          page,
+        });
+        const parsed = CombinedStatusResponseSchema.parse(response.data);
+        if (page === 1) {
+          combinedState = parsed.state;
+        }
+        for (const status of parsed.statuses) {
+          statuses.push(
+            status.target_url === undefined || status.target_url === null
+              ? { context: status.context, state: status.state }
+              : { context: status.context, state: status.state, targetUrl: status.target_url },
+          );
+        }
+        const total = parsed.total_count ?? statuses.length;
+        if (parsed.statuses.length < CHECK_RUNS_PAGE_SIZE || statuses.length >= total) {
+          break;
+        }
       }
       return {
-        state: parsed.state,
+        state: combinedState,
         statuses,
       };
     },

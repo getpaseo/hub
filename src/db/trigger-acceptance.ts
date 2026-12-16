@@ -128,6 +128,7 @@ export class ProviderEventAcceptanceRepository {
           ),
         );
 
+      const activeRoutes = selectFirstRoutePerProject<AcceptedRouteCandidate>(routes);
       const waitRoutes = await findSuspendedV2WaitRoutes(
         transaction,
         provider,
@@ -137,10 +138,10 @@ export class ProviderEventAcceptanceRepository {
         input,
       );
 
-      const selectedRoutes = selectFirstRoutePerProject<AcceptedRouteCandidate>([
-        ...routes,
-        ...waitRoutes,
-      ]);
+      // Emit at most one wait-signal-only route per receipt alongside active routes so
+      // v1/v2 trigger paths stay completely decoupled from suspended wait wakeups.
+      const selectedRoutes: AcceptedRouteCandidate[] =
+        waitRoutes.length > 0 ? [...activeRoutes, waitRoutes[0]!] : activeRoutes;
       if (selectedRoutes.length === 0) {
         const reason = "no_project_route";
         await transaction
@@ -150,12 +151,16 @@ export class ProviderEventAcceptanceRepository {
         return { status: "dropped", receiptId: receipt.id, reason };
       }
 
-      const acceptedRoutes: ProviderEventRouteSnapshot[] = selectedRoutes.map((route) => ({
-        projectId: route.projectId,
-        configurationRevisionId: route.revisionId,
-        connectionId: route.connectionId,
-        resourceId: route.resourceId,
-      }));
+      const acceptedRoutes: ProviderEventRouteSnapshot[] = [];
+      for (const route of selectedRoutes) {
+        acceptedRoutes.push({
+          projectId: route.projectId,
+          configurationRevisionId: route.revisionId,
+          connectionId: route.connectionId,
+          resourceId: route.resourceId,
+          ...(route.signalOnly === true ? { signalOnly: true as const } : {}),
+        });
+      }
       await transaction
         .update(schema.providerEventReceipts)
         .set({ acceptedRoutes })
@@ -510,10 +515,9 @@ function replayProviderReceipt(
   }
   const routes = parseAcceptedRoutes(receipt.acceptedRoutes);
   if (routes === null) return { status: "duplicate", receiptId: receipt.id };
-  return {
-    status: "accepted",
-    receiptId: receipt.id,
-    events: routes.map((route) => ({
+  const events: import("./types.js").DurableProviderEvent[] = [];
+  for (const route of routes) {
+    events.push({
       providerEventReceiptId: receipt.id,
       organizationId: receipt.organizationId,
       projectId: route.projectId,
@@ -524,29 +528,45 @@ function replayProviderReceipt(
       receivedAt: receipt.receivedAt,
       connectionId: route.connectionId,
       resourceId: route.resourceId,
-    })),
+      ...(route.signalOnly === true ? { signalOnly: true } : {}),
+    });
+  }
+  return {
+    status: "accepted",
+    receiptId: receipt.id,
+    events,
   };
 }
 
 function parseAcceptedRoutes(value: unknown): ProviderEventRouteSnapshot[] | null {
   if (value === null) return null;
   if (!Array.isArray(value)) throw new Error("invalid accepted provider routes");
-  return value.map((candidate) => {
+  const parsed: ProviderEventRouteSnapshot[] = [];
+  for (const candidate of value) {
     if (!isRecord(candidate)) throw new Error("invalid accepted provider route");
     const projectId = candidate["projectId"];
     const configurationRevisionId = candidate["configurationRevisionId"];
     const connectionId = candidate["connectionId"];
     const resourceId = candidate["resourceId"];
+    const signalOnly = candidate["signalOnly"];
     if (
       typeof projectId !== "string" ||
       typeof configurationRevisionId !== "string" ||
       (connectionId !== null && typeof connectionId !== "string") ||
-      (resourceId !== null && typeof resourceId !== "string")
+      (resourceId !== null && typeof resourceId !== "string") ||
+      (signalOnly !== undefined && typeof signalOnly !== "boolean")
     ) {
       throw new Error("invalid accepted provider route");
     }
-    return { projectId, configurationRevisionId, connectionId, resourceId };
-  });
+    parsed.push({
+      projectId,
+      configurationRevisionId,
+      connectionId,
+      resourceId,
+      ...(signalOnly === true ? { signalOnly: true as const } : {}),
+    });
+  }
+  return parsed;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

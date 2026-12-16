@@ -50,12 +50,18 @@ export function createMergePrStep(client: GitHubWorkflowApiClient): IntegrationS
         return { status: "completed", outcome: "head_moved", output };
       }
 
+      if (pr.merged) {
+        const output: MergePrOutput =
+          typeof pr.mergeCommitSha === "string" && pr.mergeCommitSha.length > 0
+            ? { merged_sha: pr.mergeCommitSha }
+            : {};
+        return { status: "completed", outcome: "merged", output };
+      }
+
       if (pr.state !== "open") {
         const output: MergePrOutput = {
           actual_head_sha: pr.headSha,
-          reason: pr.merged
-            ? `PR #${String(input.pr_number)} is already merged`
-            : `PR #${String(input.pr_number)} is closed`,
+          reason: `PR #${String(input.pr_number)} is closed`,
         };
         return { status: "completed", outcome: "conflict", output };
       }

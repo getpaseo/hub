@@ -36,6 +36,8 @@ const FAILING_CHECK_CONCLUSIONS = new Set([
 
 const PASSING_CHECK_CONCLUSIONS = new Set(["success", "neutral", "skipped", "stale"]);
 
+const GREEN_ELIGIBLE_MERGEABLE_STATES = new Set(["clean", "has_hooks", "unstable", "blocked"]);
+
 const MAX_FAILURE_SUMMARY_ITEMS = 10;
 
 type CiEvaluationResult =
@@ -62,15 +64,38 @@ export function createWaitCiStep(client: GitHubWorkflowApiClient): IntegrationSt
       ctx,
     );
     const pr = await client.getPullRequest({ ...target, prNumber: parsedInput.pr_number });
-    // Evaluate the PR's current live head SHA (which may have advanced via pull_request
-    // synchronize while waiting) and report it back as `output.head_sha` so downstream
-    // `github.merge_pr` verifies against the exact SHA whose checks passed.
-    const effectiveHeadSha = pr.headSha;
+    if (pr.state !== "open") {
+      const reason = pr.merged
+        ? `Pull request #${String(pr.number)} was already merged`
+        : `Pull request #${String(pr.number)} is closed`;
+      return {
+        status: "completed",
+        outcome: "red",
+        output: {
+          head_sha: pr.headSha,
+          mergeable_state: pr.merged ? "merged" : "closed",
+          failed_checks: [],
+          failure_summary: reason,
+        },
+      };
+    }
+    if (pr.headSha !== parsedInput.head_sha) {
+      return {
+        status: "completed",
+        outcome: "dirty_or_behind",
+        output: {
+          head_sha: pr.headSha,
+          mergeable_state: "head_moved",
+          failed_checks: [],
+          failure_summary: `Pull request #${String(pr.number)} head moved from expected ${parsedInput.head_sha} to ${pr.headSha}`,
+        },
+      };
+    }
     const [checkRuns, combinedStatus] = await Promise.all([
-      client.listCheckRuns({ ...target, ref: effectiveHeadSha }),
-      client.getCombinedStatus({ ...target, ref: effectiveHeadSha }),
+      client.listCheckRuns({ ...target, ref: parsedInput.head_sha }),
+      client.getCombinedStatus({ ...target, ref: parsedInput.head_sha }),
     ]);
-    return evaluatePullRequestCi(pr, checkRuns, combinedStatus);
+    return evaluatePullRequestCi(pr, parsedInput.head_sha, checkRuns, combinedStatus);
   };
 
   return {
@@ -121,10 +146,11 @@ export function createWaitCiStep(client: GitHubWorkflowApiClient): IntegrationSt
 
 export function evaluatePullRequestCi(
   pr: GitHubPullRequestState,
+  expectedHeadSha: string,
   checkRuns: readonly GitHubCheckRun[],
   combinedStatus: GitHubCombinedStatus,
 ): CiEvaluationResult {
-  const headSha = pr.headSha;
+  const headSha = expectedHeadSha;
   const mergeableState = (pr.mergeableState || "unknown").toLowerCase();
   const latestRuns = deduplicateCheckRuns(checkRuns);
   const failedChecks = collectFailedChecks(latestRuns, combinedStatus);
@@ -137,7 +163,7 @@ export function evaluatePullRequestCi(
       status: "completed",
       outcome: "red",
       output: {
-        head_sha: headSha,
+        head_sha: pr.headSha,
         mergeable_state: pr.merged ? "merged" : "closed",
         failed_checks: failedChecks,
         failure_summary: reason,
@@ -194,7 +220,9 @@ export function evaluatePullRequestCi(
     return { status: "pending" };
   }
 
-  if (mergeableState === "clean" || mergeableState === "has_hooks") {
+  // Judge clean / has_hooks / unstable / blocked by CI checks & statuses on expectedHeadSha
+  // (e.g. a PR awaiting required review is "blocked" even when all CI checks are green).
+  if (GREEN_ELIGIBLE_MERGEABLE_STATES.has(mergeableState)) {
     return {
       status: "completed",
       outcome: "green",
@@ -206,23 +234,24 @@ export function evaluatePullRequestCi(
     };
   }
 
-  // States like "blocked" or "draft" are neither conflicting nor currently mergeable.
+  // States like "draft" remain pending until ready.
   return { status: "pending" };
 }
 
 function deduplicateCheckRuns(checkRuns: readonly GitHubCheckRun[]): readonly GitHubCheckRun[] {
-  const byName = new Map<string, GitHubCheckRun>();
+  const byAppAndName = new Map<string, GitHubCheckRun>();
   for (const run of checkRuns) {
-    const existing = byName.get(run.name);
+    const key = `${run.appId === undefined ? "" : String(run.appId)}:${run.name}`;
+    const existing = byAppAndName.get(key);
     if (existing === undefined) {
-      byName.set(run.name, run);
+      byAppAndName.set(key, run);
       continue;
     }
     if (existing.id === undefined || run.id === undefined || run.id >= existing.id) {
-      byName.set(run.name, run);
+      byAppAndName.set(key, run);
     }
   }
-  return Array.from(byName.values());
+  return Array.from(byAppAndName.values());
 }
 
 function collectFailedChecks(

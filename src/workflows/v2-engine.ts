@@ -5,12 +5,12 @@ import {
   type IntegrationConnections,
   type JsonValue as WorkflowJsonValue,
   type NormalizedIntegrationEvent,
+  type SuspendedWaitRecord,
   type WorkflowEngine,
   type WorkflowIR,
   type WorkflowRunSnapshot,
   type WorkflowStore,
 } from "@getpaseo/workflows";
-import type { AuthGrantIR, IntegrationStepIR, StepIR } from "@getpaseo/workflows/ir";
 import type { Logger } from "pino";
 import { NormalizedGitHubEventSchema, type NormalizedGitHubEvent } from "../auth/github-events.js";
 import type { JsonValue } from "../config/compiler.js";
@@ -75,15 +75,6 @@ export interface WorkflowV2EngineOptions {
   readonly logger?: Pick<Logger, "info" | "warn" | "error">;
 }
 
-export interface WorkflowV2TriggerEventHooks {
-  readonly enqueueSignal?: () => Promise<boolean>;
-  readonly onReceiptHandled?: (providerEventReceiptId: string) => Promise<void> | void;
-  readonly onReceiptDropped?: (
-    providerEventReceiptId: string,
-    reason: ProviderEventDropReasonCode,
-  ) => Promise<void>;
-}
-
 /**
  * Isolated durable coordinator for `version: 2` workflows (`workflow_version = 2`).
  * Ingress only accepts runs and enqueues wakeups/signals; the single worker loop owns all
@@ -139,19 +130,11 @@ export class WorkflowV2Engine {
   async handleTriggerEvent(
     event: DurableProviderEvent,
     workflowIr: WorkflowIR,
-    hooks?: WorkflowV2TriggerEventHooks,
   ): Promise<TriggerDispatchOutcome> {
     const database = this.options.database;
     if (database === null) {
       throw new DatabaseUnavailableError();
     }
-    const markDropped = (reason: ProviderEventDropReasonCode) =>
-      hooks?.onReceiptDropped !== undefined
-        ? hooks.onReceiptDropped(event.providerEventReceiptId, reason)
-        : database.markProviderEventDropped(event.providerEventReceiptId, reason);
-    const markHandled = async () => {
-      await hooks?.onReceiptHandled?.(event.providerEventReceiptId);
-    };
 
     const ghEvent = event.source.startsWith("github.")
       ? parseNormalizedGitHubEvent(event)
@@ -162,35 +145,15 @@ export class WorkflowV2Engine {
 
     if (event.source === "manual.run") {
       const manualBinding = workflowIr.enabled ? workflowIr.on["manual.run"] : undefined;
-      return this.acceptManualTriggerEvent(
-        database,
-        event,
-        normalized,
-        workflowIr,
-        manualBinding,
-        markHandled,
-        markDropped,
-      );
+      return this.acceptManualTriggerEvent(database, event, normalized, workflowIr, manualBinding);
     }
-
-    const enqueueSignal = async (): Promise<boolean> => {
-      if (hooks?.enqueueSignal !== undefined) {
-        return hooks.enqueueSignal();
-      }
-      const queued = await this.ingestSignal(normalized, {
-        organizationId: event.organizationId,
-      });
-      return queued.enqueuedRunIds.length > 0;
-    };
 
     const matchedBinding = resolveMatchingBinding(workflowIr, event.source, ghSemanticEvent);
     if (matchedBinding === undefined) {
-      const enqueued = await enqueueSignal();
-      if (enqueued) {
-        await markHandled();
-      } else {
-        await markDropped("no_trigger_for_source");
-      }
+      await database.markProviderEventDropped(
+        event.providerEventReceiptId,
+        "no_trigger_for_source",
+      );
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
@@ -204,17 +167,8 @@ export class WorkflowV2Engine {
       integrations: this.integrations,
     });
     if (dropReason !== undefined) {
-      const enqueued = this.acceptsSignalSource(event.source) ? await enqueueSignal() : false;
-      if (enqueued) {
-        await markHandled();
-      } else {
-        await markDropped(dropReason);
-      }
+      await database.markProviderEventDropped(event.providerEventReceiptId, dropReason);
       return { providerEventReceiptId: event.providerEventReceiptId };
-    }
-
-    if (this.acceptsSignalSource(event.source)) {
-      await enqueueSignal();
     }
 
     const provider = event.source.split(".", 1)[0] ?? "manual";
@@ -236,14 +190,15 @@ export class WorkflowV2Engine {
         resourceId: event.resourceId,
       },
     });
-    await this.acceptAndEnqueueRun(database, scopedStore, workflowIr, normalized, {});
-    await markHandled();
+    await this.acceptAndEnqueueRun(
+      database,
+      scopedStore,
+      workflowIr,
+      normalized,
+      {},
+      event.providerEventReceiptId,
+    );
     return { providerEventReceiptId: event.providerEventReceiptId };
-  }
-
-  /** Returns true when any registered Hub integration accepts `source` as a wait signal. */
-  acceptsSignalSource(source: string): boolean {
-    return this.integrations.some((item) => item.acceptsSignalSource?.(source) === true);
   }
 
   /**
@@ -334,8 +289,6 @@ export class WorkflowV2Engine {
     normalized: NormalizedIntegrationEvent,
     workflowIr: WorkflowIR,
     binding: WorkflowIR["on"][string] | undefined,
-    markHandled: () => Promise<void>,
-    markDropped: (reason: ProviderEventDropReasonCode) => Promise<void>,
   ): Promise<TriggerDispatchOutcome> {
     const payload = isRecord(event.payload) ? event.payload : {};
     const requestedTrigger =
@@ -344,7 +297,10 @@ export class WorkflowV2Engine {
       binding === undefined ||
       (requestedTrigger !== undefined && requestedTrigger !== workflowIr.id)
     ) {
-      await markDropped("no_trigger_for_source");
+      await database.markProviderEventDropped(
+        event.providerEventReceiptId,
+        "no_trigger_for_source",
+      );
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
@@ -361,8 +317,14 @@ export class WorkflowV2Engine {
       },
       outputContext: { provider: "manual" },
     });
-    await this.acceptAndEnqueueRun(database, scopedStore, workflowIr, normalized, rawInputs);
-    await markHandled();
+    await this.acceptAndEnqueueRun(
+      database,
+      scopedStore,
+      workflowIr,
+      normalized,
+      rawInputs,
+      event.providerEventReceiptId,
+    );
     return { providerEventReceiptId: event.providerEventReceiptId };
   }
 
@@ -372,6 +334,7 @@ export class WorkflowV2Engine {
     workflowIr: WorkflowIR,
     event: NormalizedIntegrationEvent,
     providedInputs: Readonly<Record<string, WorkflowJsonValue>>,
+    providerEventReceiptId: string,
   ): Promise<void> {
     const inputs = resolveInputsWithDefaults(workflowIr, providedInputs);
     const subjectData = event.subject?.data ?? {};
@@ -394,7 +357,10 @@ export class WorkflowV2Engine {
       return;
     }
     if (accepted.action === "signal") {
-      await database.enqueueV2WorkflowSignal(accepted.existingRun.id, event, now);
+      const enqueued = await database.enqueueV2WorkflowSignal(accepted.existingRun.id, event, now);
+      if (enqueued) {
+        await database.markProviderEventWaitSignal(providerEventReceiptId);
+      }
       return;
     }
     if (accepted.action === "replaced") {
@@ -449,25 +415,18 @@ export class WorkflowV2Engine {
   }
 
   private async enqueueDueIntegrationPolls(database: Database): Promise<number> {
-    if (this.integrations.length === 0) return 0;
-    const waits = await database.listSuspendedV2IntegrationWaitsForPoll();
-    if (waits.length === 0) return 0;
+    const minPollIntervalMs = this.resolveMinIntegrationPollIntervalMs();
+    if (minPollIntervalMs === undefined) return 0;
     const now = this.now();
+    const dueWaits = await database.listDueV2IntegrationWaitsForPoll(now, minPollIntervalMs);
+    if (dueWaits.length === 0) return 0;
     let enqueued = 0;
 
-    for (const entry of waits) {
+    for (const entry of dueWaits) {
       const integration = this.integrations.find((item) => item.id === entry.integrationId);
-      const stepSpec = integration?.steps?.[entry.stepName];
-      const waitPoll = stepSpec?.waitPoll;
+      const waitPoll = integration?.steps?.[entry.stepName]?.waitPoll;
       if (waitPoll === undefined) continue;
-      if (entry.wakeAt !== undefined && entry.wakeAt.getTime() <= now.getTime()) {
-        continue;
-      }
       const intervalMs = this.integrationPollIntervalMs ?? waitPoll.defaultIntervalMs;
-      const baseline = entry.lastPollAt ?? entry.startedAt;
-      if (now.getTime() - baseline.getTime() < intervalMs) {
-        continue;
-      }
       const pollEvent = waitPoll.buildEvent({
         attemptId: entry.attemptId,
         waitKey: entry.waitKey,
@@ -486,6 +445,20 @@ export class WorkflowV2Engine {
       }
     }
     return enqueued;
+  }
+
+  private resolveMinIntegrationPollIntervalMs(): number | undefined {
+    let minIntervalMs: number | undefined;
+    for (const integration of this.integrations) {
+      for (const step of Object.values(integration.steps ?? {})) {
+        if (step.waitPoll === undefined) continue;
+        const intervalMs = this.integrationPollIntervalMs ?? step.waitPoll.defaultIntervalMs;
+        if (minIntervalMs === undefined || intervalMs < minIntervalMs) {
+          minIntervalMs = intervalMs;
+        }
+      }
+    }
+    return minIntervalMs;
   }
 
   private async recoverExpiredDeadlines(database: Database): Promise<void> {
@@ -674,19 +647,31 @@ export class WorkflowV2Engine {
     );
 
     const processedIds: string[] = [];
-    for (const signal of pendingSignals) {
+    let remainingSignals = [...pendingSignals];
+
+    while (remainingSignals.length > 0) {
       const current = await database.findTriggerRunById(run.id);
       if (
         current === undefined ||
         current.outcome !== "accepted" ||
         (current.status !== "waiting" && current.status !== "paused")
       ) {
-        processedIds.push(signal.id);
-        continue;
+        for (const leftover of remainingSignals) {
+          processedIds.push(leftover.id);
+        }
+        break;
       }
 
-      await scopedEngine.ingest(signal);
-      processedIds.push(signal.id);
+      const activeWaits = await runOnlyStore.listSuspendedWaits("integration", {
+        includePaused: true,
+      });
+      const batch = coalesceSignalBatchForWaits(remainingSignals, activeWaits, this.integrations);
+      remainingSignals = batch.remaining;
+
+      await scopedEngine.ingest(batch.representative);
+      for (const id of batch.consumedIds) {
+        processedIds.push(id);
+      }
 
       const hookState = await this.settleWakeupOutcomes(database, run.id, wakeup, outcomes);
       if (hookState !== "ok") {
@@ -1155,7 +1140,7 @@ export class WorkflowV2Engine {
       clock: { now: () => this.now() },
       scopeId: organizationId,
       connections: createOrgIntegrationConnections(database, organizationId),
-      workflows: workflows.map(prepareWorkflowIrForExecution),
+      workflows,
       log: {
         debug: () => {},
         info: (message, meta) => this.logger.info({ component: "workflows", ...meta }, message),
@@ -1384,54 +1369,57 @@ function createOrgIntegrationConnections(
   };
 }
 
-/**
- * Promotes `auth.github.connection` into `input.connection` on GitHub integration steps when
- * `input.connection` is omitted and strips the step-level `auth.github` block so `@getpaseo/workflows`
- * executes the step via its short-lived installation client while holding zero leases across waits.
- */
-function prepareWorkflowIrForExecution(workflowIr: WorkflowIR): WorkflowIR {
-  let changed = false;
-  const nextStates: Record<string, StepIR> = {};
-  for (const [stateId, step] of Object.entries(workflowIr.states)) {
-    if (step.kind === "integration" && step.integration === GITHUB_WORKFLOW_INTEGRATION_ID) {
-      const normalized = normalizeGitHubIntegrationStep(step);
-      if (normalized !== step) changed = true;
-      nextStates[stateId] = normalized;
+function coalesceSignalBatchForWaits(
+  signals: readonly NormalizedIntegrationEvent[],
+  activeWaits: readonly SuspendedWaitRecord[],
+  integrations: readonly HubWorkflowIntegration[],
+): {
+  readonly representative: NormalizedIntegrationEvent;
+  readonly consumedIds: readonly string[];
+  readonly remaining: NormalizedIntegrationEvent[];
+} {
+  const first = signals[0]!;
+  const firstKey = matchingWaitSignature(first, activeWaits, integrations);
+  if (firstKey === undefined) {
+    return {
+      representative: first,
+      consumedIds: [first.id],
+      remaining: signals.slice(1),
+    };
+  }
+
+  let representative = first;
+  const consumedIds: string[] = [first.id];
+  const remaining: NormalizedIntegrationEvent[] = [];
+  for (let i = 1; i < signals.length; i += 1) {
+    const candidate = signals[i]!;
+    if (matchingWaitSignature(candidate, activeWaits, integrations) === firstKey) {
+      representative = candidate;
+      consumedIds.push(candidate.id);
     } else {
-      nextStates[stateId] = step;
+      remaining.push(candidate);
     }
   }
-  return changed ? { ...workflowIr, states: nextStates } : workflowIr;
+  return { representative, consumedIds, remaining };
 }
 
-function normalizeGitHubIntegrationStep(step: IntegrationStepIR): IntegrationStepIR {
-  const authGitHub = step.auth?.["github"];
-  if (authGitHub === undefined) return step;
-
-  const authConnection = authGitHub["connection"];
-  const nextInput =
-    step.input["connection"] === undefined &&
-    typeof authConnection === "string" &&
-    authConnection.trim().length > 0
-      ? {
-          ...step.input,
-          connection: { kind: "literal" as const, value: authConnection.trim() },
-        }
-      : step.input;
-
-  const remainingAuth: Record<string, AuthGrantIR> = {};
-  for (const [key, grant] of Object.entries(step.auth ?? {})) {
-    if (key !== "github") {
-      remainingAuth[key] = grant;
+function matchingWaitSignature(
+  event: NormalizedIntegrationEvent,
+  activeWaits: readonly SuspendedWaitRecord[],
+  integrations: readonly HubWorkflowIntegration[],
+): string | undefined {
+  const matchedAttempts: string[] = [];
+  for (const entry of activeWaits) {
+    const wait = entry.wait;
+    if (wait.kind !== "integration") continue;
+    const integration = integrations.find((item) => item.id === wait.integrationId);
+    const stepSpec = integration?.steps?.[wait.stepName];
+    if (stepSpec?.onEvent === undefined) continue;
+    if (stepSpec.matchesWaitEvent === undefined || stepSpec.matchesWaitEvent(event, wait.input)) {
+      matchedAttempts.push(entry.attemptId);
     }
   }
-
-  const { auth: _omittedAuth, ...rest } = step;
-  return {
-    ...rest,
-    input: nextInput,
-    ...(Object.keys(remainingAuth).length === 0 ? {} : { auth: remainingAuth }),
-  };
+  return matchedAttempts.length === 0 ? undefined : matchedAttempts.join(",");
 }
 
 function createSingleRunWaitStore(

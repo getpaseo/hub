@@ -233,61 +233,34 @@ function validateGitHubStepAuthAndConnection(
   step: IntegrationStepIR,
   issues: GitHubStepValidationIssue[],
 ): ValidatedGitHubStepConnection | undefined {
-  for (const [authIntegration, grant] of Object.entries(step.auth ?? {})) {
-    if (authIntegration !== "github") {
-      issues.push({
-        path: ["states", stateId, "auth", authIntegration],
-        message: `${step.integration}.${step.step} does not support auth.${authIntegration}`,
-      });
-      continue;
-    }
-    for (const key of Object.keys(grant)) {
-      if (key !== "connection") {
-        issues.push({
-          path: ["states", stateId, "auth", "github", key],
-          message: `${step.integration}.${step.step} auth.github only supports "connection" (unsupported key "${key}")`,
-        });
-      }
-    }
+  if (step.auth !== undefined && Object.keys(step.auth).length > 0) {
+    issues.push({
+      path: ["states", stateId, "auth"],
+      message: `${step.integration}.${step.step} does not support step-level auth blocks; specify input.connection instead`,
+    });
   }
 
   const inputConnection = step.input["connection"];
-  const authConnection = step.auth?.["github"]?.["connection"];
-
-  if (inputConnection === undefined && authConnection === undefined) {
+  if (inputConnection === undefined) {
     issues.push({
       path: ["states", stateId, "input", "connection"],
-      message: `${step.integration}.${step.step} requires input.connection or auth.github.connection`,
+      message: `${step.integration}.${step.step} requires input.connection`,
     });
     return undefined;
   }
 
-  if (inputConnection !== undefined) {
-    if (inputConnection.kind !== "literal") {
-      return { connectionPath: ["states", stateId, "input", "connection"] };
-    }
-    if (typeof inputConnection.value !== "string" || inputConnection.value.trim().length === 0) {
-      issues.push({
-        path: ["states", stateId, "input", "connection"],
-        message: "must be a non-empty string",
-      });
-      return undefined;
-    }
-    return {
-      connection: inputConnection.value.trim(),
-      connectionPath: ["states", stateId, "input", "connection"],
-    };
+  if (inputConnection.kind !== "literal") {
+    return { connectionPath: ["states", stateId, "input", "connection"] };
   }
-
-  if (typeof authConnection !== "string" || authConnection.trim().length === 0) {
+  if (typeof inputConnection.value !== "string" || inputConnection.value.trim().length === 0) {
     issues.push({
-      path: ["states", stateId, "auth", "github", "connection"],
+      path: ["states", stateId, "input", "connection"],
       message: "must be a non-empty string",
     });
     return undefined;
   }
   return {
-    connection: authConnection.trim(),
-    connectionPath: ["states", stateId, "auth", "github", "connection"],
+    connection: inputConnection.value.trim(),
+    connectionPath: ["states", stateId, "input", "connection"],
   };
 }

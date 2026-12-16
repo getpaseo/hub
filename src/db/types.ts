@@ -48,6 +48,7 @@ export interface ProviderEventRouteSnapshot {
   configurationRevisionId: string;
   connectionId: string | null;
   resourceId: string | null;
+  signalOnly?: true;
 }
 
 export type AttachmentProvider = "slack" | "discord";
@@ -1248,7 +1249,7 @@ export interface WorkflowDeadlineRecovery {
   executionIds: readonly string[];
 }
 
-export interface SuspendedV2IntegrationWaitForPoll {
+export interface DueV2IntegrationWaitForPoll {
   readonly runId: string;
   readonly attemptId: string;
   readonly integrationId: string;
@@ -1256,8 +1257,6 @@ export interface SuspendedV2IntegrationWaitForPoll {
   readonly waitKey: string;
   readonly input: import("@getpaseo/workflows").JsonObject;
   readonly wakeAt?: Date;
-  readonly startedAt: Date;
-  readonly lastPollAt?: Date;
 }
 
 export interface OverdueV2WorkflowRun {
@@ -1418,7 +1417,10 @@ export interface Database {
   findOverdueV2WorkflowRuns(now: Date): Promise<readonly OverdueV2WorkflowRun[]>;
   recoverWorkflowWakeups(now: Date): Promise<void>;
   recoverV2WorkflowWakeups(now: Date): Promise<void>;
-  listSuspendedV2IntegrationWaitsForPoll(): Promise<readonly SuspendedV2IntegrationWaitForPoll[]>;
+  listDueV2IntegrationWaitsForPoll(
+    now: Date,
+    pollIntervalMs: number,
+  ): Promise<readonly DueV2IntegrationWaitForPoll[]>;
   enqueueV2WorkflowSignal(
     runId: string,
     signal: import("@getpaseo/workflows").NormalizedIntegrationEvent,
@@ -1444,7 +1446,8 @@ export interface Database {
     providerEventReceiptId: string,
     reason: ProviderEventDropReasonCode,
   ): Promise<void>;
-  clearProviderEventDropped(providerEventReceiptId: string): Promise<void>;
+  /** Records that a receipt woke a suspended v2 wait without starting a run, making it retention-eligible. */
+  markProviderEventWaitSignal(providerEventReceiptId: string): Promise<void>;
   acceptGitHubEvent(input: AcceptGitHubEventInput): Promise<ProviderEventAcceptance>;
   acceptDiscordEvent(input: AcceptDiscordEventInput): Promise<ProviderEventAcceptance>;
   acceptSlackEvent(input: AcceptSlackEventInput): Promise<ProviderEventAcceptance>;

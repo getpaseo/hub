@@ -1,7 +1,15 @@
 import type { QueryHandle } from "../db/runtime/index.js";
-import { PROVIDER_EVENT_DROP_REASON_CODES } from "../triggers/drop-reason.js";
+import {
+  PROVIDER_EVENT_DROP_REASON_CODES,
+  WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON,
+} from "../triggers/drop-reason.js";
 import { reportFailure } from "../failures/index.js";
 import { logger } from "../logger.js";
+
+const REAPABLE_RECEIPT_REASONS = [
+  ...PROVIDER_EVENT_DROP_REASON_CODES,
+  WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON,
+] as const;
 
 const RETENTION_MS = 7 * 24 * 60 * 60_000;
 const BATCH_SIZE = 500;
@@ -61,7 +69,7 @@ export class ReceiptRetention {
        select (select count(*)::int from candidates) as scanned,
               (select count(*)::int from deleted) as deleted,
               (select id from candidates order by id desc limit 1) as cursor`,
-      [this.cursor, this.cutoff, BATCH_SIZE, PROVIDER_EVENT_DROP_REASON_CODES],
+      [this.cursor, this.cutoff, BATCH_SIZE, REAPABLE_RECEIPT_REASONS],
     );
     const batch = result.rows[0]!;
     const complete = batch.scanned < BATCH_SIZE;

@@ -19,7 +19,10 @@ import { randomUUID } from "node:crypto";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { parseCompiledHubConfig, type JsonValue } from "../config/compiler.js";
 import { parseInvocationInputs, parseInvocationRejection } from "../triggers/invocation.js";
-import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
+import {
+  WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON,
+  type ProviderEventDropReasonCode,
+} from "../triggers/drop-reason.js";
 import {
   clearOverrideKey,
   entitlementOverridesSchema,
@@ -261,13 +264,18 @@ class PgDatabase implements Database {
     }
   }
 
-  async clearProviderEventDropped(providerEventReceiptId: string): Promise<void> {
+  async markProviderEventWaitSignal(providerEventReceiptId: string): Promise<void> {
     await query(
       this.pool,
       `update provider_event_receipts
-      set dropped_reason = null
-      where id = $1`,
-      [providerEventReceiptId],
+      set dropped_reason = $2
+      where id = $1
+        and not exists (
+          select 1 from trigger_runs
+          where provider_event_receipt_id = $1
+            and outcome = 'accepted'
+        )`,
+      [providerEventReceiptId, WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON],
     );
   }
 
@@ -774,9 +782,11 @@ class PgDatabase implements Database {
     ]);
   }
 
-  async listSuspendedV2IntegrationWaitsForPoll(): Promise<
-    readonly import("./types.js").SuspendedV2IntegrationWaitForPoll[]
-  > {
+  async listDueV2IntegrationWaitsForPoll(
+    now: Date,
+    pollIntervalMs: number,
+  ): Promise<readonly import("./types.js").DueV2IntegrationWaitForPoll[]> {
+    const cutoff = new Date(now.getTime() - pollIntervalMs);
     const rows = await query<{
       trigger_run_id: string;
       step_attempt_id: string;
@@ -785,9 +795,6 @@ class PgDatabase implements Database {
       wait_key: string | null;
       wait_input: import("@getpaseo/workflows").JsonObject | null;
       wake_at: Date | null;
-      wait_created_at: Date;
-      started_at: Date | null;
-      state_data: Record<string, unknown> | null;
     }>(
       this.pool,
       `select waits.trigger_run_id,
@@ -796,10 +803,7 @@ class PgDatabase implements Database {
               waits.step_name,
               waits.wait_key,
               waits.wait_input,
-              waits.wake_at,
-              waits.created_at as wait_created_at,
-              steps.started_at,
-              runs.state_data
+              waits.wake_at
        from workflow_waits waits
        join workflow_step_runs steps on steps.id = waits.step_attempt_id
        join trigger_runs runs on runs.id = waits.trigger_run_id
@@ -808,12 +812,17 @@ class PgDatabase implements Database {
          and runs.workflow_version = 2
          and runs.outcome = 'accepted'
          and runs.status = 'waiting'
+         and (waits.wake_at is null or waits.wake_at > $1::timestamptz)
+         and coalesce(
+               (runs.state_data->'lastWaitPollAt'->>(waits.step_attempt_id::text))::timestamptz,
+               steps.started_at,
+               waits.created_at
+             ) <= $2::timestamptz
        order by waits.created_at asc, waits.id asc`,
+      [now, cutoff],
     );
-    const results: import("./types.js").SuspendedV2IntegrationWaitForPoll[] = [];
+    const results: import("./types.js").DueV2IntegrationWaitForPoll[] = [];
     for (const row of rows.rows) {
-      const pollMap = readLastWaitPollMap(row.state_data ?? {});
-      const lastIso = pollMap[row.step_attempt_id];
       results.push({
         runId: row.trigger_run_id,
         attemptId: row.step_attempt_id,
@@ -822,8 +831,6 @@ class PgDatabase implements Database {
         waitKey: row.wait_key ?? "",
         input: row.wait_input ?? {},
         ...(row.wake_at === null ? {} : { wakeAt: row.wake_at }),
-        startedAt: row.started_at ?? row.wait_created_at,
-        ...(lastIso === undefined ? {} : { lastPollAt: new Date(lastIso) }),
       });
     }
     return results;

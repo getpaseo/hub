@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "vitest";
 import { ProjectConfigurationStore } from "../configuration/store.js";
+import { createMemoryDatabase } from "../db/memory.js";
 import { createDatabase } from "../db/pg.js";
 import { embeddedDatabaseRuntime } from "../db/runtime/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
@@ -20,7 +21,9 @@ import {
   type GitHubPullRequestState,
   type GitHubWorkflowApiClient,
 } from "../integrations/github/index.js";
+import { ReceiptRetention } from "../receipt-retention/index.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
+import { WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON } from "../triggers/drop-reason.js";
 import { createGitHubTriggerProvider } from "../triggers/github/provider.js";
 import { OrganizationTriggerStore } from "../triggers/store.js";
 
@@ -229,10 +232,8 @@ states:
         reason: ci_loops_exceeded
   merge:
     kind: github.merge_pr
-    auth:
-      github:
-        connection: getpaseo
     input:
+      connection: getpaseo
       repo: getpaseo/paseo
       pr_number: "\${{ steps.fix.outputs.pr_number }}"
       expected_head_sha: "\${{ steps.wait_ci.outputs.head_sha }}"
@@ -430,7 +431,7 @@ describe("Workflows v2 GitHub steps (github.wait_ci, github.merge_pr) & webhook 
       );
 
       const redReceipt = await fx.database.findProviderEventReceiptById(redCheckSuite.receiptId);
-      assert.equal(redReceipt?.droppedReason, null);
+      assert.equal(redReceipt?.droppedReason, WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON);
 
       // 4. fix#2 completes with new head_sha -> wait_ci#2 suspends.
       const stepsAfterFix2Start = await fx.database.listWorkflowStepRunsForTriggerRun(run.id);
@@ -535,7 +536,7 @@ describe("Workflows v2 GitHub steps (github.wait_ci, github.merge_pr) & webhook 
     }
   });
 
-  it("handles wait_ci immediate-green race, unknown mergeable_state -> dirty_or_behind, 10m fallback poll without premature 90m timeout, real 90m timeout, and merge_pr head_moved/conflict/fork safety", async () => {
+  it("handles wait_ci immediate-green race, pending unknown mergeable_state, dirty_or_behind, 10m fallback poll without premature 90m timeout, real 90m timeout, and merge_pr head_moved/conflict/fork safety", async () => {
     const fx = await createGitHubV2Fixture();
     try {
       const manualWaitAndMergeYaml = `version: 2
@@ -566,10 +567,8 @@ states:
         reason: ci_timeout
   merge:
     kind: github.merge_pr
-    auth:
-      github:
-        connection: getpaseo
     input:
+      connection: getpaseo
       repo: getpaseo/paseo
       pr_number: "\${{ event.pr_number }}"
       expected_head_sha: "\${{ steps.wait_ci.outputs.head_sha }}"
@@ -870,6 +869,42 @@ states:
       );
       assert.equal(v2Run?.status, "waiting");
 
+      // First blast 6 check_run webhooks while CI is STILL in_progress -> queued signals
+      // coalesce into ONE GitHub evaluation per worker pass (not 6x API calls!).
+      const callsBeforePendingBurst = ghClient.calls.length;
+      for (let i = 1; i <= 6; i += 1) {
+        const pendingAccepted = await fx.database.acceptGitHubEvent({
+          installationId: fx.installationId,
+          repositoryId: fx.repositoryId,
+          deliveryId: `pending-burst-check-run-${String(i)}`,
+          signatureHash: `sig-pending-burst-${String(i)}`,
+          source: "github.check_run",
+          repo: "getpaseo/paseo",
+          payload: {
+            id: `pending-burst-check-run-${String(i)}`,
+            type: "check_run",
+            repo: "getpaseo/paseo",
+            repositoryId: fx.repositoryId,
+            installationId: fx.installationId,
+            payload: {
+              action: "completed",
+              repository: { id: fx.repositoryId, full_name: "getpaseo/paseo" },
+              installation: { id: fx.installationId },
+              check_run: { head_sha: "sha-88", pull_requests: [{ number: 88 }] },
+            },
+            createdAt: currentTime.toISOString(),
+          },
+          receivedAt: currentTime,
+        });
+        assert.equal(pendingAccepted.status, "accepted");
+        await Promise.all(pendingAccepted.events.map(handler));
+      }
+      await v2Engine.processAvailable();
+      const pendingBurstPrGets = ghClient.calls
+        .slice(callsBeforePendingBurst)
+        .filter((call) => call.startsWith("getPullRequest:"));
+      assert.equal(pendingBurstPrGets.length, 1);
+
       // Now turn CI green and blast 4 concurrent webhooks (check_run, workflow_run, check_suite,
       // pull_request synchronize) into the same org where v1 ALSO has a route on getpaseo/paseo!
       ghClient.checkRuns = [{ id: 1, name: "ci", status: "completed", conclusion: "success" }];
@@ -956,10 +991,15 @@ states:
       // Zero inline GitHub API calls during concurrent HTTP ingress!
       assert.equal(ghClient.calls.length, callsBeforeBurst);
 
-      // None of the receipts waking v2 were marked dropped by v1!
+      // Receipts that woke v2 waits without starting a run record the retention-eligible wait-signal
+      // marker (never overwritten to "no_trigger_for_source" by v1, and excluded from unmatched UI).
       for (const receiptId of receiptIds) {
         const receipt = await fx.database.findProviderEventReceiptById(receiptId);
-        assert.equal(receipt?.droppedReason, null, `receipt ${receiptId} was overwritten by v1`);
+        assert.equal(
+          receipt?.droppedReason,
+          WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON,
+          `receipt ${receiptId} was overwritten by v1`,
+        );
       }
 
       // Single worker drains all queued signals serialized per run and merges ONCE!
@@ -1252,7 +1292,7 @@ states:
         ),
       );
 
-      // 3. Unknown connection in auth.github.connection
+      // 3. Step-level auth blocks on integration steps are rejected at deploy time
       const err3 = await expectValidationError(`version: 2
 name: bad-conn-auth
 on:
@@ -1263,7 +1303,7 @@ states:
     kind: github.merge_pr
     auth:
       github:
-        connection: nonexistent
+        connection: getpaseo
     input:
       repo: getpaseo/paseo
       pr_number: 42
@@ -1274,8 +1314,17 @@ states:
         terminal: done
 `);
       assert.ok(
-        err3.issues.some((i) =>
-          i.message.includes('"nonexistent" does not match any GitHub connection'),
+        err3.issues.some(
+          (i) =>
+            i.path.join(".") === "states.s1.auth" &&
+            i.message.includes("does not support step-level auth blocks"),
+        ),
+      );
+      assert.ok(
+        err3.issues.some(
+          (i) =>
+            i.path.join(".") === "states.s1.input.connection" &&
+            i.message.includes("requires input.connection"),
         ),
       );
 
@@ -1301,7 +1350,7 @@ states:
       assert.ok(err4.issues.some((i) => i.path.join(".") === "states.s1.input.repo"));
       assert.ok(err4.issues.some((i) => i.path.join(".") === "states.s1.input.method"));
 
-      // 5. Unsupported auth.github restrictions are rejected rather than silently stripped
+      // 5. Unsupported auth.github restrictions are rejected even when input.connection is also present
       const err5 = await expectValidationError(`version: 2
 name: bad-auth-permissions
 on:
@@ -1316,6 +1365,7 @@ states:
         permissions:
           contents: read
     input:
+      connection: getpaseo
       repo: getpaseo/paseo
       pr_number: 42
       expected_head_sha: abc123
@@ -1327,8 +1377,8 @@ states:
       assert.ok(
         err5.issues.some(
           (i) =>
-            i.path.join(".") === "states.s1.auth.github.permissions" &&
-            i.message.includes('only supports "connection"'),
+            i.path.join(".") === "states.s1.auth" &&
+            i.message.includes("does not support step-level auth blocks"),
         ),
       );
     } finally {
@@ -1520,6 +1570,34 @@ states:
       assert.equal(signalAccepted.status, "accepted");
       assert.equal(signalAccepted.events.length, 1);
       assert.equal(signalAccepted.events[0]?.signalOnly, true);
+
+      // Replaying the same deliveryId before completion preserves signalOnly: true.
+      const replayedSignal = await fx.database.acceptGitHubEvent({
+        installationId: fx.installationId,
+        repositoryId: fx.repositoryId,
+        deliveryId: "stale-rev-check-suite-green",
+        signatureHash: "sig-stale-3",
+        source: "github.check_suite",
+        repo: "getpaseo/paseo",
+        payload: {
+          id: "stale-rev-check-suite-green",
+          type: "check_suite",
+          repo: "getpaseo/paseo",
+          repositoryId: fx.repositoryId,
+          installationId: fx.installationId,
+          payload: {
+            action: "completed",
+            repository: { id: fx.repositoryId, full_name: "getpaseo/paseo" },
+            installation: { id: fx.installationId },
+            check_suite: { head_sha: "sha-99", pull_requests: [{ number: 99 }] },
+          },
+          createdAt: now.toISOString(),
+        },
+        receivedAt: now,
+      });
+      assert.equal(replayedSignal.status, "accepted");
+      assert.equal(replayedSignal.events[0]?.signalOnly, true);
+
       for (const ev of signalAccepted.events) {
         await handler(ev);
       }
@@ -1531,8 +1609,125 @@ states:
         signalAccepted.receiptId,
       );
       assert.equal(runsForSignalReceipt.length, 0);
+
+      // Signal-only receipt is marked retention-eligible and reaped after 7 days by ReceiptRetention.
+      const signalReceipt = await fx.database.findProviderEventReceiptById(
+        signalAccepted.receiptId,
+      );
+      assert.equal(signalReceipt?.droppedReason, WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON);
+      const retention = new ReceiptRetention(fx.runtime);
+      const retentionBatch = await retention.runBatch(
+        new Date(now.getTime() + 8 * 24 * 60 * 60_000),
+      );
+      assert.ok(retentionBatch.deleted >= 1);
+      assert.equal(
+        await fx.database.findProviderEventReceiptById(signalAccepted.receiptId),
+        undefined,
+      );
     } finally {
       await fx.close();
     }
+  });
+
+  it("aligns MemoryDatabase wait routing, due-poll filtering, and terminal signal cleanup with Postgres", async () => {
+    let currentTime = new Date("2026-10-01T17:00:00.000Z");
+    const orgId = "org-mem-1";
+    const db = createMemoryDatabase({
+      now: () => currentTime,
+      organizationIds: [orgId],
+      githubConnections: [
+        {
+          id: "gh-conn-mem-1",
+          organizationId: orgId,
+          slug: "getpaseo",
+          installationId: 777,
+          accountLogin: "getpaseo",
+          accountType: "Organization",
+          accountId: "1",
+          status: "active",
+          providerApplicationId: null,
+        },
+      ],
+    });
+    const project = await db.createProject({
+      organizationId: orgId,
+      name: "mem-wait",
+      slug: "mem-wait",
+      createdByUserId: "user-mem-1",
+    });
+
+    const store = db.workflowStore({
+      organizationId: orgId,
+      projectId: project.id,
+      configurationRevisionId: "rev-mem-1",
+    });
+    const accepted = await store.acceptRun({
+      workflowId: "mem-wf",
+      initialState: "wait_ci",
+      subjectData: {},
+      inputs: {},
+      now: currentTime,
+    });
+    assert.equal(accepted.action, "started");
+    const runId = accepted.run.id;
+    const attempt = await store.beginStepAttempt({
+      runId,
+      stepId: "wait_ci",
+      incrementLoop: false,
+      now: currentTime,
+    });
+    const wakeAt = new Date(currentTime.getTime() + 90 * 60_000);
+    await store.suspendStepAttempt(attempt.id, {
+      kind: "integration",
+      integrationId: "github",
+      stepName: "wait_ci",
+      waitKey: "github:wait_ci:getpaseo/paseo#42",
+      input: { connection: "getpaseo", repo: "getpaseo/paseo", pr_number: 42, head_sha: "sha-1" },
+      wakeAt,
+    });
+    await store.transitionRun({ runId, status: "waiting", now: currentTime });
+
+    // 1. Wait route emitted only for GitHub wait signal sources with signalOnly: true.
+    const nonSignal = await db.acceptGitHubEvent({
+      installationId: 777,
+      deliveryId: "mem-push-1",
+      source: "github.push",
+      repo: "getpaseo/paseo",
+      payload: {},
+      receivedAt: currentTime,
+    });
+    assert.equal(nonSignal.status, "dropped");
+
+    const waitSignal = await db.acceptGitHubEvent({
+      installationId: 777,
+      deliveryId: "mem-check-suite-1",
+      source: "github.check_suite",
+      repo: "getpaseo/paseo",
+      payload: {},
+      receivedAt: currentTime,
+    });
+    assert.equal(waitSignal.status, "accepted");
+    assert.equal(waitSignal.events.length, 1);
+    assert.equal(waitSignal.events[0]?.signalOnly, true);
+
+    // 2. Due-poll filter respects step.startedAt + pollIntervalMs and skips past wakeAt.
+    assert.equal((await db.listDueV2IntegrationWaitsForPoll(currentTime, 10 * 60_000)).length, 0);
+    currentTime = new Date("2026-10-01T17:10:00.000Z");
+    assert.equal((await db.listDueV2IntegrationWaitsForPoll(currentTime, 10 * 60_000)).length, 1);
+    assert.equal(
+      (await db.listDueV2IntegrationWaitsForPoll(new Date(wakeAt.getTime() + 1_000), 10 * 60_000))
+        .length,
+      0,
+    );
+
+    // 3. Pending signals clear on terminal transition.
+    await db.enqueueV2WorkflowSignal(
+      runId,
+      { id: "sig-1", type: "github.check_suite", payload: {}, occurredAt: currentTime },
+      currentTime,
+    );
+    assert.equal((await db.peekV2WorkflowSignals(runId)).length, 1);
+    await store.transitionRun({ runId, status: "done", now: currentTime });
+    assert.equal((await db.peekV2WorkflowSignals(runId)).length, 0);
   });
 });

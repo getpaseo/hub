@@ -86,7 +86,6 @@ export function createGitHubWorkflowIntegration(
 
   return {
     id: GITHUB_WORKFLOW_INTEGRATION_ID,
-    acceptsSignalSource: isGitHubWaitSignalSource,
     steps: {
       wait_ci: waitCiStep,
       merge_pr: createMergePrStep(options.client),

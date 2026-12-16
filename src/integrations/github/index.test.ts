@@ -280,6 +280,98 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr)", () => 
         assert.match(failureSummary, /unit-tests: failure/u);
       }
     }
+
+    // PR head moved away from input.head_sha -> NEVER approve green even if new head has green CI.
+    client.pr.headSha = "sha-222";
+    client.pr.mergeable = true;
+    client.pr.mergeableState = "clean";
+    client.checkRuns = [
+      { id: 25, appId: 100, name: "ci", status: "completed", conclusion: "success" },
+    ];
+    client.combinedStatus = { state: "success", statuses: [] };
+    const headMoved = await waitCi.execute(
+      {
+        connection: "getpaseo",
+        repo: "getpaseo/paseo",
+        pr_number: 42,
+        head_sha: "sha-111",
+      },
+      createTestContext(),
+    );
+    assert.equal(headMoved.status, "completed");
+    if (headMoved.status === "completed") {
+      assert.equal(headMoved.outcome, "dirty_or_behind");
+      assert.equal(headMoved.output?.["head_sha"], "sha-222");
+      assert.equal(headMoved.output?.["mergeable_state"], "head_moved");
+      const summary = headMoved.output?.["failure_summary"];
+      assert.equal(typeof summary, "string");
+      if (typeof summary === "string") {
+        assert.match(summary, /sha-111/u);
+        assert.match(summary, /sha-222/u);
+      }
+    }
+
+    // mergeable_state === "blocked" (e.g. awaiting required review) with green CI -> "green".
+    client.pr.headSha = "sha-111";
+    client.pr.mergeable = true;
+    client.pr.mergeableState = "blocked";
+    client.checkRuns = [
+      { id: 26, appId: 100, name: "ci", status: "completed", conclusion: "success" },
+    ];
+    const blockedGreen = await waitCi.execute(
+      {
+        connection: "getpaseo",
+        repo: "getpaseo/paseo",
+        pr_number: 42,
+        head_sha: "sha-111",
+      },
+      createTestContext(),
+    );
+    assert.equal(blockedGreen.status, "completed");
+    if (blockedGreen.status === "completed") {
+      assert.equal(blockedGreen.outcome, "green");
+      assert.equal(blockedGreen.output?.["mergeable_state"], "blocked");
+    }
+
+    // Two distinct GitHub Apps sharing the same check name ("build") must not clobber each other.
+    client.pr.mergeableState = "clean";
+    client.checkRuns = [
+      { id: 10, appId: 100, name: "build", status: "completed", conclusion: "failure" },
+      { id: 20, appId: 200, name: "build", status: "completed", conclusion: "success" },
+    ];
+    const multiAppRed = await waitCi.execute(
+      {
+        connection: "getpaseo",
+        repo: "getpaseo/paseo",
+        pr_number: 42,
+        head_sha: "sha-111",
+      },
+      createTestContext(),
+    );
+    assert.equal(multiAppRed.status, "completed");
+    if (multiAppRed.status === "completed") {
+      assert.equal(multiAppRed.outcome, "red");
+    }
+
+    // A rerun by the SAME app (appId: 100, id: 30) supersedes its earlier failure -> "green".
+    client.checkRuns = [
+      { id: 10, appId: 100, name: "build", status: "completed", conclusion: "failure" },
+      { id: 20, appId: 200, name: "build", status: "completed", conclusion: "success" },
+      { id: 30, appId: 100, name: "build", status: "completed", conclusion: "success" },
+    ];
+    const multiAppGreen = await waitCi.execute(
+      {
+        connection: "getpaseo",
+        repo: "getpaseo/paseo",
+        pr_number: 42,
+        head_sha: "sha-111",
+      },
+      createTestContext(),
+    );
+    assert.equal(multiAppGreen.status, "completed");
+    if (multiAppGreen.status === "completed") {
+      assert.equal(multiAppGreen.outcome, "green");
+    }
   });
 
   it("wait_ci ignores unrelated webhooks without calling GitHub and wakes on matching check_suite, workflow_run, check_run, and pull_request synchronize", async () => {
@@ -473,6 +565,46 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr)", () => 
     assert.deepEqual(client.deletedBranches, [
       { owner: "getpaseo", repo: "paseo", branch: "feat/fix-issue-42" },
     ]);
+
+    // Already-merged PR with matching expected_head_sha is idempotent -> returns "merged" without PUT.
+    const mergeCountBefore = client.mergeCalls.length;
+    client.pr.state = "closed";
+    client.pr.merged = true;
+    client.pr.mergeCommitSha = "already-merged-sha-777";
+    client.pr.headSha = "sha-111";
+    const idempotentMerged = await mergePr.execute(
+      {
+        connection: "getpaseo",
+        repo: "getpaseo/paseo",
+        pr_number: 42,
+        expected_head_sha: "sha-111",
+        method: "squash",
+      },
+      createTestContext(),
+    );
+    assert.deepEqual(idempotentMerged, {
+      status: "completed",
+      outcome: "merged",
+      output: { merged_sha: "already-merged-sha-777" },
+    });
+    assert.equal(client.mergeCalls.length, mergeCountBefore);
+
+    // Closed (unmerged) PR still returns "conflict".
+    client.pr.merged = false;
+    const closedConflict = await mergePr.execute(
+      {
+        connection: "getpaseo",
+        repo: "getpaseo/paseo",
+        pr_number: 42,
+        expected_head_sha: "sha-111",
+        method: "squash",
+      },
+      createTestContext(),
+    );
+    assert.equal(closedConflict.status, "completed");
+    if (closedConflict.status === "completed") {
+      assert.equal(closedConflict.outcome, "conflict");
+    }
   });
 
   it("Octokit API adapter maps HTTP 409/405 responses, paginates check runs, and preserves branch slashes on delete", async () => {
@@ -509,6 +641,7 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr)", () => 
           check_runs: [
             {
               id: 7,
+              app: { id: 15368 },
               name: "build",
               status: "completed",
               conclusion: "success",
@@ -518,7 +651,22 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr)", () => 
         });
       }
       if (url.pathname === "/repos/getpaseo/paseo/commits/abc123/status") {
-        return Response.json({ state: "pending", statuses: [] });
+        const page = Number(url.searchParams.get("page") ?? "1");
+        if (page === 1) {
+          return Response.json({
+            state: "failure",
+            total_count: 101,
+            statuses: Array.from({ length: 100 }, (_, i) => ({
+              context: `ctx-${String(i)}`,
+              state: "success",
+            })),
+          });
+        }
+        return Response.json({
+          state: "failure",
+          total_count: 101,
+          statuses: [{ context: "ctx-page-2", state: "failure", target_url: "https://ci.test/2" }],
+        });
       }
       if (url.pathname === "/repos/getpaseo/paseo/pulls/42/merge" && request.method === "PUT") {
         if (mergeStatus === 200) {
@@ -556,6 +704,13 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr)", () => 
     const checks = await client.listCheckRuns({ ...target, ref: "abc123" });
     assert.equal(checks.length, 1);
     assert.equal(checks[0]?.name, "build");
+    assert.equal(checks[0]?.appId, 15368);
+
+    const combined = await client.getCombinedStatus({ ...target, ref: "abc123" });
+    assert.equal(combined.state, "failure");
+    assert.equal(combined.statuses.length, 101);
+    assert.equal(combined.statuses[100]?.context, "ctx-page-2");
+    assert.equal(combined.statuses[100]?.state, "failure");
 
     const merged = await client.mergePullRequest({
       ...target,
