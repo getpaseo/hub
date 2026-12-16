@@ -30,12 +30,10 @@ import type { EntitlementsService } from "../entitlements/service.js";
 import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { reportFailure } from "../failures/index.js";
 import {
-  DEFAULT_GITHUB_WAIT_CI_POLL_INTERVAL_MS,
-  GITHUB_WAIT_CI_POLL_EVENT,
   GITHUB_WORKFLOW_INTEGRATION_ID,
   isGitHubWaitSignalSource,
-  matchesGitHubWaitEvent,
 } from "../integrations/github/index.js";
+import type { HubIntegrationStepSpec } from "./integration-contract.js";
 import { logger as defaultLogger } from "../logger.js";
 import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import { classifyGitHubEvent } from "../triggers/github/classification.js";
@@ -98,7 +96,7 @@ export interface WorkflowV2TriggerEventHooks {
 export class WorkflowV2Engine {
   private readonly leaseMs: number;
   private readonly workerIntervalMs: number;
-  private readonly integrationPollIntervalMs: number;
+  private readonly integrationPollIntervalMs: number | undefined;
   private readonly now: () => Date;
   private readonly logger: Pick<Logger, "info" | "warn" | "error">;
   private readonly integrations: readonly WorkflowIntegration[];
@@ -110,8 +108,7 @@ export class WorkflowV2Engine {
   constructor(private readonly options: WorkflowV2EngineOptions) {
     this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
     this.workerIntervalMs = options.workerIntervalMs ?? DEFAULT_WORKER_INTERVAL_MS;
-    this.integrationPollIntervalMs =
-      options.integrationPollIntervalMs ?? DEFAULT_GITHUB_WAIT_CI_POLL_INTERVAL_MS;
+    this.integrationPollIntervalMs = options.integrationPollIntervalMs;
     this.now = options.now ?? (() => new Date());
     this.logger = options.logger ?? defaultLogger;
     this.integrations = options.integrations ?? [];
@@ -294,11 +291,11 @@ export class WorkflowV2Engine {
       const wait = entry.wait;
       if (wait.kind !== "integration") continue;
       const integration = this.integrations.find((item) => item.id === wait.integrationId);
-      const stepSpec = integration?.steps?.[wait.stepName];
+      const stepSpec = integration?.steps?.[wait.stepName] as HubIntegrationStepSpec | undefined;
       if (stepSpec?.onEvent === undefined) continue;
       if (
-        wait.integrationId === GITHUB_WORKFLOW_INTEGRATION_ID &&
-        !matchesGitHubWaitEvent(wait.stepName, wait.input, event)
+        stepSpec.matchesWaitEvent !== undefined &&
+        !stepSpec.matchesWaitEvent(event, wait.input)
       ) {
         continue;
       }
@@ -452,42 +449,36 @@ export class WorkflowV2Engine {
 
   private async enqueueDueIntegrationPolls(database: Database): Promise<number> {
     if (this.integrations.length === 0) return 0;
-    const waits = await database.workflows.listSuspendedWaits("integration");
+    const waits = await database.listSuspendedV2IntegrationWaitsForPoll();
     if (waits.length === 0) return 0;
     const now = this.now();
     let enqueued = 0;
 
     for (const entry of waits) {
-      if (
-        entry.wait.kind !== "integration" ||
-        entry.wait.integrationId !== GITHUB_WORKFLOW_INTEGRATION_ID ||
-        entry.wait.stepName !== "wait_ci"
-      ) {
+      const integration = this.integrations.find((item) => item.id === entry.integrationId);
+      const stepSpec = integration?.steps?.[entry.stepName] as HubIntegrationStepSpec | undefined;
+      const waitPoll = stepSpec?.waitPoll;
+      if (waitPoll === undefined) continue;
+      if (entry.wakeAt !== undefined && entry.wakeAt.getTime() <= now.getTime()) {
         continue;
       }
-      if (entry.wait.wakeAt !== undefined && entry.wait.wakeAt.getTime() <= now.getTime()) {
+      const intervalMs = this.integrationPollIntervalMs ?? waitPoll.defaultIntervalMs;
+      const baseline = entry.lastPollAt ?? entry.startedAt;
+      if (now.getTime() - baseline.getTime() < intervalMs) {
         continue;
       }
-      const pollEvent: NormalizedIntegrationEvent = {
-        id: `poll:${entry.attemptId}:${String(now.getTime())}`,
-        type: GITHUB_WAIT_CI_POLL_EVENT,
-        payload: {
-          waitKey: entry.wait.waitKey,
-          ...(typeof entry.wait.input["repo"] === "string"
-            ? { repo: entry.wait.input["repo"] }
-            : {}),
-          ...(entry.wait.input["pr_number"] !== undefined
-            ? { pr_number: entry.wait.input["pr_number"] }
-            : {}),
-        },
-        occurredAt: now,
-      };
+      const pollEvent = waitPoll.buildEvent({
+        attemptId: entry.attemptId,
+        waitKey: entry.waitKey,
+        waitInput: entry.input,
+        now,
+      });
       const added = await database.enqueueV2WorkflowPollSignal(
         entry.runId,
         entry.attemptId,
         pollEvent,
         now,
-        this.integrationPollIntervalMs,
+        intervalMs,
       );
       if (added) {
         enqueued += 1;

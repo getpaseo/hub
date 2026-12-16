@@ -240,11 +240,24 @@ class PgDatabase implements Database {
       this.pool,
       `update provider_event_receipts
       set dropped_reason = coalesce(dropped_reason, $2)
-      where id = $1`,
+      where id = $1
+        and not exists (
+          select 1 from trigger_runs
+          where provider_event_receipt_id = $1
+            and outcome = 'accepted'
+        )`,
       [providerEventReceiptId, reason],
     );
-    if (rows.rowCount === 0)
-      throw new Error(`provider event receipt not found: ${providerEventReceiptId}`);
+    if (rows.rowCount === 0) {
+      const exists = await query(
+        this.pool,
+        `select 1 from provider_event_receipts where id = $1 limit 1`,
+        [providerEventReceiptId],
+      );
+      if (exists.rowCount === 0) {
+        throw new Error(`provider event receipt not found: ${providerEventReceiptId}`);
+      }
+    }
   }
 
   async clearProviderEventDropped(providerEventReceiptId: string): Promise<void> {
@@ -760,6 +773,61 @@ class PgDatabase implements Database {
     ]);
   }
 
+  async listSuspendedV2IntegrationWaitsForPoll(): Promise<
+    readonly import("./types.js").SuspendedV2IntegrationWaitForPoll[]
+  > {
+    const rows = await query<{
+      trigger_run_id: string;
+      step_attempt_id: string;
+      integration_id: string | null;
+      step_name: string | null;
+      wait_key: string | null;
+      wait_input: import("@getpaseo/workflows").JsonObject | null;
+      wake_at: Date | null;
+      wait_created_at: Date;
+      started_at: Date | null;
+      state_data: Record<string, unknown> | null;
+    }>(
+      this.pool,
+      `select waits.trigger_run_id,
+              waits.step_attempt_id,
+              waits.integration_id,
+              waits.step_name,
+              waits.wait_key,
+              waits.wait_input,
+              waits.wake_at,
+              waits.created_at as wait_created_at,
+              steps.started_at,
+              runs.state_data
+       from workflow_waits waits
+       join workflow_step_runs steps on steps.id = waits.step_attempt_id
+       join trigger_runs runs on runs.id = waits.trigger_run_id
+       where waits.kind = 'integration'
+         and steps.status = 'waiting'
+         and runs.workflow_version = 2
+         and runs.outcome = 'accepted'
+         and runs.status = 'waiting'
+       order by waits.created_at asc, waits.id asc`,
+    );
+    const results: import("./types.js").SuspendedV2IntegrationWaitForPoll[] = [];
+    for (const row of rows.rows) {
+      const pollMap = readLastWaitPollMap(row.state_data ?? {});
+      const lastIso = pollMap[row.step_attempt_id];
+      results.push({
+        runId: row.trigger_run_id,
+        attemptId: row.step_attempt_id,
+        integrationId: row.integration_id ?? "",
+        stepName: row.step_name ?? "",
+        waitKey: row.wait_key ?? "",
+        input: row.wait_input ?? {},
+        ...(row.wake_at === null ? {} : { wakeAt: row.wake_at }),
+        startedAt: row.started_at ?? row.wait_created_at,
+        ...(lastIso === undefined ? {} : { lastPollAt: new Date(lastIso) }),
+      });
+    }
+    return results;
+  }
+
   async enqueueV2WorkflowSignal(
     runId: string,
     signal: import("@getpaseo/workflows").NormalizedIntegrationEvent,
@@ -842,7 +910,7 @@ class PgDatabase implements Database {
       const data = run.state_data === null ? {} : { ...run.state_data };
       const pollMap = readLastWaitPollMap(data);
       const lastIso = pollMap[attemptId];
-      const baseline = lastIso !== undefined ? new Date(lastIso) : (wait.started_at ?? new Date(0));
+      const baseline = lastIso !== undefined ? new Date(lastIso) : (wait.started_at ?? now);
       if (now.getTime() - baseline.getTime() < pollIntervalMs) {
         return false;
       }

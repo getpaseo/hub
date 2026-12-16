@@ -1246,6 +1246,18 @@ export interface WorkflowDeadlineRecovery {
   executionIds: readonly string[];
 }
 
+export interface SuspendedV2IntegrationWaitForPoll {
+  readonly runId: string;
+  readonly attemptId: string;
+  readonly integrationId: string;
+  readonly stepName: string;
+  readonly waitKey: string;
+  readonly input: import("@getpaseo/workflows").JsonObject;
+  readonly wakeAt?: Date;
+  readonly startedAt: Date;
+  readonly lastPollAt?: Date;
+}
+
 export interface OverdueV2WorkflowRun {
   triggerRunId: string;
   kind: "whole_run" | "step";
@@ -1404,6 +1416,7 @@ export interface Database {
   findOverdueV2WorkflowRuns(now: Date): Promise<readonly OverdueV2WorkflowRun[]>;
   recoverWorkflowWakeups(now: Date): Promise<void>;
   recoverV2WorkflowWakeups(now: Date): Promise<void>;
+  listSuspendedV2IntegrationWaitsForPoll(): Promise<readonly SuspendedV2IntegrationWaitForPoll[]>;
   enqueueV2WorkflowSignal(
     runId: string,
     signal: import("@getpaseo/workflows").NormalizedIntegrationEvent,

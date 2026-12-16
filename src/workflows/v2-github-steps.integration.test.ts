@@ -53,23 +53,11 @@ class InjectableGitHubApiClient implements GitHubWorkflowApiClient {
   calls: string[] = [];
   mergeCalls: Array<{ expectedHeadSha: string; method: string; prNumber: number }> = [];
   deletedBranches: Array<{ owner: string; repo: string; branch: string }> = [];
-  inFlight = 0;
-  maxInFlight = 0;
-  delayMs = 0;
   onGetPullRequest?: () => void;
 
   private async track<T>(label: string, fn: () => Promise<T>): Promise<T> {
     this.calls.push(label);
-    this.inFlight += 1;
-    if (this.inFlight > this.maxInFlight) this.maxInFlight = this.inFlight;
-    try {
-      if (this.delayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, this.delayMs));
-      }
-      return await fn();
-    } finally {
-      this.inFlight -= 1;
-    }
+    return fn();
   }
 
   getPullRequest(input: Parameters<GitHubWorkflowApiClient["getPullRequest"]>[0]) {
@@ -832,7 +820,6 @@ states:
       ghClient.pr.number = 88;
       ghClient.pr.headSha = "sha-88";
       ghClient.checkRuns = [{ id: 1, name: "ci", status: "in_progress", conclusion: null }];
-      ghClient.delayMs = 15;
 
       let currentTime = new Date("2026-10-01T15:00:00.000Z");
       const v1Launched: LaunchMachineIntent[] = [];
@@ -886,7 +873,6 @@ states:
       // Now turn CI green and blast 4 concurrent webhooks (check_run, workflow_run, check_suite,
       // pull_request synchronize) into the same org where v1 ALSO has a route on getpaseo/paseo!
       ghClient.checkRuns = [{ id: 1, name: "ci", status: "completed", conclusion: "success" }];
-      ghClient.maxInFlight = 0;
       const callsBeforeBurst = ghClient.calls.length;
 
       const burstDeliveries = [
@@ -1314,6 +1300,37 @@ states:
 `);
       assert.ok(err4.issues.some((i) => i.path.join(".") === "states.s1.input.repo"));
       assert.ok(err4.issues.some((i) => i.path.join(".") === "states.s1.input.method"));
+
+      // 5. Unsupported auth.github restrictions are rejected rather than silently stripped
+      const err5 = await expectValidationError(`version: 2
+name: bad-auth-permissions
+on:
+  manual.run: {}
+initial: s1
+states:
+  s1:
+    kind: github.merge_pr
+    auth:
+      github:
+        connection: getpaseo
+        permissions:
+          contents: read
+    input:
+      repo: getpaseo/paseo
+      pr_number: 42
+      expected_head_sha: abc123
+      method: squash
+    on:
+      merged:
+        terminal: done
+`);
+      assert.ok(
+        err5.issues.some(
+          (i) =>
+            i.path.join(".") === "states.s1.auth.github.permissions" &&
+            i.message.includes('only supports "connection"'),
+        ),
+      );
     } finally {
       await fx.close();
     }

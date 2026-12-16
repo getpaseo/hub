@@ -62,6 +62,9 @@ export function createWaitCiStep(client: GitHubWorkflowApiClient): IntegrationSt
       ctx,
     );
     const pr = await client.getPullRequest({ ...target, prNumber: parsedInput.pr_number });
+    // Evaluate the PR's current live head SHA (which may have advanced via pull_request
+    // synchronize while waiting) and report it back as `output.head_sha` so downstream
+    // `github.merge_pr` verifies against the exact SHA whose checks passed.
     const effectiveHeadSha = pr.headSha;
     const [checkRuns, combinedStatus] = await Promise.all([
       client.listCheckRuns({ ...target, ref: effectiveHeadSha }),

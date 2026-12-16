@@ -1,8 +1,8 @@
+import type { JsonObject, NormalizedIntegrationEvent } from "@getpaseo/workflows";
 import type {
-  JsonObject,
-  NormalizedIntegrationEvent,
-  WorkflowIntegration,
-} from "@getpaseo/workflows";
+  HubIntegrationStepSpec,
+  HubWorkflowIntegration,
+} from "../../workflows/integration-contract.js";
 import {
   createOctokitGitHubWorkflowApiClient,
   type GitHubApiCallTarget,
@@ -19,10 +19,13 @@ import {
   GITHUB_REPO_PATTERN,
   parseGitHubRepo,
   parsePositivePrNumber,
+  validateGitHubIntegrationStep,
   type FailedCheckSummary,
   type GitHubMergeMethod,
+  type GitHubStepValidationIssue,
   type MergePrOutput,
   type ParsedGitHubRepo,
+  type ValidatedGitHubStepConnection,
   type WaitCiOutput,
 } from "./internal/schemas.js";
 import { createWaitCiStep, WAIT_CI_OUTCOMES } from "./internal/wait-ci.js";
@@ -49,6 +52,7 @@ export {
   MERGE_PR_OUTCOMES,
   parseGitHubRepo,
   parsePositivePrNumber,
+  validateGitHubIntegrationStep,
   WAIT_CI_OUTCOMES,
 };
 
@@ -61,9 +65,11 @@ export type {
   GitHubMergeMethod,
   GitHubMergePullRequestResult,
   GitHubPullRequestState,
+  GitHubStepValidationIssue,
   GitHubWorkflowApiClient,
   MergePrOutput,
   ParsedGitHubRepo,
+  ValidatedGitHubStepConnection,
   WaitCiOutput,
 };
 
@@ -78,11 +84,29 @@ export interface CreateGitHubWorkflowIntegrationOptions {
  */
 export function createGitHubWorkflowIntegration(
   options: CreateGitHubWorkflowIntegrationOptions,
-): WorkflowIntegration {
+): HubWorkflowIntegration {
+  const waitCiStep: HubIntegrationStepSpec = {
+    ...createWaitCiStep(options.client),
+    matchesWaitEvent: matchesWaitCiEvent,
+    waitPoll: {
+      defaultIntervalMs: DEFAULT_GITHUB_WAIT_CI_POLL_INTERVAL_MS,
+      buildEvent: ({ attemptId, waitKey, waitInput, now }) => ({
+        id: `poll:${attemptId}:${String(now.getTime())}`,
+        type: GITHUB_WAIT_CI_POLL_EVENT,
+        payload: {
+          waitKey,
+          ...(typeof waitInput["repo"] === "string" ? { repo: waitInput["repo"] } : {}),
+          ...(waitInput["pr_number"] !== undefined ? { pr_number: waitInput["pr_number"] } : {}),
+        },
+        occurredAt: now,
+      }),
+    },
+  };
+
   return {
     id: GITHUB_WORKFLOW_INTEGRATION_ID,
     steps: {
-      wait_ci: createWaitCiStep(options.client),
+      wait_ci: waitCiStep,
       merge_pr: createMergePrStep(options.client),
     },
   };

@@ -637,6 +637,39 @@ class MemoryDatabase implements Database {
     return true;
   }
 
+  async listSuspendedV2IntegrationWaitsForPoll(): Promise<
+    readonly import("./types.js").SuspendedV2IntegrationWaitForPoll[]
+  > {
+    const results: import("./types.js").SuspendedV2IntegrationWaitForPoll[] = [];
+    for (const entry of this.workflowWaits.values()) {
+      if (entry.wait.kind !== "integration") continue;
+      const run = this.triggerRuns.get(entry.runId);
+      if (
+        run === undefined ||
+        run.outcome !== "accepted" ||
+        run.workflowVersion !== 2 ||
+        run.status !== "waiting"
+      ) {
+        continue;
+      }
+      const step = this.workflowStepRuns.get(entry.attemptId);
+      if (step === undefined || step.status !== "waiting") continue;
+      const lastPollAt = this.lastV2WaitPolls.get(`${entry.runId}:${entry.attemptId}`);
+      results.push({
+        runId: entry.runId,
+        attemptId: entry.attemptId,
+        integrationId: entry.wait.integrationId,
+        stepName: entry.wait.stepName,
+        waitKey: entry.wait.waitKey,
+        input: entry.wait.input,
+        ...(entry.wait.wakeAt === undefined ? {} : { wakeAt: entry.wait.wakeAt }),
+        startedAt: step.startedAt ?? run.createdAt,
+        ...(lastPollAt === undefined ? {} : { lastPollAt }),
+      });
+    }
+    return results;
+  }
+
   async enqueueV2WorkflowPollSignal(
     runId: string,
     attemptId: string,
@@ -653,9 +686,22 @@ class MemoryDatabase implements Database {
     ) {
       return false;
     }
+    const waitEntry = this.workflowWaits.get(attemptId);
+    const step = this.workflowStepRuns.get(attemptId);
+    if (
+      waitEntry === undefined ||
+      waitEntry.runId !== runId ||
+      step === undefined ||
+      step.status !== "waiting"
+    ) {
+      return false;
+    }
+    if (waitEntry.wait.wakeAt !== undefined && waitEntry.wait.wakeAt.getTime() <= now.getTime()) {
+      return false;
+    }
     const key = `${runId}:${attemptId}`;
-    const lastPollAt = this.lastV2WaitPolls.get(key) ?? run.createdAt;
-    if (now.getTime() - lastPollAt.getTime() < pollIntervalMs) {
+    const baseline = this.lastV2WaitPolls.get(key) ?? step.startedAt ?? now;
+    if (now.getTime() - baseline.getTime() < pollIntervalMs) {
       return false;
     }
     this.lastV2WaitPolls.set(key, now);
@@ -1471,6 +1517,11 @@ class MemoryDatabase implements Database {
     const receipt = this.providerEventReceipts.get(providerEventReceiptId);
     if (receipt === undefined)
       throw new Error(`provider event receipt not found: ${providerEventReceiptId}`);
+    for (const run of this.triggerRuns.values()) {
+      if (run.providerEventReceiptId === providerEventReceiptId && run.outcome === "accepted") {
+        return;
+      }
+    }
     this.providerEventReceipts.set(providerEventReceiptId, {
       ...receipt,
       droppedReason: receipt.droppedReason ?? reason,

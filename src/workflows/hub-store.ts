@@ -1121,10 +1121,14 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       [run.id],
     );
     await tx.query(`delete from workflow_wakeups where trigger_run_id = $1`, [run.id]);
-    const nextData = updateStateData(run.state_data, {
-      terminalReason: reason,
-      updatedAt: now.toISOString(),
-    });
+    const nextData: Record<string, unknown> = {
+      ...updateStateData(run.state_data, {
+        terminalReason: reason,
+        updatedAt: now.toISOString(),
+      }),
+    };
+    delete nextData["pendingSignals"];
+    delete nextData["lastWaitPollAt"];
     const updated = await tx.query<TriggerRunRow>(
       `update trigger_runs
        set status = 'cancelled',

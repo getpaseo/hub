@@ -196,15 +196,21 @@ function createV2ReceiptGuard(database: Database | null): V2ReceiptGuard {
 }
 
 function wrapV1DatabaseReceiptDrops(database: Database, guard: V2ReceiptGuard): Database {
+  const boundMethods = new Map<PropertyKey, unknown>();
+  const wrappedMarkDropped = (receiptId: string, reason: ProviderEventDropReasonCode) =>
+    guard.markDroppedIfUnhandled(receiptId, reason);
+
   return new Proxy(database, {
     get(target, prop, receiver): unknown {
       if (prop === "markProviderEventDropped") {
-        return (receiptId: string, reason: ProviderEventDropReasonCode) =>
-          guard.markDroppedIfUnhandled(receiptId, reason);
+        return wrappedMarkDropped;
       }
+      const cached = boundMethods.get(prop);
+      if (cached !== undefined) return cached;
       const value: unknown = Reflect.get(target, prop, receiver);
       if (typeof value === "function") {
         const bound: unknown = value.bind(target);
+        boundMethods.set(prop, bound);
         return bound;
       }
       return value;
