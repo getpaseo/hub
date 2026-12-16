@@ -5441,6 +5441,12 @@ function workflowDeadlineKind(
   return undefined;
 }
 
+const FAILED_EXECUTION_HUB_ACTION_SQL = `case
+           when daemon_id is null then null
+           when coalesce((launch_intent ->> 'autoArchive')::boolean, false) then 'archive'
+           else 'interrupt'
+         end`;
+
 async function timeoutWorkflowStepOnClient(
   client: QueryHandle,
   execution: AgentExecutionRow,
@@ -5455,11 +5461,7 @@ async function timeoutWorkflowStepOnClient(
      set status = 'failed', completed_at = $2,
          result = jsonb_build_object('status', 'failed', 'reason', $3::text),
          idle_deadline_at = null,
-         hub_action = case
-           when daemon_id is null then null
-           when coalesce((launch_intent ->> 'autoArchive')::boolean, false) then 'archive'
-           else 'interrupt'
-         end,
+         hub_action = ${FAILED_EXECUTION_HUB_ACTION_SQL},
          hub_action_completed_at = null::timestamptz
      where id = $1 and status in ('spawning', 'running')
      returning *`,
@@ -5510,11 +5512,7 @@ async function failV2ExecutionOnWholeRunTimeout(
      set status = 'failed', completed_at = $2,
          result = jsonb_build_object('status', 'failed', 'reason', 'whole_run_timeout'),
          idle_deadline_at = null,
-         hub_action = case
-           when daemon_id is null then null
-           when coalesce((launch_intent ->> 'autoArchive')::boolean, false) then 'archive'
-           else 'interrupt'
-         end,
+         hub_action = ${FAILED_EXECUTION_HUB_ACTION_SQL},
          hub_action_completed_at = null::timestamptz
      where id = $1 and status in ('spawning', 'running')
      returning *`,
@@ -5545,11 +5543,7 @@ async function timeoutWorkflowRunOnClient(
      set status = 'failed', completed_at = $2,
          result = jsonb_build_object('status', 'failed', 'reason', 'whole_run_timeout'),
          idle_deadline_at = null,
-         hub_action = case
-           when daemon_id is null then null
-           when coalesce((launch_intent ->> 'autoArchive')::boolean, false) then 'archive'
-           else 'interrupt'
-         end,
+         hub_action = ${FAILED_EXECUTION_HUB_ACTION_SQL},
          hub_action_completed_at = null::timestamptz
      where workflow_step_run_id in (
        select id from workflow_step_runs where trigger_run_id = $1

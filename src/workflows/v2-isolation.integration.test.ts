@@ -960,7 +960,7 @@ states:
         [fx.organizationId, connectionId],
       );
 
-      // Trigger with NO from_users or author_associations admits nobody by default (matches v1).
+      // Trigger with NO from_users or author_associations is rejected at deploy time (matches v1).
       const closedByDefaultYaml = `version: 2
 name: gh-closed-default
 on:
@@ -983,10 +983,10 @@ states:
       ok:
         terminal: done
 `;
-      const { trigger: closedTrigger } = await fx.triggerStore.save({
-        yaml: closedByDefaultYaml,
-        userId: fx.userId,
-      });
+      await assert.rejects(
+        () => fx.triggerStore.save({ yaml: closedByDefaultYaml, userId: fx.userId }),
+        TriggerDocumentError,
+      );
 
       const githubV2Yaml = `version: 2
 name: gh-label-v2
@@ -1061,26 +1061,9 @@ states:
       });
       assert.equal(matching.status, "accepted");
       const openEvent = matching.events.find((e) => e.projectId === trigger.runtimeProjectId);
-      const closedEvent = matching.events.find(
-        (e) => e.projectId === closedTrigger.runtimeProjectId,
-      );
-      assert.ok(openEvent !== undefined && closedEvent !== undefined);
-
-      // Closed-by-default trigger drops the event without creating a run.
-      await handler(closedEvent);
-      await v2Engine.processAvailable();
-      assert.equal(launched.length, 0);
-      assert.equal(
-        (await fx.database.listTriggerRunsForProject(closedTrigger.runtimeProjectId, 10)).length,
-        0,
-      );
+      assert.ok(openEvent !== undefined);
 
       // Trigger with `from_users: [alice]` accepts and runs via worker wakeup.
-      // Reset receipt droppedReason before delivering the second project's event for this test.
-      await fx.runtime.query(
-        `update provider_event_receipts set dropped_reason = null where id = $1`,
-        [matching.receiptId],
-      );
       await handler(openEvent);
       await v2Engine.processAvailable();
       assert.equal(launched.length, 1);

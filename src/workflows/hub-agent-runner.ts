@@ -8,13 +8,14 @@ import type { Logger } from "pino";
 import { parseCompiledHubConfig, type CompiledHubConfig } from "../config/compiler.js";
 import type { WorktreeTarget } from "../config/index.js";
 import { durableExecutionId } from "../daemons/lifecycle.js";
-import type {
-  AcceptedTriggerRunRecord,
-  AgentExecutionRecord,
-  Database,
-  MeterReservation,
-  MeterReservationDenied,
-  WorkflowStepRunRecord,
+import {
+  hubActionForFailedExecution,
+  type AcceptedTriggerRunRecord,
+  type AgentExecutionRecord,
+  type Database,
+  type MeterReservation,
+  type MeterReservationDenied,
+  type WorkflowStepRunRecord,
 } from "../db/types.js";
 import {
   buildLaunchMachineIntent,
@@ -142,13 +143,9 @@ export class HubAgentRunner implements AgentRunnerContract {
       execution !== undefined &&
       (execution.status === "spawning" || execution.status === "running")
     ) {
-      let hubAction: "interrupt" | "archive" | null = null;
-      if (execution.daemonId !== null) {
-        hubAction = execution.launchIntent?.autoArchive === true ? "archive" : "interrupt";
-      }
       await this.options.database.transitionAgentExecution(execution.id, "failed", {
         result: { status: "failed", reason },
-        hubAction,
+        hubAction: hubActionForFailedExecution(execution),
       });
       if (this.options.onCancelExecution !== undefined) {
         await this.options.onCancelExecution(execution, reason);

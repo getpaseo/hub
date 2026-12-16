@@ -114,7 +114,7 @@ import type {
   UpdateLinearConnectionTokensInput,
   LinearConnectionRefreshOperation,
 } from "./types.js";
-import { isTerminalTriggerRunStatus } from "./types.js";
+import { hubActionForFailedExecution, isTerminalTriggerRunStatus } from "./types.js";
 import {
   clearOverrideKey,
   entitlementOverridesSchema,
@@ -918,10 +918,7 @@ class MemoryDatabase implements Database {
       return { execution, transitioned: false };
     }
     const failureReason = deadlineKind === "step_idle" ? "step_idle_timeout" : "step_hard_timeout";
-    let hubAction: "interrupt" | "archive" | null = null;
-    if (execution.daemonId !== null) {
-      hubAction = execution.launchIntent?.autoArchive === true ? "archive" : "interrupt";
-    }
+    const hubAction = hubActionForFailedExecution(execution);
     const updatedExecution: AgentExecutionRecord = {
       ...execution,
       status: "failed",
@@ -995,10 +992,7 @@ class MemoryDatabase implements Database {
     run: AcceptedTriggerRunRecord,
     now: Date,
   ): AgentExecutionRecord {
-    let hubAction: "interrupt" | "archive" | null = null;
-    if (execution.daemonId !== null) {
-      hubAction = execution.launchIntent?.autoArchive === true ? "archive" : "interrupt";
-    }
+    const hubAction = hubActionForFailedExecution(execution);
     const updatedExecution: AgentExecutionRecord = {
       ...execution,
       status: "failed",
@@ -1077,10 +1071,7 @@ class MemoryDatabase implements Database {
           execution !== undefined &&
           (execution.status === "spawning" || execution.status === "running")
         ) {
-          let hubAction: AgentExecutionRecord["hubAction"] = null;
-          if (execution.daemonId !== null) {
-            hubAction = execution.launchIntent?.autoArchive === true ? "archive" : "interrupt";
-          }
+          const hubAction = hubActionForFailedExecution(execution);
           const updatedExecution: AgentExecutionRecord = {
             ...execution,
             status: "failed",

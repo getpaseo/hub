@@ -10,7 +10,10 @@ import {
   type TriggerDocumentIssue,
 } from "../triggers/configuration/index.js";
 import { IDENTIFIER } from "../triggers/configuration/schema.js";
-import { GitHubAuthorAssociationSchema } from "../triggers/github/author-association.js";
+import {
+  GitHubAuthorAssociationSchema,
+  reportsAuthorAssociation,
+} from "../triggers/github/author-association.js";
 import { toHubJsonRecord } from "./json-bridge.js";
 import { isRecord } from "./step-context.js";
 
@@ -286,19 +289,17 @@ function collectV2EventBindingIssues(
       });
       continue;
     }
-    if (binding.filters !== undefined) {
-      collectV2FilterIssues(eventName, binding.filters, issues);
-    }
+    collectV2FilterIssues(eventName, binding.filters, issues);
   }
 }
 
 function collectV2FilterIssues(
   eventName: string,
-  filters: Readonly<Record<string, unknown>>,
+  filters: Readonly<Record<string, unknown>> | undefined,
   issues: TriggerDocumentIssue[],
 ): void {
   if (eventName === "manual.run") {
-    if (Object.keys(filters).length > 0) {
+    if (filters !== undefined && Object.keys(filters).length > 0) {
       issues.push({
         path: ["on", eventName, "filters"],
         message: "manual.run triggers do not accept filters",
@@ -306,7 +307,7 @@ function collectV2FilterIssues(
     }
     return;
   }
-  const parsed = V2GitHubTriggerFilterSchema.safeParse(filters);
+  const parsed = V2GitHubTriggerFilterSchema.safeParse(filters ?? {});
   if (!parsed.success) {
     for (const issue of parsed.error.issues) {
       issues.push({
@@ -314,6 +315,19 @@ function collectV2FilterIssues(
         message: issue.message,
       });
     }
+    return;
+  }
+  if (parsed.data.author_associations !== undefined && !reportsAuthorAssociation(eventName)) {
+    issues.push({
+      path: ["on", eventName, "filters", "author_associations"],
+      message: `filters.author_associations is not available for ${eventName}`,
+    });
+  }
+  if (parsed.data.from_users === undefined && parsed.data.author_associations === undefined) {
+    issues.push({
+      path: ["on", eventName, "filters"],
+      message: `${eventName} requires a non-empty filters.from_users or filters.author_associations allowlist`,
+    });
   }
 }
 

@@ -8,18 +8,19 @@ import {
   verifyAgentExecutionCompletionToken,
 } from "../agent-executions/completion-token.js";
 import { createHash, randomUUID } from "node:crypto";
-import type {
-  AgentExecutionRecord,
-  AgentExecutionHubFinishExecutionStatus,
-  Database,
-  DaemonRecord,
-  HubAction,
-  TransitionAgentExecutionFields,
-  TransitionAgentExecutionResult,
-  AcceptedTriggerRunRecord,
-  TriggerRunRecord,
-  WorkflowDeadlineKind,
-  WorkflowAgentCompletionInput,
+import {
+  hubActionForFailedExecution,
+  type AgentExecutionRecord,
+  type AgentExecutionHubFinishExecutionStatus,
+  type Database,
+  type DaemonRecord,
+  type HubAction,
+  type TransitionAgentExecutionFields,
+  type TransitionAgentExecutionResult,
+  type AcceptedTriggerRunRecord,
+  type TriggerRunRecord,
+  type WorkflowDeadlineKind,
+  type WorkflowAgentCompletionInput,
 } from "../db/types.js";
 import {
   DEFAULT_STARTUP_TIMEOUT_MS,
@@ -1922,9 +1923,9 @@ function deriveHubAction(
   execution: AgentExecutionRecord,
   status: "succeeded" | "failed",
 ): HubAction | null {
+  if (status === "failed") return hubActionForFailedExecution(execution);
   if (execution.daemonId === null) return null;
-  if (execution.launchIntent?.autoArchive === true) return "archive";
-  return status === "failed" ? "interrupt" : null;
+  return execution.launchIntent?.autoArchive === true ? "archive" : null;
 }
 
 function isInterruptedAgentState(state: { status: AgentStatus }): boolean {

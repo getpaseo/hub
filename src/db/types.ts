@@ -1253,6 +1253,14 @@ export interface OverdueV2WorkflowRun {
   stepDeadlineKind?: Exclude<WorkflowDeadlineKind, "whole_run">;
 }
 
+/** Hub cleanup action for a failed, timed-out, or cancelled daemon execution. */
+export function hubActionForFailedExecution(
+  execution: Pick<AgentExecutionRecord, "daemonId" | "launchIntent">,
+): "interrupt" | "archive" | null {
+  if (execution.daemonId === null) return null;
+  return execution.launchIntent?.autoArchive === true ? "archive" : "interrupt";
+}
+
 /** Terminal statuses for `trigger_runs` that must not be reverted or claimed as active. */
 export function isTerminalTriggerRunStatus(status: TriggerRunRecord["status"]): boolean {
   return (
