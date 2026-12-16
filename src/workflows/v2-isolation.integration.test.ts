@@ -4,18 +4,19 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "vitest";
-import { parseProjectConfiguration } from "../configuration/store.js";
+import { activityQuery } from "../activity/query-contract.js";
+import { parseProjectConfiguration, ProjectConfigurationStore } from "../configuration/store.js";
+import { createDaemonModule, type DaemonConnection } from "../daemons/index.js";
 import { createDatabase } from "../db/pg.js";
 import { embeddedDatabaseRuntime } from "../db/runtime/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
 import { EntitlementsService } from "../entitlements/service.js";
-import { activityQuery } from "../activity/query-contract.js";
-import { createManualRunProvider } from "../triggers/manual/provider.js";
-import { ProjectConfigurationStore } from "../configuration/store.js";
-import { configuredTriggerEvents, OrganizationTriggerStore } from "../triggers/store.js";
+import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
+import { createManualRunProvider } from "../triggers/manual/provider.js";
+import { configuredTriggerEvents, OrganizationTriggerStore } from "../triggers/store.js";
 
 const tempDirs: string[] = [];
 
@@ -103,9 +104,9 @@ const V2_TWO_STATE_YAML = `version: 2
 name: two-step-v2
 on:
   manual.run: {}
-initial: plan
+initial: open_pr
 states:
-  plan:
+  open_pr:
     kind: agent
     target:
       daemon: devbox
@@ -115,22 +116,25 @@ states:
     prompt: "Plan task for \${{ event.task }}"
     on:
       ok:
-        next: implement
-  implement:
+        next: rework
+  rework:
     kind: agent
     target:
       daemon: devbox
       cwd: /workspace/app
+      worktree:
+        mode: checkout-pr
+        prNumber: "\${{ steps.open_pr.outputs.pr_number }}"
     agent:
       provider: codex
-    prompt: "Implement using plan: \${{ steps.plan.outputs.summary }}"
+    prompt: "Implement using plan: \${{ steps.open_pr.outputs.summary }} (outcome=\${{ steps.open_pr.outcome }}, attempts=\${{ steps.open_pr.attempts }})"
     on:
       ok:
         terminal: done
 `;
 
 describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
-  it("validates, saves, executes State A -> State B, and renders in Activity", async () => {
+  it("validates, saves, executes State A -> State B via worker wakeup with step output expressions, and renders in Activity", async () => {
     const fx = await createPGliteFixture();
     try {
       const validated = await fx.triggerStore.validate(V2_TWO_STATE_YAML);
@@ -184,7 +188,12 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
       });
       assert.equal(persisted.status, "accepted");
 
+      // Ingress only accepts the run and enqueues a wakeup — no inline agent launch.
       await handler(persisted.event);
+      assert.equal(launched.length, 0);
+
+      // Worker loop claims the wakeup and launches State A ("open_pr").
+      await v2Engine.processAvailable();
       assert.equal(launched.length, 1);
       assert.equal(launched[0]?.prompt, "Plan task for ship-poc");
 
@@ -200,33 +209,45 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
       const planSteps = await fx.database.listWorkflowStepRunsForTriggerRun(run.id);
       assert.equal(planSteps.length, 1);
       const planStep = planSteps[0]!;
-      assert.equal(planStep.stepId, "plan");
+      assert.equal(planStep.stepId, "open_pr");
       assert.equal(planStep.attempt, 1);
       assert.ok(planStep.agentExecutionId !== null);
 
-      // Complete State A ("plan") via the real daemon completion boundary.
+      // Complete State A ("open_pr") with pr_number output via the real daemon completion boundary.
       currentTime = new Date("2026-10-01T12:01:00.000Z");
       await fx.database.completeWorkflowAgentExecution({
         executionId: planStep.agentExecutionId,
         executionStatus: "succeeded",
         stepStatus: "succeeded",
-        result: { output: { outcome: "ok", summary: "built plan A" } },
-        stepOutput: { outcome: "ok", summary: "built plan A" },
+        result: { output: { outcome: "ok", summary: "built plan A", pr_number: 42 } },
+        stepOutput: { outcome: "ok", summary: "built plan A", pr_number: 42 },
         observedAt: currentTime,
       });
 
+      // workflow_step_runs stays 'running' until v2-engine reconciles it natively via completeAgentStep.
+      const stepBeforeWake = await fx.database.findWorkflowStepRunById(planStep.id);
+      assert.equal(stepBeforeWake?.status, "running");
+
       await v2Engine.processAvailable();
       assert.equal(launched.length, 2);
-      assert.equal(launched[1]?.prompt, "Implement using plan: built plan A");
+      assert.equal(
+        launched[1]?.prompt,
+        "Implement using plan: built plan A (outcome=ok, attempts=1)",
+      );
+      // Verify HubAgentRunner resolved `steps.open_pr.outputs.pr_number` into checkout-pr worktree!
+      assert.deepEqual(launched[1]?.environment.worktree, {
+        mode: "checkout-pr",
+        prNumber: 42,
+      });
 
       const implSteps = await fx.database.listWorkflowStepRunsForTriggerRun(run.id);
       assert.equal(implSteps.length, 2);
       const implStep = implSteps[1]!;
-      assert.equal(implStep.stepId, "implement");
+      assert.equal(implStep.stepId, "rework");
       assert.equal(implStep.attempt, 1);
       assert.ok(implStep.agentExecutionId !== null);
 
-      // Complete State B ("implement").
+      // Complete State B ("rework").
       currentTime = new Date("2026-10-01T12:02:00.000Z");
       await fx.database.completeWorkflowAgentExecution({
         executionId: implStep.agentExecutionId,
@@ -263,10 +284,42 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
       assert.deepEqual(
         detail.steps.map((step) => ({ stepId: step.stepId, status: step.status })),
         [
-          { stepId: "plan", status: "succeeded" },
-          { stepId: "implement", status: "succeeded" },
+          { stepId: "open_pr", status: "succeeded" },
+          { stepId: "rework", status: "succeeded" },
         ],
       );
+
+      // Verify missing pr_number in checkout-pr fails cleanly instead of launching PR 0.
+      const badPrEvent = await fx.database.persistManualEvent({
+        organizationId: fx.organizationId,
+        projectId: trigger.runtimeProjectId,
+        deliveryId: "manual-v2-missing-pr-number",
+        source: "manual.run",
+        payload: { trigger: "two-step-v2", task: "missing-pr" },
+        receivedAt: currentTime,
+      });
+      assert.equal(badPrEvent.status, "accepted");
+      await handler(badPrEvent.event);
+      await v2Engine.processAvailable();
+      const [badPrRun] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+        badPrEvent.event.providerEventReceiptId,
+      );
+      const badPrSteps = await fx.database.listWorkflowStepRunsForTriggerRun(badPrRun!.id);
+      await fx.database.completeWorkflowAgentExecution({
+        executionId: badPrSteps[0]!.agentExecutionId!,
+        executionStatus: "succeeded",
+        stepStatus: "succeeded",
+        result: { output: { outcome: "ok", summary: "no pr number" } },
+        stepOutput: { outcome: "ok", summary: "no pr number" },
+        observedAt: currentTime,
+      });
+      await v2Engine.processAvailable();
+      const failedPrRun = await fx.database.findTriggerRunById(badPrRun!.id);
+      assert.equal(failedPrRun?.outcome, "accepted");
+      assert.equal(failedPrRun?.status, "failed");
+      assert.match(failedPrRun?.failureReason ?? "", /positive integer prNumber/u);
+      // Never launched a rework agent with PR 0.
+      assert.equal(launched.length, 3);
     } finally {
       await fx.close();
     }
@@ -356,17 +409,18 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
       );
       assert.equal(v2Receipt?.droppedReason, null);
 
-      // Before v1 processes its wakeup, v2 cannot claim v1's wakeup.
-      assert.equal(await fx.database.claimV2WorkflowWakeup(currentTime, 30_000), undefined);
-
-      // Put a wakeup on v2 and verify v1 cannot claim it after claiming v1's own wakeup.
-      await fx.database.wakeWorkflowRun(v2Run.id, currentTime);
+      // v1 wakeup claim claims ONLY v1Run, never v2Run.
       const v1Claim = await fx.database.claimWorkflowWakeup(currentTime, 30_000);
       assert.equal(v1Claim?.triggerRunId, v1Run.id);
       assert.equal(await fx.database.claimWorkflowWakeup(currentTime, 30_000), undefined);
-      await fx.database.deleteWorkflowWakeup(v2Run.id);
+      // Release v1 wakeup back so v1Engine can process it later.
+      await fx.database.wakeWorkflowRun(v1Run.id, currentTime);
 
-      // Put v2 into waiting with terminal_notification_pending_at null/set and verify
+      // v2Engine processes ONLY v2Run (leaving v1Run's wakeup untouched).
+      await v2Engine.processAvailable();
+      assert.equal(await fx.database.claimV2WorkflowWakeup(currentTime, 30_000), undefined);
+
+      // Put v2 into waiting with terminal_notification_pending_at set and verify
       // claimPendingWorkflowRunTerminalNotification never claims non-terminal statuses.
       await fx.runtime.query(
         `update trigger_runs
@@ -385,7 +439,7 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
         [v2Run.id],
       );
 
-      // Verify recoverWorkflowDeadlines never touches v2 runs even if deadline_at is past.
+      // Verify v1 recoverWorkflowDeadlines never touches v2 runs even if deadline_at is past.
       const pastDeadline = new Date("2026-10-01T11:00:00.000Z");
       await fx.runtime.query(`update trigger_runs set deadline_at = $2 where id = $1`, [
         v2Run.id,
@@ -401,13 +455,12 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
         new Date("2026-10-02T12:00:00.000Z"),
       ]);
 
-      // Verify v1 wakeup recovery never touches v2 runs.
       const v2Steps = await fx.database.listWorkflowStepRunsForTriggerRun(v2Run.id);
       const v2ExecId = v2Steps[0]!.agentExecutionId!;
       assert.ok(v2ExecId !== null);
 
       // Fail the v2 step via completeWorkflowAgentExecution:
-      // finishWorkflowStepAndRun must wake v2-engine without marking trigger_runs terminal yet.
+      // finishWorkflowStepAndRun must wake v2-engine without marking trigger_runs or step terminal yet.
       currentTime = new Date("2026-10-01T12:05:00.000Z");
       await fx.database.completeWorkflowAgentExecution({
         executionId: v2ExecId,
@@ -481,7 +534,6 @@ states:
 
       let currentTime = new Date("2026-10-01T13:00:00.000Z");
       const cancelledExecutions: string[] = [];
-      const releasedAuthorities: string[] = [];
       const { handler, v2Engine } = createDispatcherWithEngine({
         database: fx.database,
         entitlements: fx.entitlements,
@@ -489,9 +541,6 @@ states:
         now: () => currentTime,
         onCancelExecution: async (exec) => {
           cancelledExecutions.push(exec.id);
-        },
-        onReleaseAuthority: async (executionId) => {
-          releasedAuthorities.push(executionId);
         },
         dispatchLaunchMachineIntent: async (intent) => {
           const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
@@ -512,6 +561,7 @@ states:
       });
       assert.equal(loopEv.status, "accepted");
       await handler(loopEv.event);
+      await v2Engine.processAvailable();
       const [loopRun] = await fx.database.findTriggerRunsByProviderEventReceiptId(
         loopEv.event.providerEventReceiptId,
       );
@@ -588,6 +638,7 @@ states:
         assert.equal(ev.status, "accepted");
         await handler(ev.event);
       }
+      await v2Engine.processAvailable();
       const ignoreRuns = await fx.database.listTriggerRunsForProject(
         ignoreTrigger.runtimeProjectId,
         10,
@@ -612,6 +663,7 @@ states:
         assert.equal(ev.status, "accepted");
         await handler(ev.event);
       }
+      await v2Engine.processAvailable();
       const queuedList = await fx.database.workflows.listRuns({
         workflowId: "subj-queue",
         subjectKey: "issue-77",
@@ -656,6 +708,7 @@ states:
       });
       assert.equal(c1.status, "accepted");
       await handler(c1.event);
+      await v2Engine.processAvailable();
       const [cancelRun1] = await fx.database.findTriggerRunsByProviderEventReceiptId(
         c1.event.providerEventReceiptId,
       );
@@ -673,6 +726,7 @@ states:
       });
       assert.equal(c2.status, "accepted");
       await handler(c2.event);
+      await v2Engine.processAvailable();
 
       const cancelRuns = await fx.database.workflows.listRuns({
         workflowId: "subj-cancel",
@@ -682,13 +736,12 @@ states:
       assert.equal(cancelRuns[0]?.status, "cancelled");
       assert.equal(cancelRuns[1]?.status, "running");
       assert.ok(cancelledExecutions.includes(c1ExecId));
-      assert.ok(releasedAuthorities.includes(c1ExecId));
     } finally {
       await fx.close();
     }
   });
 
-  it("rejects malformed version: 2 documents with TriggerDocumentError", async () => {
+  it("rejects malformed version: 2 documents, unsupported schedule/webhook triggers, and invalid filter shapes", async () => {
     const fx = await createPGliteFixture();
     try {
       // version: 2 with run: shorthand is refused.
@@ -756,12 +809,86 @@ states:
 `),
         TriggerDocumentError,
       );
+
+      // Unsupported schedule.tick trigger is refused at validate/install time.
+      await assert.rejects(
+        () =>
+          fx.triggerStore.validate(`version: 2
+name: bad-schedule
+on:
+  schedule.tick: {}
+initial: a
+states:
+  a:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "hi"
+    on:
+      ok:
+        terminal: done
+`),
+        TriggerDocumentError,
+      );
+
+      // Unsupported webhook.received trigger is refused at validate/install time.
+      await assert.rejects(
+        () =>
+          fx.triggerStore.validate(`version: 2
+name: bad-webhook
+on:
+  webhook.received: {}
+initial: a
+states:
+  a:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "hi"
+    on:
+      ok:
+        terminal: done
+`),
+        TriggerDocumentError,
+      );
+
+      // Malformed filter shapes (labels as string instead of string[]) are refused at validate time.
+      await assert.rejects(
+        () =>
+          fx.triggerStore.validate(`version: 2
+name: bad-filter-shape
+on:
+  github.issue_label_added:
+    filters:
+      labels: bug
+initial: a
+states:
+  a:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "hi"
+    on:
+      ok:
+        terminal: done
+`),
+        TriggerDocumentError,
+      );
     } finally {
       await fx.close();
     }
   });
 
-  it("routes github.issue_label_added into workflow_v2 without v1 dropping the receipt", async () => {
+  it("routes github.issue_label_added into workflow_v2 with closed-by-default actor gate without v1 dropping the receipt", async () => {
     const fx = await createPGliteFixture();
     try {
       const connectionId = randomUUID();
@@ -778,6 +905,34 @@ states:
         [fx.organizationId, connectionId],
       );
 
+      // Trigger with NO from_users or author_associations admits nobody by default (matches v1).
+      const closedByDefaultYaml = `version: 2
+name: gh-closed-default
+on:
+  github.issue_label_added:
+    connection: acme-gh
+    filters:
+      repo: acme/app
+      label: factory-v2
+initial: triage
+states:
+  triage:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "Should not run"
+    on:
+      ok:
+        terminal: done
+`;
+      const { trigger: closedTrigger } = await fx.triggerStore.save({
+        yaml: closedByDefaultYaml,
+        userId: fx.userId,
+      });
+
       const githubV2Yaml = `version: 2
 name: gh-label-v2
 on:
@@ -786,6 +941,8 @@ on:
     filters:
       repo: acme/app
       label: factory-v2
+      from_users:
+        - alice
 initial: triage
 states:
   triage:
@@ -809,7 +966,7 @@ states:
 
       const launched: LaunchMachineIntent[] = [];
       let currentTime = new Date("2026-10-01T14:00:00.000Z");
-      const { handler } = createDispatcherWithEngine({
+      const { handler, v2Engine } = createDispatcherWithEngine({
         database: fx.database,
         entitlements: fx.entitlements,
         dispatchableDaemonIds: () => [fx.daemonId],
@@ -823,7 +980,7 @@ states:
         },
       });
 
-      // Matching label starts v2 and keeps receipt.droppedReason null.
+      // Matching label + allowed actor starts v2; closed-by-default trigger rejects the actor.
       const matching = await fx.database.acceptGitHubEvent({
         installationId: 99001,
         repositoryId: 555001,
@@ -840,9 +997,29 @@ states:
         receivedAt: currentTime,
       });
       assert.equal(matching.status, "accepted");
-      assert.equal(matching.events.length, 1);
+      const openEvent = matching.events.find((e) => e.projectId === trigger.runtimeProjectId);
+      const closedEvent = matching.events.find(
+        (e) => e.projectId === closedTrigger.runtimeProjectId,
+      );
+      assert.ok(openEvent !== undefined && closedEvent !== undefined);
 
-      await handler(matching.events[0]!);
+      // Closed-by-default trigger drops the event without creating a run.
+      await handler(closedEvent);
+      await v2Engine.processAvailable();
+      assert.equal(launched.length, 0);
+      assert.equal(
+        (await fx.database.listTriggerRunsForProject(closedTrigger.runtimeProjectId, 10)).length,
+        0,
+      );
+
+      // Trigger with `from_users: [alice]` accepts and runs via worker wakeup.
+      // Reset receipt droppedReason before delivering the second project's event for this test.
+      await fx.runtime.query(
+        `update provider_event_receipts set dropped_reason = null where id = $1`,
+        [matching.receiptId],
+      );
+      await handler(openEvent);
+      await v2Engine.processAvailable();
       assert.equal(launched.length, 1);
       assert.equal(launched[0]?.prompt, "Triage issue #128");
 
@@ -866,11 +1043,505 @@ states:
         receivedAt: currentTime,
       });
       assert.equal(nonMatching.status, "accepted");
-      await handler(nonMatching.events[0]!);
+      const missEvent = nonMatching.events.find((e) => e.projectId === trigger.runtimeProjectId)!;
+      await handler(missEvent);
+      await v2Engine.processAvailable();
       assert.equal(launched.length, 1);
 
       const missedReceipt = await fx.database.findProviderEventReceiptById(nonMatching.receiptId);
       assert.equal(missedReceipt?.droppedReason, "trigger_filters_rejected");
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("wires onCancelExecution through real DaemonDispatchLifecycle without double-releasing ExecutionAuthority or sending workflow_failed", async () => {
+    const fx = await createPGliteFixture();
+    try {
+      const cancelYaml = `version: 2
+name: live-cancel-v2
+on:
+  manual.run: {}
+subject:
+  key: "pr-\${{ event.pr_number }}"
+  on_conflict: cancel_previous
+initial: work
+states:
+  work:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "Work on \${{ subject.key }}"
+    on:
+      ok:
+        terminal: done
+`;
+      const { trigger } = await fx.triggerStore.save({ yaml: cancelYaml, userId: fx.userId });
+
+      const interruptedCalls: { agentId: string; workspaceId: string; action: string }[] = [];
+      const releasedAuthorities: string[] = [];
+      const failedNotifications: string[] = [];
+      let agentSeq = 0;
+      const watchedResolvers = new Map<string, () => void>();
+      const waitForAgentWatched = (agentId: string) =>
+        new Promise<void>((resolve) => {
+          watchedResolvers.set(agentId, resolve);
+        });
+      const agent1Started = waitForAgentWatched("agent-1");
+      const agent2Started = waitForAgentWatched("agent-2");
+
+      const fakeDaemonConnection: DaemonConnection = {
+        agents: {
+          create: async () => {
+            agentSeq += 1;
+            return {
+              id: `agent-${String(agentSeq)}`,
+              workspaceId: `ws-${String(agentSeq)}`,
+              status: "running",
+            };
+          },
+          get: async (agentId) => ({ id: agentId, workspaceId: "ws-1", status: "running" }),
+          send: async () => {},
+          restore: async () => true,
+          control: async (agentId, workspaceId, action) => {
+            interruptedCalls.push({ agentId, workspaceId, action });
+          },
+          watch: async (agentId) => {
+            watchedResolvers.get(agentId)?.();
+            return () => {};
+          },
+        },
+        getProviderSnapshot: async () => ({
+          requestId: "req-1",
+          entries: [],
+          generatedAt: currentTime.toISOString(),
+        }),
+        refreshProviderSnapshot: async () => {},
+        listProjects: async () => [],
+        validateAgentConfiguration: async () => ({ valid: true }),
+      };
+
+      const fakeAuthority: ExecutionAuthority = {
+        materialize: async () => ({ env: {} }),
+        canResume: async () => true,
+        onExecutionTerminal: async (executionId) => {
+          releasedAuthorities.push(executionId);
+        },
+        recover: async () => {},
+        resourceCounts: () => ({ executionStates: 0, leases: 0, pendingMaterializations: 0 }),
+        stop: async () => {},
+      };
+
+      let currentTime = new Date("2026-10-01T15:00:00.000Z");
+      const daemonModule = createDaemonModule({
+        database: fx.database,
+        connectionForDaemon: (daemonId) =>
+          daemonId === fx.daemonId ? fakeDaemonConnection : undefined,
+        executionAuthority: fakeAuthority,
+        publicBaseUrl: "https://hub.test",
+        completionTokenSecret: "test-completion-secret",
+        providers: [
+          {
+            name: "manual",
+            eventNames: ["manual.run"],
+            match: async () => [],
+            onAgentExecutionFailed: async (_ctx, _out, reason) => {
+              failedNotifications.push(reason);
+              return null;
+            },
+          },
+        ],
+        test: {
+          deadlineClock: {
+            now: () => currentTime.getTime(),
+            schedule: () => () => {},
+          },
+        },
+      });
+
+      const { handler, v2Engine } = createDispatcherWithEngine({
+        database: fx.database,
+        entitlements: fx.entitlements,
+        executionAuthority: fakeAuthority,
+        dispatchableDaemonIds: () => [fx.daemonId],
+        now: () => currentTime,
+        dispatchLaunchMachineIntent: (intent) =>
+          daemonModule.lifecycle.handoffLaunchMachineIntent(intent),
+        onCancelExecution: async (execution) => {
+          await daemonModule.lifecycle.recoverWorkflowDeadlineExecutions([execution.id]);
+        },
+      });
+
+      // Launch Run 1 onto the live fake daemon.
+      const ev1 = await fx.database.persistManualEvent({
+        organizationId: fx.organizationId,
+        projectId: trigger.runtimeProjectId,
+        deliveryId: "live-cancel-1",
+        source: "manual.run",
+        payload: { trigger: "live-cancel-v2", pr_number: 55 },
+        receivedAt: currentTime,
+      });
+      assert.equal(ev1.status, "accepted");
+      await handler(ev1.event);
+      await v2Engine.processAvailable();
+      await agent1Started;
+
+      const [run1] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+        ev1.event.providerEventReceiptId,
+      );
+      const run1Steps = await fx.database.listWorkflowStepRunsForTriggerRun(run1!.id);
+      const run1ExecId = run1Steps[0]!.agentExecutionId!;
+      const run1Exec = await fx.database.findAgentExecutionById(run1ExecId);
+      assert.equal(run1Exec?.status, "running");
+      assert.equal(run1Exec?.daemonAgentId, "agent-1");
+
+      // Trigger Run 2 on the same subject -> cancel_previous interrupts the live daemon session!
+      currentTime = new Date("2026-10-01T15:01:00.000Z");
+      const ev2 = await fx.database.persistManualEvent({
+        organizationId: fx.organizationId,
+        projectId: trigger.runtimeProjectId,
+        deliveryId: "live-cancel-2",
+        source: "manual.run",
+        payload: { trigger: "live-cancel-v2", pr_number: 55 },
+        receivedAt: currentTime,
+      });
+      assert.equal(ev2.status, "accepted");
+      await handler(ev2.event);
+      await v2Engine.processAvailable();
+      await agent2Started;
+
+      // Live daemon received the interrupt command for agent-1!
+      assert.deepEqual(interruptedCalls, [
+        { agentId: "agent-1", workspaceId: "ws-1", action: "interrupt" },
+      ]);
+      // ExecutionAuthority was released EXACTLY ONCE (zero double-release)!
+      assert.deepEqual(releasedAuthorities, [run1ExecId]);
+
+      // Cancelled run does NOT trigger a "workflow_failed" reaction.
+      const cancelledRun1 = await fx.database.findTriggerRunById(run1!.id);
+      assert.ok(cancelledRun1?.outcome === "accepted");
+      assert.equal(cancelledRun1.status, "cancelled");
+      await daemonModule.lifecycle.notifyWorkflowRunTerminal(cancelledRun1);
+      assert.deepEqual(failedNotifications, []);
+      await daemonModule.lifecycle.stop();
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("makes v2 intake idempotent on replayed receipts without throwing 23505 or duplicating runs", async () => {
+    const fx = await createPGliteFixture();
+    try {
+      const cancelYaml = `version: 2
+name: replay-safe-v2
+on:
+  manual.run: {}
+subject:
+  key: "issue-\${{ event.issue_number }}"
+  on_conflict: cancel_previous
+initial: work
+states:
+  work:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "Work on \${{ subject.key }}"
+    on:
+      ok:
+        terminal: done
+`;
+      const { trigger } = await fx.triggerStore.save({ yaml: cancelYaml, userId: fx.userId });
+
+      const launched: LaunchMachineIntent[] = [];
+      const currentTime = new Date("2026-10-01T16:00:00.000Z");
+      const { handler, v2Engine } = createDispatcherWithEngine({
+        database: fx.database,
+        entitlements: fx.entitlements,
+        dispatchableDaemonIds: () => [fx.daemonId],
+        now: () => currentTime,
+        dispatchLaunchMachineIntent: async (intent) => {
+          launched.push(intent);
+          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
+            intent.workflowStepRunId!,
+          );
+          return { execution };
+        },
+      });
+
+      const persisted = await fx.database.persistManualEvent({
+        organizationId: fx.organizationId,
+        projectId: trigger.runtimeProjectId,
+        deliveryId: "replay-delivery-1",
+        source: "manual.run",
+        payload: { trigger: "replay-safe-v2", issue_number: 88 },
+        receivedAt: currentTime,
+      });
+      assert.equal(persisted.status, "accepted");
+
+      // First delivery creates and runs the workflow.
+      await handler(persisted.event);
+      await v2Engine.processAvailable();
+      assert.equal(launched.length, 1);
+
+      // Replaying the exact same receipt into the handler is a clean no-op (no 23505, no cancel).
+      await handler(persisted.event);
+      await v2Engine.processAvailable();
+      assert.equal(launched.length, 1);
+
+      const runs = await fx.database.findTriggerRunsByProviderEventReceiptId(
+        persisted.event.providerEventReceiptId,
+      );
+      assert.equal(runs.length, 1);
+      assert.equal(runs[0]?.outcome, "accepted");
+      assert.equal(runs[0]?.status, "running");
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("enforces CAS guards so a racing step completion cannot overwrite a cancelled v2 run back to running", async () => {
+    const fx = await createPGliteFixture();
+    try {
+      const cancelYaml = `version: 2
+name: cas-guard-v2
+on:
+  manual.run: {}
+subject:
+  key: "issue-\${{ event.issue_number }}"
+  on_conflict: cancel_previous
+initial: step_a
+states:
+  step_a:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "Step A"
+    on:
+      ok:
+        next: step_b
+  step_b:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "Step B"
+    on:
+      ok:
+        terminal: done
+`;
+      const { trigger } = await fx.triggerStore.save({ yaml: cancelYaml, userId: fx.userId });
+
+      let currentTime = new Date("2026-10-01T17:00:00.000Z");
+      const { handler, v2Engine } = createDispatcherWithEngine({
+        database: fx.database,
+        entitlements: fx.entitlements,
+        dispatchableDaemonIds: () => [fx.daemonId],
+        now: () => currentTime,
+        dispatchLaunchMachineIntent: async (intent) => {
+          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
+            intent.workflowStepRunId!,
+          );
+          return { execution };
+        },
+      });
+
+      const ev1 = await fx.database.persistManualEvent({
+        organizationId: fx.organizationId,
+        projectId: trigger.runtimeProjectId,
+        deliveryId: "cas-1",
+        source: "manual.run",
+        payload: { trigger: "cas-guard-v2", issue_number: 11 },
+        receivedAt: currentTime,
+      });
+      assert.equal(ev1.status, "accepted");
+      await handler(ev1.event);
+      await v2Engine.processAvailable();
+      const [run1] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+        ev1.event.providerEventReceiptId,
+      );
+      assert.ok(run1?.outcome === "accepted");
+      const [step1] = await fx.database.listWorkflowStepRunsForTriggerRun(run1.id);
+      assert.ok(step1 !== undefined);
+
+      // Supersede Run 1 with Run 2 (`cancel_previous`).
+      currentTime = new Date("2026-10-01T17:01:00.000Z");
+      const ev2 = await fx.database.persistManualEvent({
+        organizationId: fx.organizationId,
+        projectId: trigger.runtimeProjectId,
+        deliveryId: "cas-2",
+        source: "manual.run",
+        payload: { trigger: "cas-guard-v2", issue_number: 11 },
+        receivedAt: currentTime,
+      });
+      assert.equal(ev2.status, "accepted");
+      await handler(ev2.event);
+
+      // Simulate a racing worker calling completeStepAttempt and transitionRun on the now-cancelled Run 1.
+      const store = fx.database.workflowStore({
+        organizationId: fx.organizationId,
+        projectId: trigger.runtimeProjectId,
+        configurationRevisionId: run1.configurationRevisionId,
+      });
+      const afterComplete = await store.completeStepAttempt({
+        runId: run1.id,
+        attemptId: step1.id,
+        status: "completed",
+        outcome: "ok",
+        output: { outcome: "ok" },
+        now: currentTime,
+      });
+      assert.equal(afterComplete.status, "cancelled");
+
+      const afterTransition = await store.transitionRun({
+        runId: run1.id,
+        status: "running",
+        currentState: "step_b",
+        now: currentTime,
+      });
+      assert.equal(afterTransition.status, "cancelled");
+      assert.equal(afterTransition.currentState, "step_a");
+
+      // Step row itself remained cancelled (not overwritten to succeeded).
+      const finalStep1 = await fx.database.findWorkflowStepRunById(step1.id);
+      assert.equal(finalStep1?.status, "cancelled");
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("enforces whole-run deadlines on v2 runs, interrupts live executions, and dequeues queued successors", async () => {
+    const fx = await createPGliteFixture();
+    try {
+      const queueYaml = `version: 2
+name: deadline-dequeue-v2
+on:
+  manual.run: {}
+subject:
+  key: "issue-\${{ event.issue_number }}"
+  on_conflict: queue
+initial: work
+states:
+  work:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "Work on \${{ event.tag }}"
+    on:
+      ok:
+        terminal: done
+`;
+      const { trigger } = await fx.triggerStore.save({ yaml: queueYaml, userId: fx.userId });
+
+      const launched: LaunchMachineIntent[] = [];
+      const cancelledExecutions: string[] = [];
+      let currentTime = new Date("2026-10-01T18:00:00.000Z");
+      const { handler, v2Engine } = createDispatcherWithEngine({
+        database: fx.database,
+        entitlements: fx.entitlements,
+        dispatchableDaemonIds: () => [fx.daemonId],
+        now: () => currentTime,
+        onCancelExecution: async (exec) => {
+          cancelledExecutions.push(exec.id);
+        },
+        dispatchLaunchMachineIntent: async (intent) => {
+          launched.push(intent);
+          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
+            intent.workflowStepRunId!,
+          );
+          return { execution };
+        },
+      });
+
+      const enqueueTaggedRun = async (deliveryId: string, tag: string, receivedAt: Date) => {
+        const ev = await fx.database.persistManualEvent({
+          organizationId: fx.organizationId,
+          projectId: trigger.runtimeProjectId,
+          deliveryId,
+          source: "manual.run",
+          payload: { trigger: "deadline-dequeue-v2", issue_number: 303, tag },
+          receivedAt,
+        });
+        assert.equal(ev.status, "accepted");
+        await handler(ev.event);
+        const [run] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+          ev.event.providerEventReceiptId,
+        );
+        assert.ok(run?.outcome === "accepted");
+        return run;
+      };
+
+      // Accept Run 1 (running) and Run 2 (queued) on the same subject_key.
+      const run1 = await enqueueTaggedRun("dl-1", "first", currentTime);
+      const run2 = await enqueueTaggedRun(
+        "dl-2",
+        "second",
+        new Date(currentTime.getTime() + 1_000),
+      );
+      await v2Engine.processAvailable();
+      assert.equal(launched.length, 1);
+      assert.equal(launched[0]?.prompt, "Work on first");
+      assert.equal(run1.status, "running");
+      assert.equal(run2.status, "queued");
+      const [step1] = await fx.database.listWorkflowStepRunsForTriggerRun(run1.id);
+      const exec1Id = step1!.agentExecutionId!;
+
+      // Advance clock past Run 1's 24h deadline -> v2 deadline recovery cancels Run 1 through
+      // @getpaseo/workflows, interrupts Run 1's live execution, and automatically starts Run 2!
+      currentTime = new Date("2026-10-02T19:00:00.000Z");
+      await v2Engine.processAvailable();
+
+      const afterDeadlineRun1 = await fx.database.findTriggerRunById(run1.id);
+      assert.equal(afterDeadlineRun1?.status, "cancelled");
+      assert.equal(
+        afterDeadlineRun1?.outcome === "accepted" ? afterDeadlineRun1.failureReason : null,
+        "whole_run_timeout",
+      );
+      assert.deepEqual(cancelledExecutions, [exec1Id]);
+
+      // Queued successor Run 2 was automatically dequeued and launched!
+      const afterDeadlineRun2 = await fx.database.findTriggerRunById(run2.id);
+      assert.equal(afterDeadlineRun2?.status, "running");
+      assert.equal(launched.length, 2);
+      assert.equal(launched[1]?.prompt, "Work on second");
+
+      // Also verify late completion hitting whole-run deadline routes through v2-engine (never
+      // terminating outside the engine without dequeuing Run 3).
+      const run3 = await enqueueTaggedRun("dl-3", "third", currentTime);
+      assert.equal(run3.status, "queued");
+
+      const [step2] = await fx.database.listWorkflowStepRunsForTriggerRun(run2.id);
+      // Advance clock past Run 2's refreshed 24h deadline and send a late completion callback.
+      currentTime = new Date("2026-10-03T20:00:00.000Z");
+      await fx.database.completeWorkflowAgentExecution({
+        executionId: step2!.agentExecutionId!,
+        executionStatus: "succeeded",
+        stepStatus: "succeeded",
+        result: { output: { outcome: "ok" } },
+        stepOutput: { outcome: "ok" },
+        observedAt: currentTime,
+      });
+      // Run 2 was NOT terminated outside v2-engine; wakeup drives clean engine cancel + dequeue Run 3.
+      assert.equal((await fx.database.findTriggerRunById(run2.id))?.status, "running");
+
+      await v2Engine.processAvailable();
+      assert.equal((await fx.database.findTriggerRunById(run2.id))?.status, "cancelled");
+      assert.equal((await fx.database.findTriggerRunById(run3.id))?.status, "running");
+      assert.equal(launched.length, 3);
+      assert.equal(launched[2]?.prompt, "Work on third");
     } finally {
       await fx.close();
     }

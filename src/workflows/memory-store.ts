@@ -20,18 +20,23 @@ import type {
   WorkflowRunSnapshot,
   WorkflowRunStatus,
 } from "@getpaseo/workflows";
-import type {
-  AcceptedTriggerRunRecord,
-  TriggerRunRecord,
-  WorkflowStepRunRecord,
-  WorkflowWakeupRecord,
+import { durableExecutionId } from "../daemons/lifecycle.js";
+import {
+  isTerminalTriggerRunStatus,
+  type AcceptedTriggerRunRecord,
+  type TriggerRunRecord,
+  type WorkflowStepRunRecord,
+  type WorkflowWakeupRecord,
 } from "../db/types.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
-import { durableExecutionId, fallbackEventFromTriggerRun, inputContext } from "./step-context.js";
+import { inputContext } from "./step-context.js";
+
+const DEFAULT_RUN_DEADLINE_MS = 24 * 60 * 60_000;
 
 export interface MemoryWorkflowStoreBacking {
   readonly triggerRuns: Map<string, TriggerRunRecord>;
+  readonly triggerRunIdsByProviderEventReceipt?: Map<string, Map<string, Map<string, string>>>;
   readonly workflowStepRuns: Map<string, WorkflowStepRunRecord>;
   readonly workflowWakeups: Map<string, WorkflowWakeupRecord>;
   readonly workflowWaits?: Map<string, SuspendedWaitRecord>;
@@ -43,7 +48,6 @@ export interface MemoryWorkflowStoreBacking {
 
 interface StoredStateData {
   workflowId?: string;
-  lastCompletedAttemptId?: string;
   subjectData?: JsonObject;
   event?: ReturnType<typeof serializeEvent>;
   pausedFromStatus?: "running" | "waiting";
@@ -138,6 +142,16 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     const workflowId = input.workflowId;
     const now = input.now;
     const acceptanceScope = this.resolveAcceptanceScope();
+    if (this.scope.defaultReceiptId !== undefined) {
+      const existingByReceipt = this.findRunByReceipt(
+        this.scope.defaultReceiptId,
+        acceptanceScope.projectId,
+        workflowId,
+      );
+      if (existingByReceipt !== undefined) {
+        return { action: "ignored", existingRun: this.toSnapshot(existingByReceipt) };
+      }
+    }
     const existing = this.listAcceptedRuns().filter((run) => {
       if (run.projectId !== acceptanceScope.projectId) return false;
       const state = readStateData(run);
@@ -233,6 +247,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     const updated: AcceptedTriggerRunRecord = {
       ...next,
       status: "running",
+      deadlineAt: new Date(now.getTime() + DEFAULT_RUN_DEADLINE_MS),
       stateData: toHubJsonRecord(state),
     };
     this.backing.triggerRuns.set(next.id, updated);
@@ -241,6 +256,11 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
 
   async beginStepAttempt(input: BeginStepAttemptInput): Promise<StepAttemptRecord> {
     const run = this.requireAcceptedRun(input.runId);
+    if (run.status !== "running") {
+      throw new Error(
+        `cannot begin step attempt on run "${input.runId}" in status "${run.status}"`,
+      );
+    }
     const runSteps = this.listStepsForRun(input.runId);
     const existingActive = runSteps.find(
       (step) =>
@@ -322,6 +342,9 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     if (step === undefined || !this.runIdMatchesScope(step.triggerRunId)) {
       throw new Error(`step attempt not found: ${attemptId}`);
     }
+    if (step.status !== "running") {
+      return;
+    }
     this.backing.workflowStepRuns.set(attemptId, {
       ...step,
       status: "waiting",
@@ -336,9 +359,15 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
 
   async completeStepAttempt(input: CompleteStepAttemptInput): Promise<WorkflowRunSnapshot> {
     const run = this.requireAcceptedRun(input.runId);
+    if (isTerminalTriggerRunStatus(run.status)) {
+      return this.toSnapshot(run);
+    }
     const step = this.backing.workflowStepRuns.get(input.attemptId);
     if (step === undefined || step.triggerRunId !== input.runId) {
       throw new Error(`step attempt not found: ${input.attemptId}`);
+    }
+    if (step.status !== "running" && step.status !== "waiting") {
+      return this.toSnapshot(run);
     }
     const updated: WorkflowStepRunRecord = {
       ...step,
@@ -351,7 +380,6 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     this.backing.workflowStepRuns.set(step.id, updated);
     this.waitsByAttempt.delete(step.id);
     const state = readStateData(run);
-    state.lastCompletedAttemptId = input.attemptId;
     state.updatedAt = input.now.toISOString();
     const updatedRun: AcceptedTriggerRunRecord = {
       ...run,
@@ -363,6 +391,9 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
 
   async transitionRun(input: TransitionRunInput): Promise<WorkflowRunSnapshot> {
     const run = this.requireAcceptedRun(input.runId);
+    if (isTerminalTriggerRunStatus(run.status)) {
+      return this.toSnapshot(run);
+    }
     const state = readStateData(run);
     state.updatedAt = input.now.toISOString();
     if (input.pausedFromStatus === undefined) {
@@ -380,6 +411,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       state.terminalOutputs = structuredClone(input.terminalOutputs);
     }
     const terminal = isTerminalWorkflowStatus(input.status);
+    const notifyTerminal = terminal && input.status !== "cancelled";
     if (terminal) {
       this.backing.workflowWakeups.delete(input.runId);
       for (const [attemptId, wait] of this.waitsByAttempt.entries()) {
@@ -395,10 +427,12 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       failureReason: input.terminalReason ?? run.failureReason,
       stateData: toHubJsonRecord(state),
       completedAt: terminal ? (run.completedAt ?? input.now) : null,
-      terminalNotificationPendingAt: terminal
+      terminalNotificationPendingAt: notifyTerminal
         ? (run.terminalNotificationPendingAt ?? input.now)
         : run.terminalNotificationPendingAt,
-      terminalNotificationLeaseExpiresAt: terminal ? null : run.terminalNotificationLeaseExpiresAt,
+      terminalNotificationLeaseExpiresAt: notifyTerminal
+        ? null
+        : run.terminalNotificationLeaseExpiresAt,
     };
     this.backing.triggerRuns.set(run.id, updated);
     return this.toSnapshot(updated);
@@ -684,18 +718,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       ...(input.event === undefined ? {} : { event: serializeEvent(input.event) }),
       updatedAt: now.toISOString(),
     };
-    const defaultReceiptAlreadyUsed =
-      this.scope.defaultReceiptId !== undefined &&
-      Array.from(this.backing.triggerRuns.values()).some(
-        (existing) =>
-          existing.providerEventReceiptId === this.scope.defaultReceiptId &&
-          existing.projectId === scope.projectId &&
-          existing.configuredTriggerName === input.workflowId,
-      );
-    const providerEventReceiptId =
-      this.scope.defaultReceiptId !== undefined && !defaultReceiptAlreadyUsed
-        ? this.scope.defaultReceiptId
-        : (input.event?.id ?? randomUUID());
+    const providerEventReceiptId = this.scope.defaultReceiptId ?? input.event?.id ?? randomUUID();
     const run: AcceptedTriggerRunRecord = {
       conversation: this.scope.conversation ?? null,
       id: randomUUID(),
@@ -712,7 +735,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       values: {},
       triggerContext: this.scope.triggerContext ?? input.event?.payload ?? {},
       outputContext: this.scope.outputContext ?? {},
-      deadlineAt: new Date(now.getTime() + 24 * 60 * 60_000),
+      deadlineAt: new Date(now.getTime() + DEFAULT_RUN_DEADLINE_MS),
       deadlineKind: null,
       failureReason: null,
       reactionState: null,
@@ -730,7 +753,45 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       completedAt: null,
     };
     this.backing.triggerRuns.set(run.id, run);
+    this.indexReceiptRun(run);
     return run;
+  }
+
+  private findRunByReceipt(
+    receiptId: string,
+    projectId: string,
+    workflowId: string,
+  ): AcceptedTriggerRunRecord | undefined {
+    const indexedId = this.backing.triggerRunIdsByProviderEventReceipt
+      ?.get(receiptId)
+      ?.get(projectId)
+      ?.get(workflowId);
+    if (indexedId !== undefined) {
+      const candidate = this.backing.triggerRuns.get(indexedId);
+      if (candidate?.outcome === "accepted") return candidate;
+    }
+    for (const candidate of this.backing.triggerRuns.values()) {
+      if (
+        candidate.outcome === "accepted" &&
+        candidate.providerEventReceiptId === receiptId &&
+        candidate.projectId === projectId &&
+        candidate.configuredTriggerName === workflowId
+      ) {
+        return candidate;
+      }
+    }
+    return undefined;
+  }
+
+  private indexReceiptRun(run: AcceptedTriggerRunRecord): void {
+    const receiptIndex = this.backing.triggerRunIdsByProviderEventReceipt;
+    if (receiptIndex === undefined) return;
+    const projectRuns =
+      receiptIndex.get(run.providerEventReceiptId) ?? new Map<string, Map<string, string>>();
+    const triggerRuns = projectRuns.get(run.projectId) ?? new Map<string, string>();
+    triggerRuns.set(run.configuredTriggerName, run.id);
+    projectRuns.set(run.projectId, triggerRuns);
+    receiptIndex.set(run.providerEventReceiptId, projectRuns);
   }
 
   private cancelRunInternal(
@@ -764,8 +825,6 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       failureReason: reason,
       stateData: toHubJsonRecord(state),
       completedAt: now,
-      terminalNotificationPendingAt: run.terminalNotificationPendingAt ?? now,
-      terminalNotificationLeaseExpiresAt: null,
     };
     this.backing.triggerRuns.set(run.id, cancelled);
     return cancelled;
@@ -799,15 +858,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     const attempts = this.listStepsForRun(run.id)
       .filter((step) => step.status !== "pending")
       .map((step) => this.toStepAttemptRecord(step));
-    const event =
-      state.event !== undefined
-        ? deserializeEvent(state.event)
-        : fallbackEventFromTriggerRun({
-            receiptId: run.providerEventReceiptId,
-            triggerContext: run.triggerContext,
-            prompt: run.prompt,
-            createdAt: run.createdAt,
-          });
+    const event = state.event === undefined ? undefined : deserializeEvent(state.event);
     const status = mapRunStatusToWorkflow(run.status);
     const updatedAt =
       state.updatedAt !== undefined

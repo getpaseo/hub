@@ -248,7 +248,17 @@ export class DaemonDispatchLifecycle {
   }
 
   async notifyWorkflowRunTerminal(run: TriggerRunRecord): Promise<TriggerProviderReactionState> {
-    if (run.outcome !== "accepted" || run.status === "running") return null;
+    if (
+      run.outcome !== "accepted" ||
+      run.status === "running" ||
+      run.status === "queued" ||
+      run.status === "waiting" ||
+      run.status === "paused"
+    ) {
+      return null;
+    }
+    // Cancelled / superseded runs do not post failure reactions to the provider.
+    if (run.status === "cancelled") return run.reactionState;
     const provider = this.findProviderForTriggerContext(run.triggerContext);
     if (provider === undefined) return run.reactionState;
     if (run.status === "succeeded") {

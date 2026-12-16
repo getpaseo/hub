@@ -2,6 +2,7 @@ import {
   createWorkflowEngine,
   type AgentStepRequest,
   type IngestResult,
+  type JsonValue as WorkflowJsonValue,
   type NormalizedIntegrationEvent,
   type WorkflowEngine,
   type WorkflowIR,
@@ -17,6 +18,7 @@ import type {
   AgentExecutionRecord,
   Database,
   DurableProviderEvent,
+  OverdueV2WorkflowRun,
   WorkflowStepRunRecord,
   WorkflowWakeupRecord,
 } from "../db/types.js";
@@ -27,7 +29,7 @@ import { reportFailure } from "../failures/index.js";
 import { logger as defaultLogger } from "../logger.js";
 import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import type { TriggerDispatchOutcome } from "../triggers/index.js";
-import { HubAgentRunner } from "./hub-agent-runner.js";
+import { evaluateWorkflowIRString, HubAgentRunner } from "./hub-agent-runner.js";
 import { HubGateSink } from "./hub-gate-sink.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
@@ -36,6 +38,15 @@ import { isRecord, isRecoverablePreHandoffExecution, readFailureReason } from ".
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_WORKER_INTERVAL_MS = 250;
 const OFFLINE_DAEMON_RETRY_MS = 30_000;
+
+interface LocalDispatchOutcomes {
+  readonly deferred: Map<string, { request: AgentStepRequest; daemonId: string }>;
+  readonly errors: Map<string, unknown>;
+}
+
+function createLocalDispatchOutcomes(): LocalDispatchOutcomes {
+  return { deferred: new Map(), errors: new Map() };
+}
 
 export interface WorkflowV2EngineOptions {
   readonly database: Database | null;
@@ -58,8 +69,8 @@ export interface WorkflowV2EngineOptions {
 
 /**
  * Isolated durable coordinator for `version: 2` workflows (`workflow_version = 2`).
- * Drives `@getpaseo/workflows` strictly over `workflow_version = 2` runs, wakeups, and
- * suspended waits while leaving v1 `DurableWorkflowEngine` untouched.
+ * Ingress only accepts runs and enqueues wakeups; the single worker loop owns all
+ * step execution, completions, wait expirations, and deadline cancellations.
  */
 export class WorkflowV2Engine {
   private readonly leaseMs: number;
@@ -68,12 +79,6 @@ export class WorkflowV2Engine {
   private readonly logger: Pick<Logger, "info" | "warn" | "error">;
   private readonly integrations: readonly WorkflowIntegration[];
   private readonly gateSink: HubGateSink;
-  private readonly agentRunner: HubAgentRunner | undefined;
-  private readonly deferredDispatches = new Map<
-    string,
-    { request: AgentStepRequest; daemonId: string }
-  >();
-  private readonly dispatchErrors = new Map<string, unknown>();
   private worker: ReturnType<typeof setInterval> | undefined;
   private inFlight: Promise<void> | undefined;
   private stopped = false;
@@ -85,46 +90,6 @@ export class WorkflowV2Engine {
     this.logger = options.logger ?? defaultLogger;
     this.integrations = options.integrations ?? [];
     this.gateSink = new HubGateSink({ logger: this.logger });
-    this.agentRunner =
-      options.database === null
-        ? undefined
-        : new HubAgentRunner({
-            database: options.database,
-            entitlements: options.entitlements,
-            ...(options.executionAuthority === undefined
-              ? {}
-              : { executionAuthority: options.executionAuthority }),
-            ...(options.dispatchLaunchMachineIntent === undefined
-              ? {}
-              : { dispatchLaunchMachineIntent: options.dispatchLaunchMachineIntent }),
-            ...(options.dispatchableDaemonIds === undefined
-              ? {}
-              : { dispatchableDaemonIds: options.dispatchableDaemonIds }),
-            ...(options.validateLaunchMachineIntent === undefined
-              ? {}
-              : { validateLaunchMachineIntent: options.validateLaunchMachineIntent }),
-            ...(options.onCancelExecution === undefined
-              ? {}
-              : { onCancelExecution: options.onCancelExecution }),
-            ...(options.onReleaseAuthority === undefined
-              ? {}
-              : { onReleaseAuthority: options.onReleaseAuthority }),
-            onDispatchDeferred: (request, daemonId) => {
-              this.deferredDispatches.set(request.runId, { request, daemonId });
-            },
-            onDispatchError: (request, error) => {
-              this.dispatchErrors.set(request.runId, error);
-            },
-            ...(options.onWorkflowRunStarted === undefined
-              ? {}
-              : {
-                  onRunStarted: async (run) => {
-                    await options.onWorkflowRunStarted?.(run);
-                  },
-                }),
-            now: this.now,
-            logger: this.logger,
-          });
   }
 
   start(): void {
@@ -149,60 +114,26 @@ export class WorkflowV2Engine {
 
   /**
    * Routes a `DurableProviderEvent` targeting a `workflow_v2` revision exclusively through
-   * `@getpaseo/workflows`. Never delegates to v1 and never drops receipts handled by v2.
+   * the v2 intake boundary. Ingress only accepts the run and inserts a wakeup; step execution
+   * is serialized exclusively through the background worker loop.
    */
   async handleTriggerEvent(
     event: DurableProviderEvent,
     workflowIr: WorkflowIR,
   ): Promise<TriggerDispatchOutcome> {
     const database = this.options.database;
-    if (database === null || this.agentRunner === undefined) {
+    if (database === null) {
       throw new DatabaseUnavailableError();
     }
 
-    const normalized = await this.normalizeProviderEvent(event);
+    const normalized = await this.normalizeProviderEvent(database, event);
     const binding = workflowIr.enabled ? workflowIr.on[event.source] : undefined;
 
     if (event.source === "manual.run") {
-      const payload = isRecord(event.payload) ? event.payload : {};
-      const requestedTrigger =
-        typeof payload["trigger"] === "string" ? payload["trigger"] : undefined;
-      if (
-        binding === undefined ||
-        (requestedTrigger !== undefined && requestedTrigger !== workflowIr.id)
-      ) {
-        await database.markProviderEventDropped(
-          event.providerEventReceiptId,
-          "no_trigger_for_source",
-        );
-        return { providerEventReceiptId: event.providerEventReceiptId };
-      }
-
-      const rawInputs = isRecord(payload["input"]) ? toWorkflowJsonObject(payload["input"]) : {};
-      const scopedStore = database.workflowStore({
-        organizationId: event.organizationId,
-        projectId: event.projectId,
-        configurationRevisionId: event.configurationRevisionId,
-        defaultReceiptId: event.providerEventReceiptId,
-        triggerContext: {
-          provider: "manual",
-          deliveryId: event.deliveryId,
-          event: payload,
-        },
-        outputContext: { provider: "manual" },
-      });
-      const scopedEngine = this.createScopedEngine(scopedStore, [workflowIr]);
-      const run = await scopedEngine.start({
-        workflowId: workflowIr.id,
-        inputs: rawInputs,
-        event: normalized,
-      });
-      await this.settleAfterEngineAdvance(run.id, scopedStore, workflowIr);
-      return { providerEventReceiptId: event.providerEventReceiptId };
+      return this.acceptManualTriggerEvent(database, event, normalized, workflowIr, binding);
     }
 
     if (binding === undefined) {
-      // Allow waiting v2 integration steps (e.g. PR 2 webhook signals) to consume the event.
       const signalResult = await this.ingestSignal(normalized, {
         organizationId: event.organizationId,
         projectId: event.projectId,
@@ -222,30 +153,26 @@ export class WorkflowV2Engine {
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
+    const provider = event.source.split(".", 1)[0] ?? "manual";
     const scopedStore = database.workflowStore({
       organizationId: event.organizationId,
       projectId: event.projectId,
       configurationRevisionId: event.configurationRevisionId,
       defaultReceiptId: event.providerEventReceiptId,
       triggerContext: {
-        provider: event.source.split(".", 1)[0] ?? "manual",
+        provider,
         deliveryId: event.deliveryId,
         connectionId: event.connectionId,
         resourceId: event.resourceId,
         event: event.payload,
       },
       outputContext: {
-        provider: event.source.split(".", 1)[0] ?? "manual",
+        provider,
         connectionId: event.connectionId,
         resourceId: event.resourceId,
       },
     });
-    const scopedEngine = this.createScopedEngine(scopedStore, [workflowIr]);
-    const run = await scopedEngine.start({
-      workflowId: workflowIr.id,
-      event: normalized,
-    });
-    await this.settleAfterEngineAdvance(run.id, scopedStore, workflowIr);
+    await this.acceptAndEnqueueRun(database, scopedStore, workflowIr, normalized, {});
     return { providerEventReceiptId: event.providerEventReceiptId };
   }
 
@@ -258,7 +185,7 @@ export class WorkflowV2Engine {
     scope: HubWorkflowStoreScope = {},
   ): Promise<IngestResult> {
     const database = this.options.database;
-    if (database === null || this.agentRunner === undefined || this.integrations.length === 0) {
+    if (database === null || this.integrations.length === 0) {
       return { matchedRuns: [], resumedRuns: [] };
     }
 
@@ -268,45 +195,140 @@ export class WorkflowV2Engine {
       return { matchedRuns: [], resumedRuns: [] };
     }
 
-    const grouped = await this.groupRunsByScope(waits.map((wait) => wait.runId));
+    const grouped = await this.groupRunsByScope(
+      database,
+      waits.map((wait) => wait.runId),
+    );
     const resumedRuns: WorkflowRunSnapshot[] = [];
     for (const group of grouped.values()) {
+      const outcomes = createLocalDispatchOutcomes();
+      const runner = this.createAgentRunner(database, outcomes);
       const scopedStore = database.workflowStore(group.scope);
       // Disable trigger-start matching on signal delivery so `ingest` only resumes waiting runs.
       const signalWorkflows: WorkflowIR[] = [];
       for (const wf of group.workflows.values()) {
         signalWorkflows.push({ ...wf, enabled: false });
       }
-      const scopedEngine = this.createScopedEngine(scopedStore, signalWorkflows);
+      const scopedEngine = this.createScopedEngine(scopedStore, signalWorkflows, runner);
       const result = await scopedEngine.ingest(event);
-      for (const resumed of result.resumedRuns) {
-        const wf = group.workflows.get(resumed.workflowId);
-        if (wf !== undefined) {
-          await this.settleAfterEngineAdvance(resumed.id, scopedStore, wf);
-        }
-        resumedRuns.push(resumed);
-      }
+      await this.settleLocalOutcomes(database, outcomes);
+      resumedRuns.push(...result.resumedRuns);
     }
     return { matchedRuns: [], resumedRuns };
   }
 
   async processAvailable(): Promise<void> {
-    if (this.options.database === null || this.agentRunner === undefined || this.stopped) return;
+    const database = this.options.database;
+    if (database === null || this.stopped) return;
     if (this.inFlight !== undefined) {
       await this.inFlight;
       return;
     }
-    const work = this.runCycle().finally(() => {
+    const work = this.runCycle(database).finally(() => {
       this.inFlight = undefined;
     });
     this.inFlight = work;
     await work;
   }
 
-  private async runCycle(): Promise<void> {
-    const database = this.options.database;
-    if (database === null || this.agentRunner === undefined) return;
+  private async acceptManualTriggerEvent(
+    database: Database,
+    event: DurableProviderEvent,
+    normalized: NormalizedIntegrationEvent,
+    workflowIr: WorkflowIR,
+    binding: WorkflowIR["on"][string] | undefined,
+  ): Promise<TriggerDispatchOutcome> {
+    const payload = isRecord(event.payload) ? event.payload : {};
+    const requestedTrigger =
+      typeof payload["trigger"] === "string" ? payload["trigger"] : undefined;
+    if (
+      binding === undefined ||
+      (requestedTrigger !== undefined && requestedTrigger !== workflowIr.id)
+    ) {
+      await database.markProviderEventDropped(
+        event.providerEventReceiptId,
+        "no_trigger_for_source",
+      );
+      return { providerEventReceiptId: event.providerEventReceiptId };
+    }
 
+    const rawInputs = isRecord(payload["input"]) ? toWorkflowJsonObject(payload["input"]) : {};
+    const scopedStore = database.workflowStore({
+      organizationId: event.organizationId,
+      projectId: event.projectId,
+      configurationRevisionId: event.configurationRevisionId,
+      defaultReceiptId: event.providerEventReceiptId,
+      triggerContext: {
+        provider: "manual",
+        deliveryId: event.deliveryId,
+        event: payload,
+      },
+      outputContext: { provider: "manual" },
+    });
+    await this.acceptAndEnqueueRun(database, scopedStore, workflowIr, normalized, rawInputs);
+    return { providerEventReceiptId: event.providerEventReceiptId };
+  }
+
+  private async acceptAndEnqueueRun(
+    database: Database,
+    scopedStore: HubWorkflowStoreContract,
+    workflowIr: WorkflowIR,
+    event: NormalizedIntegrationEvent,
+    providedInputs: Readonly<Record<string, WorkflowJsonValue>>,
+  ): Promise<void> {
+    const inputs = resolveInputsWithDefaults(workflowIr, providedInputs);
+    const subjectData = event.subject?.data ?? {};
+    const subjectKey = resolveSubjectKey(workflowIr, event, inputs, subjectData);
+    const now = this.now();
+    const accepted = await scopedStore.acceptRun({
+      workflowId: workflowIr.id,
+      initialState: workflowIr.initial,
+      ...(subjectKey === undefined ? {} : { subjectKey }),
+      subjectData,
+      ...(workflowIr.subject?.onConflict === undefined
+        ? {}
+        : { onConflict: workflowIr.subject.onConflict }),
+      inputs,
+      event,
+      now,
+    });
+
+    if (accepted.action === "ignored" || accepted.action === "queued") {
+      return;
+    }
+    if (accepted.action === "signal") {
+      const existing = await database.findTriggerRunById(accepted.existingRun.id);
+      await this.ingestSignal(
+        event,
+        existing === undefined ? {} : { organizationId: existing.organizationId },
+      );
+      return;
+    }
+    if (accepted.action === "replaced") {
+      await this.cleanupSupersededRun(database, accepted.cancelledRun, scopedStore);
+    }
+    await database.wakeWorkflowRun(accepted.run.id, now);
+  }
+
+  private async cleanupSupersededRun(
+    database: Database,
+    cancelledRun: WorkflowRunSnapshot,
+    scopedStore: HubWorkflowStoreContract,
+  ): Promise<void> {
+    const runner = this.createAgentRunner(database, createLocalDispatchOutcomes());
+    for (const attempt of cancelledRun.attempts) {
+      if (attempt.status === "running") {
+        await runner.cancel(attempt.executionId, "superseded_by_new_run");
+      }
+      if (attempt.activeLeases.length > 0) {
+        await scopedStore.setAttemptLeases(attempt.id, []);
+      }
+    }
+    await scopedStore.cancelRunGates(cancelledRun.id);
+  }
+
+  private async runCycle(database: Database): Promise<void> {
+    await this.recoverExpiredDeadlines(database);
     await database.recoverV2WorkflowWakeups(this.now());
 
     while (!this.stopped) {
@@ -317,19 +339,80 @@ export class WorkflowV2Engine {
       );
       if (wakeup === undefined) break;
       try {
-        await this.processWakeup(wakeup);
+        await this.processWakeup(database, wakeup);
       } catch (error) {
         this.report(error, "workflow_v2.wakeup.process", { triggerRunId: wakeup.triggerRunId });
       }
     }
 
-    await this.tickExpiredWaits();
+    await this.tickExpiredWaits(database);
   }
 
-  private async processWakeup(wakeup: WorkflowWakeupRecord): Promise<void> {
-    const database = this.options.database;
-    if (database === null || this.agentRunner === undefined) return;
+  private async recoverExpiredDeadlines(database: Database): Promise<void> {
+    const overdue = await database.findOverdueV2WorkflowRuns(this.now());
+    for (const entry of overdue) {
+      try {
+        await this.handleOverdueV2Run(database, entry);
+      } catch (error) {
+        this.report(error, "workflow_v2.deadline.recover", {
+          triggerRunId: entry.triggerRunId,
+          kind: entry.kind,
+        });
+      }
+    }
+  }
 
+  private async handleOverdueV2Run(database: Database, entry: OverdueV2WorkflowRun): Promise<void> {
+    const run = await database.findTriggerRunById(entry.triggerRunId);
+    if (run === undefined || run.outcome !== "accepted" || run.workflowVersion !== 2) {
+      return;
+    }
+    const revision = await database.findProjectConfigurationRevision(
+      run.projectId,
+      run.configurationRevisionId,
+    );
+    const workflowIr = revision?.workflowIr ?? null;
+    if (workflowIr === null) return;
+
+    const scopedStore = database.workflowStore({
+      organizationId: run.organizationId,
+      projectId: run.projectId,
+      configurationRevisionId: run.configurationRevisionId,
+    });
+    const outcomes = createLocalDispatchOutcomes();
+    const runner = this.createAgentRunner(database, outcomes);
+    const scopedEngine = this.createScopedEngine(scopedStore, [workflowIr], runner);
+
+    if (entry.kind === "whole_run") {
+      await scopedEngine.cancel(run.id, "whole_run_timeout");
+      await this.settleLocalOutcomes(database, outcomes);
+      return;
+    }
+
+    if (entry.stepExecutionId !== undefined && entry.stepDeadlineKind !== undefined) {
+      const reason =
+        entry.stepDeadlineKind === "step_idle" ? "step_idle_timeout" : "step_hard_timeout";
+      await runner.cancel(entry.stepExecutionId, reason);
+      const steps = await database.listWorkflowStepRunsForTriggerRun(run.id);
+      const step = steps.find(
+        (candidate) =>
+          candidate.status === "running" &&
+          (candidate.agentExecutionId === entry.stepExecutionId ||
+            candidate.executionId === entry.stepExecutionId),
+      );
+      if (step !== undefined) {
+        const executionIdForEngine = step.executionId ?? entry.stepExecutionId;
+        await scopedEngine.completeAgentStep({
+          runId: run.id,
+          executionId: executionIdForEngine,
+          error: reason,
+        });
+      }
+      await this.settleLocalOutcomes(database, outcomes);
+    }
+  }
+
+  private async processWakeup(database: Database, wakeup: WorkflowWakeupRecord): Promise<void> {
     const run = await database.findTriggerRunById(wakeup.triggerRunId);
     if (
       run === undefined ||
@@ -360,71 +443,96 @@ export class WorkflowV2Engine {
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
     });
+    const outcomes = createLocalDispatchOutcomes();
+    const runner = this.createAgentRunner(database, outcomes);
+
+    if (run.deadlineAt.getTime() <= this.now().getTime()) {
+      const scopedEngine = this.createScopedEngine(scopedStore, [workflowIr], runner);
+      await scopedEngine.cancel(run.id, "whole_run_timeout");
+      await this.settleLocalOutcomes(database, outcomes);
+      await database.deleteWorkflowWakeup(run.id);
+      return;
+    }
 
     const steps = await database.listWorkflowStepRunsForTriggerRun(run.id);
-    this.deferredDispatches.delete(run.id);
-    this.dispatchErrors.delete(run.id);
-
-    const reconciled = await this.reconcileSteps(
+    const reconciled = await this.reconcileRunningSteps(
+      database,
       run,
       steps,
       workflowIr,
       scopedStore,
+      runner,
+      outcomes,
       wakeup.leasedBeforeClaim,
     );
-    const hookState = await this.settleWakeupHooks(run.id, wakeup, workflowIr, scopedStore);
+    const hookState = await this.settleWakeupOutcomes(database, run.id, wakeup, outcomes);
     if (hookState !== "ok") {
       return;
     }
-
     if (reconciled) {
       await database.deleteWorkflowWakeup(run.id);
       return;
     }
 
-    // No active or newly-finished step to reconcile: advance the running state directly.
-    const advanceStore = wrapRunAsPausedForAdvance(scopedStore, run.id);
-    const advanceEngine = this.createScopedEngine(advanceStore, [workflowIr]);
-    await advanceEngine.resume(run.id);
-
-    const advanceHookState = await this.settleWakeupHooks(run.id, wakeup, workflowIr, scopedStore);
-    if (advanceHookState !== "ok") {
+    // No active running attempt: advance the accepted running run natively via @getpaseo/workflows.
+    await this.advanceAcceptedRun(run.id, workflowIr, scopedStore, runner);
+    const advanceState = await this.settleWakeupOutcomes(database, run.id, wakeup, outcomes);
+    if (advanceState !== "ok") {
       return;
     }
     await database.deleteWorkflowWakeup(run.id);
   }
 
-  private async reconcileSteps(
+  private async reconcileRunningSteps(
+    database: Database,
     run: AcceptedTriggerRunRecord,
     steps: readonly WorkflowStepRunRecord[],
     workflowIr: WorkflowIR,
     scopedStore: HubWorkflowStoreContract,
+    runner: HubAgentRunner,
+    outcomes: LocalDispatchOutcomes,
     leasedBeforeClaim: boolean,
   ): Promise<boolean> {
     for (const step of steps) {
-      if (step.status !== "running" || step.agentExecutionId === null) continue;
+      if (step.status !== "running") continue;
+      if (step.agentExecutionId === null) {
+        // Recover an unstarted step attempt left behind by a worker crash before execution creation.
+        const incrementLoop = workflowIr.states[step.stepId] !== undefined;
+        await scopedStore.revertUnstartedAttempt(
+          run.id,
+          step.id,
+          incrementLoop ? step.stepId : undefined,
+        );
+        return false;
+      }
       const handled = await this.reconcileRunningStep(
+        database,
         run,
         step,
         step.agentExecutionId,
         workflowIr,
         scopedStore,
+        runner,
+        outcomes,
         leasedBeforeClaim,
       );
       if (handled) return true;
     }
-    return this.reconcileFinishedLatestStep(run, steps, workflowIr, scopedStore);
+    return false;
   }
 
   private async reconcileRunningStep(
+    database: Database,
     run: AcceptedTriggerRunRecord,
     step: WorkflowStepRunRecord,
     agentExecutionId: string,
     workflowIr: WorkflowIR,
     scopedStore: HubWorkflowStoreContract,
+    runner: HubAgentRunner,
+    outcomes: LocalDispatchOutcomes,
     leasedBeforeClaim: boolean,
   ): Promise<boolean> {
-    const execution = await this.options.database!.findAgentExecutionById(agentExecutionId);
+    const execution = await database.findAgentExecutionById(agentExecutionId);
     if (execution === undefined) return false;
     const executionIdForEngine = step.executionId ?? execution.id;
 
@@ -436,12 +544,20 @@ export class WorkflowV2Engine {
         executionIdForEngine,
         workflowIr,
         scopedStore,
-        false,
+        runner,
       );
       return true;
     }
     if (leasedBeforeClaim && isRecoverablePreHandoffExecution(execution)) {
-      await this.replayPreHandoffStep(run, step, executionIdForEngine, workflowIr, scopedStore);
+      await this.replayPreHandoffStep(
+        run,
+        step,
+        executionIdForEngine,
+        workflowIr,
+        scopedStore,
+        runner,
+        outcomes,
+      );
       return true;
     }
     // Execution is actively spawning or running on a daemon — nothing to advance yet.
@@ -454,8 +570,10 @@ export class WorkflowV2Engine {
     executionIdForEngine: string,
     workflowIr: WorkflowIR,
     scopedStore: HubWorkflowStoreContract,
+    runner: HubAgentRunner,
+    outcomes: LocalDispatchOutcomes,
   ): Promise<void> {
-    const res = await this.agentRunner!.start({
+    const res = await runner.start({
       runId: run.id,
       workflowId: workflowIr.id,
       stepId: step.stepId,
@@ -464,10 +582,10 @@ export class WorkflowV2Engine {
       prompt: "",
       env: {},
     });
-    if (this.dispatchErrors.has(run.id) || this.deferredDispatches.has(run.id)) {
+    if (outcomes.errors.has(run.id) || outcomes.deferred.has(run.id)) {
       return;
     }
-    const scopedEngine = this.createScopedEngine(scopedStore, [workflowIr]);
+    const scopedEngine = this.createScopedEngine(scopedStore, [workflowIr], runner);
     if (res.status === "completed") {
       await scopedEngine.completeAgentStep({
         runId: run.id,
@@ -484,80 +602,33 @@ export class WorkflowV2Engine {
     }
   }
 
-  private async reconcileFinishedLatestStep(
-    run: AcceptedTriggerRunRecord,
-    steps: readonly WorkflowStepRunRecord[],
-    workflowIr: WorkflowIR,
-    scopedStore: HubWorkflowStoreContract,
-  ): Promise<boolean> {
-    const latestAttempt = steps[steps.length - 1];
-    if (
-      latestAttempt === undefined ||
-      (latestAttempt.status !== "succeeded" &&
-        latestAttempt.status !== "failed" &&
-        latestAttempt.status !== "timed_out")
-    ) {
-      return false;
-    }
-    if (readLastCompletedAttemptId(run.stateData) === latestAttempt.id) {
-      return false;
-    }
-
-    const execution =
-      latestAttempt.agentExecutionId === null
-        ? undefined
-        : await this.options.database!.findAgentExecutionById(latestAttempt.agentExecutionId);
-    const executionIdForEngine = latestAttempt.executionId ?? execution?.id ?? latestAttempt.id;
-    await this.completeStepThroughEngine(
-      run,
-      latestAttempt,
-      execution,
-      executionIdForEngine,
-      workflowIr,
-      scopedStore,
-      true,
-    );
-    return true;
-  }
-
   private async completeStepThroughEngine(
     run: AcceptedTriggerRunRecord,
     step: WorkflowStepRunRecord,
-    execution: AgentExecutionRecord | undefined,
+    execution: AgentExecutionRecord,
     executionIdForEngine: string,
     workflowIr: WorkflowIR,
     scopedStore: HubWorkflowStoreContract,
-    alreadyFinishedInDb: boolean,
+    runner: HubAgentRunner,
   ): Promise<void> {
     if (step.executionId !== executionIdForEngine) {
       await scopedStore.setAttemptExecutionId(step.id, executionIdForEngine);
     }
 
-    // Always release ExecutionAuthority leases on step completion or failure.
-    const authorityExecutionId = execution?.id ?? step.agentExecutionId ?? executionIdForEngine;
-    await this.agentRunner!.releaseExecutionAuthority(authorityExecutionId);
+    // Only release ExecutionAuthority directly when no DaemonDispatchLifecycle owns session-aware release.
+    if (this.options.onCancelExecution === undefined) {
+      await runner.releaseExecutionAuthority(execution.id);
+    }
 
-    const storeForEngine = alreadyFinishedInDb
-      ? wrapAttemptAsRunningForComplete(scopedStore, step.id)
-      : scopedStore;
-    const scopedEngine = this.createScopedEngine(storeForEngine, [workflowIr]);
-
-    const succeeded = alreadyFinishedInDb
-      ? step.status === "succeeded"
-      : execution?.status === "succeeded";
-
-    if (succeeded) {
+    const scopedEngine = this.createScopedEngine(scopedStore, [workflowIr], runner);
+    if (execution.status === "succeeded") {
       const outcome =
         step.outcome ??
-        (execution !== undefined
-          ? readExecutionOutcome(execution.result)
-          : readExecutionOutcome({ output: step.output }));
-      let output: Record<string, JsonValue> | undefined;
-      if (isRecord(step.output)) {
-        output = toHubJsonRecord(step.output);
-      } else if (execution !== undefined) {
-        output = readExecutionOutput(execution.result);
-      }
+        readExecutionOutcome(execution.result) ??
+        readExecutionOutcome({ output: step.output });
+      const output = isRecord(step.output)
+        ? toHubJsonRecord(step.output)
+        : readExecutionOutput(execution.result);
       await scopedEngine.completeAgentStep({
         runId: run.id,
         executionId: executionIdForEngine,
@@ -568,9 +639,7 @@ export class WorkflowV2Engine {
     }
 
     const error =
-      step.failureReason ??
-      (execution !== undefined ? readFailureReason(execution.result) : undefined) ??
-      (step.status === "timed_out" ? "step_timed_out" : "agent_execution_failed");
+      step.failureReason ?? readFailureReason(execution.result) ?? "agent_execution_failed";
     await scopedEngine.completeAgentStep({
       runId: run.id,
       executionId: executionIdForEngine,
@@ -578,128 +647,158 @@ export class WorkflowV2Engine {
     });
   }
 
-  private async tickExpiredWaits(): Promise<void> {
-    const database = this.options.database;
-    if (database === null || this.agentRunner === undefined) return;
+  /**
+   * Advances an already-accepted `"running"` run through `@getpaseo/workflows` without faking
+   * `loadRun` state: `start()` calls `acceptRun` once to obtain the existing snapshot and then
+   * drives `advanceRun(runId)` natively against real DB state.
+   */
+  private async advanceAcceptedRun(
+    runId: string,
+    workflowIr: WorkflowIR,
+    scopedStore: HubWorkflowStoreContract,
+    runner: HubAgentRunner,
+  ): Promise<void> {
+    const existing = await scopedStore.loadRun(runId);
+    if (existing === undefined || existing.status !== "running") return;
+    let handedOff = false;
+    const startStore: WorkflowStore = {
+      acceptRun: async (input) => {
+        if (!handedOff && input.workflowId === existing.workflowId) {
+          handedOff = true;
+          return { action: "started", run: existing };
+        }
+        return scopedStore.acceptRun(input);
+      },
+      loadRun: (id) => scopedStore.loadRun(id),
+      listRuns: (filter) => scopedStore.listRuns(filter),
+      dequeueNextRun: (wfId, subj, at) => scopedStore.dequeueNextRun(wfId, subj, at),
+      beginStepAttempt: (input) => scopedStore.beginStepAttempt(input),
+      setAttemptLeases: (id, leases) => scopedStore.setAttemptLeases(id, leases),
+      setAttemptExecutionId: (id, execId) => scopedStore.setAttemptExecutionId(id, execId),
+      suspendStepAttempt: (id, wait) => scopedStore.suspendStepAttempt(id, wait),
+      completeStepAttempt: (input) => scopedStore.completeStepAttempt(input),
+      transitionRun: (input) => scopedStore.transitionRun(input),
+      listSuspendedWaits: (kind, opts) => scopedStore.listSuspendedWaits(kind, opts),
+      findExpiredWaits: (at) => scopedStore.findExpiredWaits(at),
+      publishWorkflowOutput: (input) => scopedStore.publishWorkflowOutput(input),
+      findWorkflowOutput: (wfId, key) => scopedStore.findWorkflowOutput(wfId, key),
+      openGate: (input) => scopedStore.openGate(input),
+      getGate: (gateId) => scopedStore.getGate(gateId),
+      listOpenGates: (filter) => scopedStore.listOpenGates(filter),
+      resolveGate: (gateId, resolution) => scopedStore.resolveGate(gateId, resolution),
+      expireGate: (gateId) => scopedStore.expireGate(gateId),
+      cancelRunGates: (id) => scopedStore.cancelRunGates(id),
+    };
+    const scopedEngine = this.createScopedEngine(startStore, [workflowIr], runner);
+    await scopedEngine.start({
+      workflowId: workflowIr.id,
+      inputs: existing.inputs,
+      ...(existing.event === undefined ? {} : { event: existing.event }),
+      ...(existing.subjectKey === undefined ? {} : { subjectKey: existing.subjectKey }),
+      subjectData: existing.subjectData,
+    });
+  }
+
+  private async tickExpiredWaits(database: Database): Promise<void> {
     const due = await database.workflows.findExpiredWaits(this.now());
     if (due.length === 0) return;
 
-    const grouped = await this.groupRunsByScope(due.map((entry) => entry.runId));
+    const grouped = await this.groupRunsByScope(
+      database,
+      due.map((entry) => entry.runId),
+    );
     for (const group of grouped.values()) {
+      const outcomes = createLocalDispatchOutcomes();
+      const runner = this.createAgentRunner(database, outcomes);
       const scopedStore = database.workflowStore(group.scope);
       const scopedEngine = this.createScopedEngine(
         scopedStore,
         Array.from(group.workflows.values()),
+        runner,
       );
-      const result = await scopedEngine.tick();
-      for (const woken of result.wokenRuns) {
-        const workflowIr = group.workflows.get(woken.workflowId);
-        if (workflowIr !== undefined) {
-          await this.settleAfterEngineAdvance(woken.id, scopedStore, workflowIr);
-        }
-      }
+      await scopedEngine.tick();
+      await this.settleLocalOutcomes(database, outcomes);
     }
   }
 
-  private async settleWakeupHooks(
-    runId: string,
+  private async settleWakeupOutcomes(
+    database: Database,
+    primaryRunId: string,
     wakeup: WorkflowWakeupRecord,
-    workflowIr: WorkflowIR,
-    scopedStore: HubWorkflowStoreContract,
+    outcomes: LocalDispatchOutcomes,
   ): Promise<"ok" | "deferred" | "errored"> {
-    const database = this.options.database!;
-    // Also settle any secondary run (e.g. a queued run dequeued by `finalizeRunTerminal`).
-    await this.settleSecondaryRunHooks(runId, scopedStore, workflowIr);
+    const primaryError = outcomes.errors.get(primaryRunId);
+    outcomes.errors.delete(primaryRunId);
+    const primaryDeferred = outcomes.deferred.get(primaryRunId);
+    outcomes.deferred.delete(primaryRunId);
 
-    const dispatchError = this.dispatchErrors.get(runId);
-    if (dispatchError !== undefined) {
-      this.dispatchErrors.delete(runId);
-      this.report(dispatchError, "workflow_v2.wakeup.dispatch", { triggerRunId: runId });
-      await database.wakeWorkflowRun(runId, this.now());
+    // Settle any secondary run (e.g. a queued successor dequeued during finalizeRunTerminal)
+    // using that run's own persisted scope and workflow IR.
+    await this.settleLocalOutcomes(database, outcomes);
+
+    if (primaryError !== undefined) {
+      this.report(primaryError, "workflow_v2.wakeup.dispatch", { triggerRunId: primaryRunId });
+      await database.wakeWorkflowRun(primaryRunId, this.now());
       return "errored";
     }
-    const deferred = this.deferredDispatches.get(runId);
-    if (deferred !== undefined) {
-      this.deferredDispatches.delete(runId);
+    if (primaryDeferred !== undefined) {
       await this.revertUnstartedStepForDeferral(
-        runId,
-        deferred.request.stepId,
-        scopedStore,
-        workflowIr,
+        database,
+        primaryRunId,
+        primaryDeferred.request.stepId,
       );
       const now = this.now();
-      await database.deferWorkflowWakeupForDaemon(runId, wakeup.leaseExpiresAt!, {
-        daemonId: deferred.daemonId,
-        releasedAt: now,
-        retryAt: new Date(now.getTime() + OFFLINE_DAEMON_RETRY_MS),
-      });
+      if (wakeup.leaseExpiresAt !== null) {
+        await database.deferWorkflowWakeupForDaemon(primaryRunId, wakeup.leaseExpiresAt, {
+          daemonId: primaryDeferred.daemonId,
+          releasedAt: now,
+          retryAt: new Date(now.getTime() + OFFLINE_DAEMON_RETRY_MS),
+        });
+      } else {
+        await database.wakeWorkflowRun(
+          primaryRunId,
+          new Date(now.getTime() + OFFLINE_DAEMON_RETRY_MS),
+        );
+      }
       return "deferred";
     }
     return "ok";
   }
 
-  private async settleAfterEngineAdvance(
-    runId: string,
-    scopedStore: HubWorkflowStoreContract,
-    workflowIr: WorkflowIR,
+  private async settleLocalOutcomes(
+    database: Database,
+    outcomes: LocalDispatchOutcomes,
   ): Promise<void> {
-    const database = this.options.database!;
-    await this.settleSecondaryRunHooks(runId, scopedStore, workflowIr);
-
-    const dispatchError = this.dispatchErrors.get(runId);
-    if (dispatchError !== undefined) {
-      this.dispatchErrors.delete(runId);
-      this.report(dispatchError, "workflow_v2.advance.dispatch", { triggerRunId: runId });
+    for (const [runId, error] of Array.from(outcomes.errors.entries())) {
+      outcomes.errors.delete(runId);
+      this.report(error, "workflow_v2.advance.dispatch", { triggerRunId: runId });
       await database.wakeWorkflowRun(runId, this.now());
-      return;
     }
-    const deferred = this.deferredDispatches.get(runId);
-    if (deferred !== undefined) {
-      this.deferredDispatches.delete(runId);
-      await this.revertUnstartedStepForDeferral(
-        runId,
-        deferred.request.stepId,
-        scopedStore,
-        workflowIr,
-      );
+    for (const [runId, deferred] of Array.from(outcomes.deferred.entries())) {
+      outcomes.deferred.delete(runId);
+      await this.revertUnstartedStepForDeferral(database, runId, deferred.request.stepId);
       const now = this.now();
       await database.wakeWorkflowRun(runId, new Date(now.getTime() + OFFLINE_DAEMON_RETRY_MS));
     }
   }
 
-  private async settleSecondaryRunHooks(
-    primaryRunId: string,
-    scopedStore: HubWorkflowStoreContract,
-    workflowIr: WorkflowIR,
-  ): Promise<void> {
-    const database = this.options.database!;
-    for (const [otherRunId, error] of Array.from(this.dispatchErrors.entries())) {
-      if (otherRunId === primaryRunId) continue;
-      this.dispatchErrors.delete(otherRunId);
-      this.report(error, "workflow_v2.dequeued.dispatch", { triggerRunId: otherRunId });
-      await database.wakeWorkflowRun(otherRunId, this.now());
-    }
-    for (const [otherRunId, deferred] of Array.from(this.deferredDispatches.entries())) {
-      if (otherRunId === primaryRunId) continue;
-      this.deferredDispatches.delete(otherRunId);
-      await this.revertUnstartedStepForDeferral(
-        otherRunId,
-        deferred.request.stepId,
-        scopedStore,
-        workflowIr,
-      );
-      const now = this.now();
-      await database.wakeWorkflowRun(otherRunId, new Date(now.getTime() + OFFLINE_DAEMON_RETRY_MS));
-    }
-  }
-
   private async revertUnstartedStepForDeferral(
+    database: Database,
     runId: string,
     stepId: string,
-    scopedStore: HubWorkflowStoreContract,
-    workflowIr: WorkflowIR,
   ): Promise<void> {
-    const database = this.options.database!;
+    const run = await database.findTriggerRunById(runId);
+    if (run === undefined || run.outcome !== "accepted" || run.workflowVersion !== 2) return;
+    const revision = await database.findProjectConfigurationRevision(
+      run.projectId,
+      run.configurationRevisionId,
+    );
+    const workflowIr = revision?.workflowIr ?? null;
+    const scopedStore = database.workflowStore({
+      organizationId: run.organizationId,
+      projectId: run.projectId,
+      configurationRevisionId: run.configurationRevisionId,
+    });
     const currentSteps = await database.listWorkflowStepRunsForTriggerRun(runId);
     const unstarted = currentSteps.find(
       (candidate) =>
@@ -708,7 +807,7 @@ export class WorkflowV2Engine {
         candidate.agentExecutionId === null,
     );
     if (unstarted !== undefined) {
-      const incrementLoop = workflowIr.states[stepId] !== undefined;
+      const incrementLoop = workflowIr?.states[stepId] !== undefined;
       await scopedStore.revertUnstartedAttempt(
         runId,
         unstarted.id,
@@ -717,7 +816,10 @@ export class WorkflowV2Engine {
     }
   }
 
-  private async groupRunsByScope(runIds: readonly string[]): Promise<
+  private async groupRunsByScope(
+    database: Database,
+    runIds: readonly string[],
+  ): Promise<
     Map<
       string,
       {
@@ -726,7 +828,6 @@ export class WorkflowV2Engine {
       }
     >
   > {
-    const database = this.options.database!;
     const groups = new Map<
       string,
       {
@@ -760,13 +861,54 @@ export class WorkflowV2Engine {
     return groups;
   }
 
+  private createAgentRunner(database: Database, outcomes: LocalDispatchOutcomes): HubAgentRunner {
+    return new HubAgentRunner({
+      database,
+      entitlements: this.options.entitlements,
+      ...(this.options.executionAuthority === undefined
+        ? {}
+        : { executionAuthority: this.options.executionAuthority }),
+      ...(this.options.dispatchLaunchMachineIntent === undefined
+        ? {}
+        : { dispatchLaunchMachineIntent: this.options.dispatchLaunchMachineIntent }),
+      ...(this.options.dispatchableDaemonIds === undefined
+        ? {}
+        : { dispatchableDaemonIds: this.options.dispatchableDaemonIds }),
+      ...(this.options.validateLaunchMachineIntent === undefined
+        ? {}
+        : { validateLaunchMachineIntent: this.options.validateLaunchMachineIntent }),
+      ...(this.options.onCancelExecution === undefined
+        ? {}
+        : { onCancelExecution: this.options.onCancelExecution }),
+      ...(this.options.onReleaseAuthority === undefined
+        ? {}
+        : { onReleaseAuthority: this.options.onReleaseAuthority }),
+      onDispatchDeferred: (request, daemonId) => {
+        outcomes.deferred.set(request.runId, { request, daemonId });
+      },
+      onDispatchError: (request, error) => {
+        outcomes.errors.set(request.runId, error);
+      },
+      ...(this.options.onWorkflowRunStarted === undefined
+        ? {}
+        : {
+            onRunStarted: async (run) => {
+              await this.options.onWorkflowRunStarted?.(run);
+            },
+          }),
+      now: this.now,
+      logger: this.logger,
+    });
+  }
+
   private createScopedEngine(
     store: WorkflowStore,
     workflows: readonly WorkflowIR[],
+    runner: HubAgentRunner,
   ): WorkflowEngine {
     return createWorkflowEngine({
       store,
-      runner: this.agentRunner!,
+      runner,
       gates: this.gateSink,
       integrations: this.integrations,
       clock: { now: () => this.now() },
@@ -781,12 +923,13 @@ export class WorkflowV2Engine {
   }
 
   private async normalizeProviderEvent(
+    database: Database,
     event: DurableProviderEvent,
   ): Promise<NormalizedIntegrationEvent> {
     const rawPayload = toWorkflowJsonObject(event.payload);
     let connectionSlug: string | undefined;
-    if (event.connectionId !== null && this.options.database !== null) {
-      const usage = await this.options.database.organizationConnectionUsage(event.organizationId);
+    if (event.connectionId !== null) {
+      const usage = await database.organizationConnectionUsage(event.organizationId);
       const all = [...usage.github, ...usage.slack, ...usage.discord, ...usage.linear];
       connectionSlug = all.find((item) => item.id === event.connectionId)?.slug;
     }
@@ -810,12 +953,37 @@ export class WorkflowV2Engine {
   }
 }
 
-function readLastCompletedAttemptId(
-  stateData: Readonly<Record<string, unknown>>,
+function resolveInputsWithDefaults(
+  workflow: WorkflowIR,
+  provided: Readonly<Record<string, WorkflowJsonValue>>,
+): Record<string, WorkflowJsonValue> {
+  const resolved: Record<string, WorkflowJsonValue> = { ...provided };
+  if (workflow.inputs !== undefined) {
+    for (const [name, spec] of Object.entries(workflow.inputs)) {
+      if (resolved[name] === undefined && spec.default !== undefined) {
+        resolved[name] = spec.default;
+      }
+    }
+  }
+  return resolved;
+}
+
+function resolveSubjectKey(
+  workflow: WorkflowIR,
+  event: NormalizedIntegrationEvent,
+  inputs: Readonly<Record<string, WorkflowJsonValue>>,
+  subjectData: Readonly<Record<string, WorkflowJsonValue>>,
 ): string | undefined {
-  return typeof stateData["lastCompletedAttemptId"] === "string"
-    ? stateData["lastCompletedAttemptId"]
-    : undefined;
+  if (event.subject?.key !== undefined) return event.subject.key;
+  if (workflow.subject === undefined) return undefined;
+  return evaluateWorkflowIRString(workflow.subject.key, {
+    event: event.payload,
+    prompt: event.prompt ?? "",
+    inputs,
+    subjectKey: null,
+    subjectData,
+    workflowValues: workflow.values,
+  });
 }
 
 function readExecutionOutcome(result: unknown): string {
@@ -872,26 +1040,30 @@ function matchBindingOrDropReason(
   event: NormalizedIntegrationEvent,
   integrations: readonly WorkflowIntegration[],
 ): ProviderEventDropReasonCode | undefined {
-  if (
-    binding.connection !== undefined &&
-    event.connection !== undefined &&
-    binding.connection !== event.connection
-  ) {
+  if (binding.connection !== undefined && binding.connection !== event.connection) {
     return "trigger_filters_rejected";
   }
   const filters = binding.filters;
-  if (filters === undefined || Object.keys(filters).length === 0) {
-    return undefined;
-  }
-
   const dotIdx = event.type.indexOf(".");
   if (dotIdx > 0) {
     const integrationId = event.type.slice(0, dotIdx);
     const integration = integrations.find((item) => item.id === integrationId);
     const triggerSpec = integration?.triggers?.[event.type];
     if (triggerSpec?.matchFilters !== undefined) {
-      return triggerSpec.matchFilters(event, filters) ? undefined : "trigger_filters_rejected";
+      return triggerSpec.matchFilters(event, filters ?? {})
+        ? undefined
+        : "trigger_filters_rejected";
     }
+  }
+
+  // Match v1's closed-by-default actor gate for GitHub triggers: unless `from_users` or
+  // `author_associations` is explicitly configured, admit nobody.
+  if (event.type.startsWith("github.") && !admitsGitHubActor(event, filters)) {
+    return "trigger_filters_rejected";
+  }
+
+  if (filters === undefined || Object.keys(filters).length === 0) {
+    return undefined;
   }
 
   for (const [key, expected] of Object.entries(filters)) {
@@ -900,6 +1072,61 @@ function matchBindingOrDropReason(
     }
   }
   return undefined;
+}
+
+function admitsGitHubActor(
+  event: NormalizedIntegrationEvent,
+  filters: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  const fromUsers = filters?.["from_users"];
+  const associations = filters?.["author_associations"];
+  if (fromUsers === undefined && associations === undefined) {
+    return false;
+  }
+  if (fromUsers !== undefined && !matchFromUsers(event, fromUsers)) {
+    return false;
+  }
+  if (associations !== undefined && !matchAuthorAssociations(event.payload, associations)) {
+    return false;
+  }
+  return true;
+}
+
+function matchFromUsers(event: NormalizedIntegrationEvent, expected: unknown): boolean {
+  if (!Array.isArray(expected)) return false;
+  if (expected.includes("*")) return true;
+  const login = event.actor?.login;
+  const id = event.actor?.id;
+  return expected.some((item) => item === login || item === id);
+}
+
+function readActorAssociation(payload: Readonly<Record<string, unknown>>): string | undefined {
+  for (const candidate of [
+    payload["author_association"],
+    isRecord(payload["comment"]) ? payload["comment"]["author_association"] : undefined,
+    isRecord(payload["review"]) ? payload["review"]["author_association"] : undefined,
+    isRecord(payload["issue"]) ? payload["issue"]["author_association"] : undefined,
+    isRecord(payload["pull_request"]) ? payload["pull_request"]["author_association"] : undefined,
+  ]) {
+    if (typeof candidate === "string" && candidate.length > 0) return candidate;
+  }
+  return undefined;
+}
+
+function matchAuthorAssociations(
+  payload: Readonly<Record<string, unknown>>,
+  expected: unknown,
+): boolean {
+  if (!Array.isArray(expected)) return false;
+  const association = readActorAssociation(payload);
+  return association !== undefined && expected.includes(association);
+}
+
+function sameLabel(expected: string, actual: string | undefined): boolean {
+  return (
+    actual !== undefined &&
+    expected.localeCompare(actual, undefined, { sensitivity: "accent" }) === 0
+  );
 }
 
 function readPayloadRepo(payload: Readonly<Record<string, unknown>>): string | undefined {
@@ -937,21 +1164,25 @@ function matchFilterEntry(
     return readPayloadRepo(payload) === expected;
   }
   if (key === "label" && typeof expected === "string") {
-    return readPayloadLabelName(payload) === expected;
+    return sameLabel(expected, readPayloadLabelName(payload));
   }
   if (key === "labels" && Array.isArray(expected)) {
     const actualLabels = extractIssueOrPrLabels(payload);
-    return expected.some((item) => typeof item === "string" && actualLabels.includes(item));
+    return expected.every(
+      (item) => typeof item === "string" && actualLabels.some((actual) => sameLabel(item, actual)),
+    );
   }
   if (key === "exclude_labels" && Array.isArray(expected)) {
     const actualLabels = extractIssueOrPrLabels(payload);
-    return !expected.some((item) => typeof item === "string" && actualLabels.includes(item));
+    return !expected.some(
+      (item) => typeof item === "string" && actualLabels.some((actual) => sameLabel(item, actual)),
+    );
   }
-  if (key === "from_users" && Array.isArray(expected)) {
-    if (expected.includes("*")) return true;
-    const login = event.actor?.login;
-    const id = event.actor?.id;
-    return expected.some((item) => item === login || item === id);
+  if (key === "from_users") {
+    return matchFromUsers(event, expected);
+  }
+  if (key === "author_associations") {
+    return matchAuthorAssociations(payload, expected);
   }
   if (key === "contains" && typeof expected === "string") {
     return extractEventText(event).includes(expected);
@@ -960,7 +1191,7 @@ function matchFilterEntry(
     return !extractEventText(event).includes(expected);
   }
   if (key === "pattern" && typeof expected === "string") {
-    return new RegExp(expected, "u").test(extractEventText(event));
+    return extractEventText(event).startsWith(expected);
   }
   return matchGenericPayloadValue(payload[key], expected);
 }
@@ -995,98 +1226,4 @@ function extractEventText(event: NormalizedIntegrationEvent): string {
     if (typeof candidate === "string") return candidate;
   }
   return "";
-}
-
-/**
- * Presents a single step attempt as `"running"` on the first `loadRun` call so
- * `@getpaseo/workflows`'s `completeAgentStep` can reconcile an execution whose DB step row
- * was already marked terminal by `finishWorkflowStepAndRun`.
- */
-function wrapAttemptAsRunningForComplete(
-  base: HubWorkflowStoreContract,
-  attemptId: string,
-): WorkflowStore {
-  let presented = false;
-  return {
-    acceptRun: (input) => base.acceptRun(input),
-    async loadRun(runId) {
-      const snap = await base.loadRun(runId);
-      if (snap === undefined || presented) return snap;
-      presented = true;
-      const attempts = [];
-      for (const attempt of snap.attempts) {
-        attempts.push(
-          attempt.id === attemptId ? { ...attempt, status: "running" as const } : attempt,
-        );
-      }
-      return {
-        ...snap,
-        attempts,
-      };
-    },
-    listRuns: (filter) => base.listRuns(filter),
-    dequeueNextRun: (workflowId, subjectKey, now) =>
-      base.dequeueNextRun(workflowId, subjectKey, now),
-    beginStepAttempt: (input) => base.beginStepAttempt(input),
-    setAttemptLeases: (id, leases) => base.setAttemptLeases(id, leases),
-    setAttemptExecutionId: (id, executionId) => base.setAttemptExecutionId(id, executionId),
-    suspendStepAttempt: (id, wait) => base.suspendStepAttempt(id, wait),
-    completeStepAttempt: (input) => base.completeStepAttempt(input),
-    transitionRun: (input) => base.transitionRun(input),
-    listSuspendedWaits: (kind, opts) => base.listSuspendedWaits(kind, opts),
-    findExpiredWaits: (now) => base.findExpiredWaits(now),
-    publishWorkflowOutput: (input) => base.publishWorkflowOutput(input),
-    findWorkflowOutput: (workflowId, outputKey) => base.findWorkflowOutput(workflowId, outputKey),
-    openGate: (input) => base.openGate(input),
-    getGate: (gateId) => base.getGate(gateId),
-    listOpenGates: (filter) => base.listOpenGates(filter),
-    resolveGate: (gateId, resolution) => base.resolveGate(gateId, resolution),
-    expireGate: (gateId) => base.expireGate(gateId),
-    cancelRunGates: (runId) => base.cancelRunGates(runId),
-  };
-}
-
-/**
- * Presents a `"running"` run as `"paused"` (with `pausedFromStatus: "running"`) on the first
- * `loadRun` call so `WorkflowEngine.resume(runId)` drives `advanceRun(runId)` cleanly.
- */
-function wrapRunAsPausedForAdvance(
-  base: HubWorkflowStoreContract,
-  targetRunId: string,
-): WorkflowStore {
-  let presented = false;
-  return {
-    acceptRun: (input) => base.acceptRun(input),
-    async loadRun(runId) {
-      const snap = await base.loadRun(runId);
-      if (snap === undefined || presented || runId !== targetRunId || snap.status !== "running") {
-        return snap;
-      }
-      presented = true;
-      return {
-        ...snap,
-        status: "paused",
-        pausedFromStatus: "running",
-      };
-    },
-    listRuns: (filter) => base.listRuns(filter),
-    dequeueNextRun: (workflowId, subjectKey, now) =>
-      base.dequeueNextRun(workflowId, subjectKey, now),
-    beginStepAttempt: (input) => base.beginStepAttempt(input),
-    setAttemptLeases: (id, leases) => base.setAttemptLeases(id, leases),
-    setAttemptExecutionId: (id, executionId) => base.setAttemptExecutionId(id, executionId),
-    suspendStepAttempt: (id, wait) => base.suspendStepAttempt(id, wait),
-    completeStepAttempt: (input) => base.completeStepAttempt(input),
-    transitionRun: (input) => base.transitionRun(input),
-    listSuspendedWaits: (kind, opts) => base.listSuspendedWaits(kind, opts),
-    findExpiredWaits: (now) => base.findExpiredWaits(now),
-    publishWorkflowOutput: (input) => base.publishWorkflowOutput(input),
-    findWorkflowOutput: (workflowId, outputKey) => base.findWorkflowOutput(workflowId, outputKey),
-    openGate: (input) => base.openGate(input),
-    getGate: (gateId) => base.getGate(gateId),
-    listOpenGates: (filter) => base.listOpenGates(filter),
-    resolveGate: (gateId, resolution) => base.resolveGate(gateId, resolution),
-    expireGate: (gateId) => base.expireGate(gateId),
-    cancelRunGates: (runId) => base.cancelRunGates(runId),
-  };
 }

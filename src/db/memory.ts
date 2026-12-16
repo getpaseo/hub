@@ -96,6 +96,7 @@ import type {
   WorkflowAgentCompletionInput,
   WorkflowDeadlineKind,
   WorkflowDeadlineRecovery,
+  OverdueV2WorkflowRun,
   ProjectActivityRunListRecord,
   OrganizationEntitlementsRecord,
   OperatorOrganizationRecord,
@@ -113,6 +114,7 @@ import type {
   UpdateLinearConnectionTokensInput,
   LinearConnectionRefreshOperation,
 } from "./types.js";
+import { isTerminalTriggerRunStatus } from "./types.js";
 import {
   clearOverrideKey,
   entitlementOverridesSchema,
@@ -151,16 +153,6 @@ function entitlementSnapshot(record: OrganizationEntitlementsRecord): unknown {
     planId: record.planId,
     planVersion: record.planVersion,
   };
-}
-
-function isTerminalTriggerRunStatus(status: TriggerRunRecord["status"]): boolean {
-  return (
-    status === "succeeded" ||
-    status === "failed" ||
-    status === "timed_out" ||
-    status === "cancelled" ||
-    status === "rejected"
-  );
 }
 
 function transitionWithTerminalRun(
@@ -319,6 +311,7 @@ class MemoryDatabase implements Database {
   workflowStore(scope: HubWorkflowStoreScope): HubWorkflowStoreContract {
     return new MemoryWorkflowStore({
       triggerRuns: this.triggerRuns,
+      triggerRunIdsByProviderEventReceipt: this.triggerRunIdsByProviderEventReceipt,
       workflowStepRuns: this.workflowStepRuns,
       workflowWakeups: this.workflowWakeups,
       workflowWaits: this.workflowWaits,
@@ -477,8 +470,16 @@ class MemoryDatabase implements Database {
   }
 
   async findTriggerRunsByProviderEventReceiptId(providerEventReceiptId: string) {
-    return Array.from(this.triggerRuns.values())
-      .filter((run) => run.providerEventReceiptId === providerEventReceiptId)
+    const projectRuns = this.triggerRunIdsByProviderEventReceipt.get(providerEventReceiptId);
+    const ids =
+      projectRuns === undefined
+        ? []
+        : Array.from(projectRuns.values()).flatMap((triggerRuns) =>
+            Array.from(triggerRuns.values()),
+          );
+    return ids
+      .map((id) => this.triggerRuns.get(id))
+      .filter((run): run is TriggerRunRecord => run !== undefined)
       .sort(
         (left, right) =>
           left.createdAt.getTime() - right.createdAt.getTime() ||
@@ -622,7 +623,17 @@ class MemoryDatabase implements Database {
       return { stepRun: step, execution: undefined, created: false };
     }
     if (run.deadlineAt <= startedAt) {
-      this.timeoutWorkflowRun(run.id, startedAt);
+      if (run.workflowVersion === 2) {
+        this.workflowWakeups.set(run.id, {
+          triggerRunId: run.id,
+          availableAt: startedAt,
+          leaseExpiresAt: null,
+          leasedBeforeClaim: false,
+          waitingForDaemonId: null,
+        });
+      } else {
+        this.timeoutWorkflowRun(run.id, startedAt);
+      }
       return {
         stepRun: this.workflowStepRuns.get(step.id) ?? step,
         execution: undefined,
@@ -760,25 +771,9 @@ class MemoryDatabase implements Database {
     if (run.outcome !== "accepted") throw new Error("rejected trigger run has no workflow step");
 
     const observedAt = input.observedAt ?? this.now();
-    if (execution.status === "spawning" || execution.status === "running") {
-      const deadlineKind = workflowDeadlineKind(execution, step, run, observedAt);
-      if (deadlineKind === "whole_run") {
-        this.timeoutWorkflowRun(run.id, observedAt);
-        const terminalRun = this.triggerRuns.get(run.id);
-        return transitionWithTerminalRun(
-          {
-            execution: this.readAgentExecution(execution.id),
-            transitioned: true,
-            deadlineKind,
-          },
-          terminalRun,
-        );
-      }
-      if (deadlineKind !== undefined) {
-        const timedOut = this.timeoutWorkflowStep(execution.id, deadlineKind, observedAt);
-        const terminalRun = this.triggerRuns.get(run.id);
-        return transitionWithTerminalRun(timedOut, terminalRun);
-      }
+    const deadlineOutcome = this.tryExpireWorkflowCompletion(execution, step, run, observedAt);
+    if (deadlineOutcome !== undefined) {
+      return deadlineOutcome;
     }
 
     const transitioned =
@@ -801,6 +796,65 @@ class MemoryDatabase implements Database {
     return transitionWithTerminalRun(transitioned, terminalRun);
   }
 
+  private tryExpireWorkflowCompletion(
+    execution: AgentExecutionRecord,
+    step: WorkflowStepRunRecord,
+    run: AcceptedTriggerRunRecord,
+    observedAt: Date,
+  ): TransitionAgentExecutionResult | undefined {
+    if (execution.status !== "spawning" && execution.status !== "running") return undefined;
+    const deadlineKind = workflowDeadlineKind(execution, step, run, observedAt);
+    if (deadlineKind === undefined) return undefined;
+    if (deadlineKind === "whole_run") {
+      if (run.workflowVersion === 2) {
+        const updatedExecution = this.failV2ExecutionOnWholeRunTimeout(
+          execution,
+          step,
+          run,
+          observedAt,
+        );
+        return { execution: updatedExecution, transitioned: true, deadlineKind };
+      }
+      this.timeoutWorkflowRun(run.id, observedAt);
+      return transitionWithTerminalRun(
+        {
+          execution: this.readAgentExecution(execution.id),
+          transitioned: true,
+          deadlineKind,
+        },
+        this.triggerRuns.get(run.id),
+      );
+    }
+    const timedOut = this.timeoutWorkflowStep(execution.id, deadlineKind, observedAt);
+    return transitionWithTerminalRun(timedOut, this.triggerRuns.get(run.id));
+  }
+
+  private finishV2WorkflowStep(
+    step: WorkflowStepRunRecord,
+    run: AcceptedTriggerRunRecord,
+    input: WorkflowAgentCompletionInput,
+    now: Date,
+  ): void {
+    if (step.status !== "running") return;
+    const updatedStep: WorkflowStepRunRecord = {
+      ...step,
+      output: freezeEvidence(input.stepOutput !== undefined ? input.stepOutput : input.result),
+      outcome: extractWorkflowStepOutcome(input),
+      failureReason: input.failureReason ?? null,
+      deadlineKind: input.deadlineKind ?? step.deadlineKind,
+    };
+    this.workflowStepRuns.set(step.id, updatedStep);
+    if (run.status === "running") {
+      this.workflowWakeups.set(run.id, {
+        triggerRunId: run.id,
+        availableAt: now,
+        leaseExpiresAt: null,
+        leasedBeforeClaim: false,
+        waitingForDaemonId: null,
+      });
+    }
+  }
+
   private finishWorkflowStep(
     step: WorkflowStepRunRecord,
     run: TriggerRunRecord,
@@ -812,26 +866,7 @@ class MemoryDatabase implements Database {
     if (run.outcome !== "accepted") throw new Error("rejected trigger run has no workflow step");
     const now = this.options.now?.() ?? new Date();
     if (run.workflowVersion === 2) {
-      const outcome = extractWorkflowStepOutcome(input);
-      const updatedStep: WorkflowStepRunRecord = {
-        ...step,
-        status: input.stepStatus,
-        output: freezeEvidence(input.stepOutput !== undefined ? input.stepOutput : input.result),
-        outcome,
-        failureReason: input.failureReason ?? null,
-        deadlineKind: input.deadlineKind ?? step.deadlineKind,
-        completedAt: now,
-      };
-      this.workflowStepRuns.set(step.id, updatedStep);
-      if (run.status === "running") {
-        this.workflowWakeups.set(run.id, {
-          triggerRunId: run.id,
-          availableAt: now,
-          leaseExpiresAt: null,
-          leasedBeforeClaim: false,
-          waitingForDaemonId: null,
-        });
-      }
+      this.finishV2WorkflowStep(step, run, input, now);
       return;
     }
     const updatedStep: WorkflowStepRunRecord = {
@@ -915,14 +950,14 @@ class MemoryDatabase implements Database {
     if (run === undefined || run.outcome !== "accepted") {
       return { execution: updatedExecution, transitioned: true, deadlineKind };
     }
-    this.workflowStepRuns.set(step.id, {
-      ...step,
-      status: "timed_out",
-      failureReason,
-      deadlineKind,
-      completedAt: now,
-    });
     if (run.workflowVersion === 2) {
+      if (step.status === "running") {
+        this.workflowStepRuns.set(step.id, {
+          ...step,
+          failureReason,
+          deadlineKind,
+        });
+      }
       if (run.status === "running") {
         this.workflowWakeups.set(run.id, {
           triggerRunId: run.id,
@@ -934,6 +969,13 @@ class MemoryDatabase implements Database {
       }
       return { execution: updatedExecution, transitioned: true, deadlineKind };
     }
+    this.workflowStepRuns.set(step.id, {
+      ...step,
+      status: "timed_out",
+      failureReason,
+      deadlineKind,
+      completedAt: now,
+    });
     if (run.status === "running") {
       this.triggerRuns.set(run.id, {
         ...this.pendingTerminalNotification(run, now),
@@ -945,6 +987,77 @@ class MemoryDatabase implements Database {
     }
     this.workflowWakeups.delete(run.id);
     return { execution: updatedExecution, transitioned: true, deadlineKind };
+  }
+
+  private failV2ExecutionOnWholeRunTimeout(
+    execution: AgentExecutionRecord,
+    step: WorkflowStepRunRecord,
+    run: AcceptedTriggerRunRecord,
+    now: Date,
+  ): AgentExecutionRecord {
+    let hubAction: "interrupt" | "archive" | null = null;
+    if (execution.daemonId !== null) {
+      hubAction = execution.launchIntent?.autoArchive === true ? "archive" : "interrupt";
+    }
+    const updatedExecution: AgentExecutionRecord = {
+      ...execution,
+      status: "failed",
+      completedAt: now,
+      result: { status: "failed", reason: "whole_run_timeout" },
+      idleDeadlineAt: null,
+      hubAction,
+      hubActionCompletedAt: null,
+      hubActionReadyAt: null,
+      hubActionAcknowledgements: emptyHubActionAcknowledgements(),
+    };
+    this.agentExecutions.set(execution.id, updatedExecution);
+    if (step.status === "running") {
+      this.workflowStepRuns.set(step.id, {
+        ...step,
+        failureReason: "whole_run_timeout",
+        deadlineKind: "whole_run",
+      });
+    }
+    if (run.status === "running") {
+      this.workflowWakeups.set(run.id, {
+        triggerRunId: run.id,
+        availableAt: now,
+        leaseExpiresAt: null,
+        leasedBeforeClaim: false,
+        waitingForDaemonId: null,
+      });
+    }
+    return updatedExecution;
+  }
+
+  async findOverdueV2WorkflowRuns(now: Date): Promise<readonly OverdueV2WorkflowRun[]> {
+    const results: OverdueV2WorkflowRun[] = [];
+    for (const run of this.triggerRuns.values()) {
+      if (run.outcome !== "accepted" || run.workflowVersion !== 2) continue;
+      if (
+        (run.status === "running" || run.status === "waiting" || run.status === "paused") &&
+        run.deadlineAt <= now
+      ) {
+        results.push({ triggerRunId: run.id, kind: "whole_run" });
+        continue;
+      }
+      if (run.status !== "running") continue;
+      const steps = await this.listWorkflowStepRunsForTriggerRun(run.id);
+      for (const step of steps) {
+        if (step.status !== "running" || step.agentExecutionId === null) continue;
+        const execution = this.agentExecutions.get(step.agentExecutionId);
+        if (execution === undefined || isTerminalAgentExecutionStatus(execution.status)) continue;
+        const deadlineKind = workflowDeadlineKind(execution, step, run, now);
+        if (deadlineKind === undefined || deadlineKind === "whole_run") continue;
+        results.push({
+          triggerRunId: run.id,
+          kind: "step",
+          stepExecutionId: execution.id,
+          stepDeadlineKind: deadlineKind,
+        });
+      }
+    }
+    return results;
   }
 
   private timeoutWorkflowRun(

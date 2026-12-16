@@ -1,12 +1,9 @@
-import { createHash } from "node:crypto";
-import type { NormalizedIntegrationEvent } from "@getpaseo/workflows";
 import type { JsonPrimitive } from "../config/compiler.js";
 import type {
   AgentExecutionRecord,
   WorkflowAgentCompletionInput,
   WorkflowStepRunRecord,
 } from "../db/types.js";
-import { toWorkflowJsonObject } from "./json-bridge.js";
 
 /** Narrow runtime object check excluding `null` and arrays. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -44,56 +41,6 @@ export function inputContext(value: unknown): Readonly<Record<string, JsonPrimit
     }
   }
   return inputs;
-}
-
-/**
- * Derives a fallback `NormalizedIntegrationEvent` from a `trigger_runs` row
- * when `state_data.event` was not recorded at acceptance time.
- */
-export function fallbackEventFromTriggerRun(input: {
-  readonly receiptId: string;
-  readonly triggerContext: unknown;
-  readonly prompt: string;
-  readonly createdAt: Date;
-}): NormalizedIntegrationEvent | undefined {
-  if (input.prompt.length === 0 && !isRecord(input.triggerContext)) {
-    return undefined;
-  }
-  const provider =
-    isRecord(input.triggerContext) && typeof input.triggerContext["provider"] === "string"
-      ? input.triggerContext["provider"]
-      : "manual";
-  return {
-    id: input.receiptId,
-    type: `${provider}.trigger`,
-    payload: isRecord(input.triggerContext) ? toWorkflowJsonObject(input.triggerContext) : {},
-    prompt: input.prompt,
-    occurredAt: input.createdAt,
-  };
-}
-
-/** Derive a deterministic UUIDv5-shaped agent execution id for a durable workflow step attempt. */
-export function durableExecutionId(intent: {
-  readonly triggerRunId: string;
-  readonly configurationRevisionId: string;
-  readonly triggerName: string;
-  readonly workflowStepRunId?: string | null | undefined;
-}): string {
-  const bytes = createHash("sha256")
-    .update("paseo-durable-execution-v1\0")
-    .update(intent.triggerRunId)
-    .update("\0")
-    .update(intent.configurationRevisionId)
-    .update("\0")
-    .update(intent.triggerName)
-    .update("\0")
-    .update(intent.workflowStepRunId ?? "")
-    .digest()
-    .subarray(0, 16);
-  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
-  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
-  const hex = bytes.toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 /** Terminal workflow step statuses that must not be overwritten by later completions. */

@@ -24,10 +24,17 @@ import type {
   WorkflowRunStatus,
   WorkflowStore,
 } from "@getpaseo/workflows";
-import type { DatabaseRuntime, QueryHandle, QueryRow } from "../db/runtime/index.js";
+import { durableExecutionId } from "../daemons/lifecycle.js";
+import type {
+  DatabaseRuntime,
+  QueryHandle,
+  QueryRow,
+  TransactionHandle,
+} from "../db/runtime/index.js";
 import type { Locks } from "../db/runtime/locks/index.js";
+import { isTerminalTriggerRunStatus } from "../db/types.js";
 import type { Conversation } from "../triggers/continuation.js";
-import { durableExecutionId, fallbackEventFromTriggerRun, inputContext } from "./step-context.js";
+import { inputContext } from "./step-context.js";
 
 const DEFAULT_RUN_DEADLINE_MS = 24 * 60 * 60_000;
 const VALID_RECEIPT_PROVIDERS = new Set([
@@ -158,7 +165,6 @@ interface WorkflowOutputRow extends QueryRow {
 
 interface StoredStateData {
   workflowId?: string;
-  lastCompletedAttemptId?: string;
   subjectData?: JsonObject;
   event?: SerializedNormalizedEvent;
   pausedFromStatus?: "running" | "waiting";
@@ -205,15 +211,18 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
 
   async acceptRun(input: AcceptWorkflowRunInput): Promise<AcceptWorkflowRunResult> {
     return this.runtime.transaction(async (tx) => {
-      const resolved = await this.resolveAcceptanceScope(tx, input);
+      const scope = await this.resolveAcceptanceScope(tx, input);
+      if ("existingRun" in scope) {
+        return { action: "ignored", existingRun: scope.existingRun };
+      }
       if (input.subjectKey !== undefined) {
         await this.locks.withTxLock(
           tx,
-          `workflow-subject:${resolved.projectId}:${input.workflowId}:${input.subjectKey}`,
+          `workflow-subject:${scope.projectId}:${input.workflowId}:${input.subjectKey}`,
         );
         const existingActive = await this.findActiveRunForSubjectOnClient(
           tx,
-          resolved.projectId,
+          scope.projectId,
           input.workflowId,
           input.subjectKey,
         );
@@ -227,8 +236,14 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
             return { action: "signal", existingRun: existingSnapshot };
           }
           if (policy === "queue") {
-            const queued = await this.insertTriggerRunOnClient(tx, input, resolved, "queued");
-            return { action: "queued", run: await this.buildRunSnapshot(tx, queued) };
+            const queued = await this.insertTriggerRunOnClient(tx, input, scope, "queued");
+            if (!queued.inserted) {
+              return {
+                action: "ignored",
+                existingRun: await this.buildRunSnapshot(tx, queued.row),
+              };
+            }
+            return { action: "queued", run: await this.buildRunSnapshot(tx, queued.row) };
           }
           if (policy === "cancel_previous") {
             const cancelledRun = await this.cancelRunOnClient(
@@ -237,20 +252,32 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
               "superseded_by_new_run",
               input.now,
             );
-            const started = await this.insertTriggerRunOnClient(tx, input, resolved, "running");
+            const started = await this.insertTriggerRunOnClient(tx, input, scope, "running");
+            if (!started.inserted) {
+              return {
+                action: "ignored",
+                existingRun: await this.buildRunSnapshot(tx, started.row),
+              };
+            }
             return {
               action: "replaced",
-              run: await this.buildRunSnapshot(tx, started),
-              // Preserve pre-cancellation attempt statuses so the engine's cleanupSupersededRun
-              // cancels any in-flight agent executions and revokes their leases.
+              run: await this.buildRunSnapshot(tx, started.row),
+              // Preserve pre-cancellation attempt statuses so callers cancel any in-flight
+              // agent executions and revoke their leases.
               cancelledRun: { ...cancelledRun, attempts: existingSnapshot.attempts },
             };
           }
         }
       }
 
-      const inserted = await this.insertTriggerRunOnClient(tx, input, resolved, "running");
-      return { action: "started", run: await this.buildRunSnapshot(tx, inserted) };
+      const inserted = await this.insertTriggerRunOnClient(tx, input, scope, "running");
+      if (!inserted.inserted) {
+        return {
+          action: "ignored",
+          existingRun: await this.buildRunSnapshot(tx, inserted.row),
+        };
+      }
+      return { action: "started", run: await this.buildRunSnapshot(tx, inserted.row) };
     });
   }
 
@@ -340,17 +367,27 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       if (queued === undefined) return undefined;
 
       const nextData = updateStateData(queued.state_data, { updatedAt: now.toISOString() });
+      const nextDeadlineAt = new Date(now.getTime() + DEFAULT_RUN_DEADLINE_MS);
       const updated = await tx.query<TriggerRunRow>(
-        `update trigger_runs set status = 'running', state_data = $2 where id = $1 returning *`,
-        [queued.id, nextData],
+        `update trigger_runs
+         set status = 'running', state_data = $2, deadline_at = $3
+         where id = $1 and status = 'queued'
+         returning *`,
+        [queued.id, nextData, nextDeadlineAt],
       );
-      return this.buildRunSnapshot(tx, updated.rows[0]!);
+      if (updated.rows[0] === undefined) return undefined;
+      return this.buildRunSnapshot(tx, updated.rows[0]);
     });
   }
 
   async beginStepAttempt(input: BeginStepAttemptInput): Promise<StepAttemptRecord> {
     return this.runtime.transaction(async (tx) => {
       const run = await this.lockScopedRunOnClient(tx, input.runId);
+      if (run.status !== "running") {
+        throw new Error(
+          `cannot begin step attempt on run "${input.runId}" in status "${run.status}"`,
+        );
+      }
       const existingActive = await tx.query<{ id: string }>(
         `select id from workflow_step_runs
          where trigger_run_id = $1 and step_id = $2 and status in ('running', 'waiting')
@@ -436,7 +473,16 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       if (step === undefined) {
         throw new Error(`step attempt "${attemptId}" not found`);
       }
-      await tx.query(`update workflow_step_runs set status = 'waiting' where id = $1`, [attemptId]);
+      const updated = await tx.query<{ id: string }>(
+        `update workflow_step_runs
+         set status = 'waiting'
+         where id = $1 and status = 'running'
+         returning id`,
+        [attemptId],
+      );
+      if (updated.rows[0] === undefined) {
+        return;
+      }
       const fields = waitSpecColumns(wait);
       await tx.query(
         `insert into workflow_waits
@@ -471,6 +517,9 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
   async completeStepAttempt(input: CompleteStepAttemptInput): Promise<WorkflowRunSnapshot> {
     return this.runtime.transaction(async (tx) => {
       const run = await this.lockScopedRunOnClient(tx, input.runId);
+      if (isTerminalTriggerRunStatus(run.status)) {
+        return this.buildRunSnapshot(tx, run);
+      }
       const dbStatus = toDbStepStatus(input.status);
       const completedSteps = await tx.query<{ id: string }>(
         `update workflow_step_runs
@@ -479,7 +528,9 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
              output = $5,
              failure_reason = $6,
              completed_at = $7
-         where id = $1 and trigger_run_id = $2
+         where id = $1
+           and trigger_run_id = $2
+           and status in ('running', 'waiting')
          returning id`,
         [
           input.attemptId,
@@ -492,28 +543,41 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
         ],
       );
       if (completedSteps.rows[0] === undefined) {
-        throw new Error(`step attempt "${input.attemptId}" not found on run "${input.runId}"`);
+        const existingStep = await tx.query<{ id: string }>(
+          `select id from workflow_step_runs where id = $1 and trigger_run_id = $2`,
+          [input.attemptId, input.runId],
+        );
+        if (existingStep.rows[0] === undefined) {
+          throw new Error(`step attempt "${input.attemptId}" not found on run "${input.runId}"`);
+        }
+        return this.buildRunSnapshot(tx, run);
       }
       await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [input.attemptId]);
 
       const nextData = updateStateData(run.state_data, {
-        lastCompletedAttemptId: input.attemptId,
         updatedAt: input.now.toISOString(),
       });
       const refreshed = await tx.query<TriggerRunRow>(
-        `update trigger_runs set state_data = $2 where id = $1 returning *`,
+        `update trigger_runs
+         set state_data = $2
+         where id = $1 and status in ('queued', 'running', 'waiting', 'paused')
+         returning *`,
         [input.runId, nextData],
       );
-      return this.buildRunSnapshot(tx, refreshed.rows[0]!);
+      return this.buildRunSnapshot(tx, refreshed.rows[0] ?? run);
     });
   }
 
   async transitionRun(input: TransitionRunInput): Promise<WorkflowRunSnapshot> {
     return this.runtime.transaction(async (tx) => {
       const run = await this.lockScopedRunOnClient(tx, input.runId);
+      if (isTerminalTriggerRunStatus(run.status)) {
+        return this.buildRunSnapshot(tx, run);
+      }
 
       const dbStatus = toDbRunStatus(input.status);
-      const terminal = isTerminalRunStatus(dbStatus);
+      const terminal = isTerminalTriggerRunStatus(dbStatus);
+      const notifyTerminal = terminal && dbStatus !== "cancelled";
       const prevData = readStateData(run.state_data);
       const nextData: StoredStateData = {
         ...prevData,
@@ -538,14 +602,15 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
              values = case when $6::jsonb is not null then $6 else values end,
              completed_at = case when $7::boolean then $8::timestamptz else null end,
              terminal_notification_pending_at = case
-               when $7::boolean then coalesce(terminal_notification_pending_at, $8::timestamptz)
+               when $9::boolean then coalesce(terminal_notification_pending_at, $8::timestamptz)
                else terminal_notification_pending_at
              end,
              terminal_notification_lease_expires_at = case
-               when $7::boolean then null::timestamptz
+               when $9::boolean then null::timestamptz
                else terminal_notification_lease_expires_at
              end
          where id = $1
+           and status in ('queued', 'running', 'waiting', 'paused')
          returning *`,
         [
           input.runId,
@@ -556,15 +621,19 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
           input.terminalOutputs === undefined ? null : JSON.stringify(input.terminalOutputs),
           terminal,
           input.now,
+          notifyTerminal,
         ],
       );
+      if (updated.rows[0] === undefined) {
+        return this.buildRunSnapshot(tx, run);
+      }
 
       if (terminal) {
         await tx.query(`delete from workflow_wakeups where trigger_run_id = $1`, [input.runId]);
         await tx.query(`delete from workflow_waits where trigger_run_id = $1`, [input.runId]);
       }
 
-      return this.buildRunSnapshot(tx, updated.rows[0]!);
+      return this.buildRunSnapshot(tx, updated.rows[0]);
     });
   }
 
@@ -877,14 +946,17 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
   }
 
   private async resolveAcceptanceScope(
-    tx: QueryHandle,
+    tx: TransactionHandle,
     input: AcceptWorkflowRunInput,
-  ): Promise<{
-    organizationId: string;
-    projectId: string;
-    configurationRevisionId: string;
-    providerEventReceiptId: string;
-  }> {
+  ): Promise<
+    | {
+        organizationId: string;
+        projectId: string;
+        configurationRevisionId: string;
+        providerEventReceiptId: string;
+      }
+    | { existingRun: WorkflowRunSnapshot }
+  > {
     const { organizationId, projectId, configurationRevisionId, defaultReceiptId } = this.scope;
     if (
       organizationId === undefined ||
@@ -897,22 +969,27 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     }
 
     if (defaultReceiptId !== undefined) {
-      const existing = await tx.query<{ id: string }>(
-        `select id from trigger_runs
+      await this.locks.withTxLock(
+        tx,
+        `workflow-receipt:${projectId}:${input.workflowId}:${defaultReceiptId}`,
+      );
+      const existing = await tx.query<TriggerRunRow>(
+        `select * from trigger_runs
          where provider_event_receipt_id = $1
            and project_id = $2
            and configured_trigger_name = $3
          limit 1`,
         [defaultReceiptId, projectId, input.workflowId],
       );
-      if (existing.rows[0] === undefined) {
-        return {
-          organizationId,
-          projectId,
-          configurationRevisionId,
-          providerEventReceiptId: defaultReceiptId,
-        };
+      if (existing.rows[0] !== undefined) {
+        return { existingRun: await this.buildRunSnapshot(tx, existing.rows[0]) };
       }
+      return {
+        organizationId,
+        projectId,
+        configurationRevisionId,
+        providerEventReceiptId: defaultReceiptId,
+      };
     }
 
     const providerEventReceiptId = await this.ensureSyntheticReceipt(
@@ -1046,14 +1123,13 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
        set status = 'cancelled',
            failure_reason = $2,
            state_data = $3,
-           completed_at = $4::timestamptz,
-           terminal_notification_pending_at = coalesce(terminal_notification_pending_at, $4::timestamptz),
-           terminal_notification_lease_expires_at = null::timestamptz
+           completed_at = $4::timestamptz
        where id = $1
+         and status in ('queued', 'running', 'waiting', 'paused')
        returning *`,
       [run.id, reason, nextData, now],
     );
-    return this.buildRunSnapshot(tx, updated.rows[0]!);
+    return this.buildRunSnapshot(tx, updated.rows[0] ?? run);
   }
 
   private async insertTriggerRunOnClient(
@@ -1066,7 +1142,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       providerEventReceiptId: string;
     },
     status: "running" | "queued",
-  ): Promise<TriggerRunRow> {
+  ): Promise<{ row: TriggerRunRow; inserted: boolean }> {
     const deadlineAt = new Date(input.now.getTime() + DEFAULT_RUN_DEADLINE_MS);
     const stateData = buildInitialStateData(input);
     const triggerContext = this.scope.triggerContext ?? input.event?.payload ?? {};
@@ -1079,6 +1155,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
           conversation, outcome, status, prompt, inputs, values, trigger_context, output_context,
           deadline_at, created_at)
        values ($1, $2, $3, $4, $5, 2, $6, $7, '{}'::jsonb, $8, $9, 'accepted', $10, $11, $12, $13, $14, $15, $16, $17)
+       on conflict (provider_event_receipt_id, project_id, configured_trigger_name) do nothing
        returning *`,
       [
         scope.organizationId,
@@ -1100,7 +1177,18 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
         input.now,
       ],
     );
-    return inserted.rows[0]!;
+    if (inserted.rows[0] !== undefined) {
+      return { row: inserted.rows[0], inserted: true };
+    }
+    const existing = await tx.query<TriggerRunRow>(
+      `select * from trigger_runs
+       where provider_event_receipt_id = $1
+         and project_id = $2
+         and configured_trigger_name = $3
+       limit 1`,
+      [scope.providerEventReceiptId, scope.projectId, input.workflowId],
+    );
+    return { row: existing.rows[0]!, inserted: false };
   }
 
   private async buildRunSnapshot(
@@ -1131,15 +1219,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
         ? new Date(data.updatedAt)
         : (row.completed_at ?? row.created_at);
     const terminalReason = data.terminalReason ?? row.failure_reason ?? undefined;
-    const event =
-      data.event !== undefined
-        ? deserializeEvent(data.event)
-        : fallbackEventFromTriggerRun({
-            receiptId: row.provider_event_receipt_id,
-            triggerContext: row.trigger_context,
-            prompt: row.prompt,
-            createdAt: row.created_at,
-          });
+    const event = data.event === undefined ? undefined : deserializeEvent(data.event);
     return {
       id: row.id,
       workflowId: data.workflowId ?? row.configured_trigger_name,
@@ -1186,15 +1266,6 @@ function fromDbRunStatus(status: TriggerRunRow["status"]): WorkflowRunStatus {
   if (status === "timed_out") return "failed";
   if (status === "rejected") return "failed";
   return status;
-}
-
-function isTerminalRunStatus(status: TriggerRunRow["status"]): boolean {
-  return (
-    status === "succeeded" ||
-    status === "failed" ||
-    status === "timed_out" ||
-    status === "cancelled"
-  );
 }
 
 function toDbStepStatus(status: CompleteStepAttemptInput["status"]): WorkflowStepRunRow["status"] {

@@ -1246,6 +1246,24 @@ export interface WorkflowDeadlineRecovery {
   executionIds: readonly string[];
 }
 
+export interface OverdueV2WorkflowRun {
+  triggerRunId: string;
+  kind: "whole_run" | "step";
+  stepExecutionId?: string;
+  stepDeadlineKind?: Exclude<WorkflowDeadlineKind, "whole_run">;
+}
+
+/** Terminal statuses for `trigger_runs` that must not be reverted or claimed as active. */
+export function isTerminalTriggerRunStatus(status: TriggerRunRecord["status"]): boolean {
+  return (
+    status === "succeeded" ||
+    status === "failed" ||
+    status === "timed_out" ||
+    status === "cancelled" ||
+    status === "rejected"
+  );
+}
+
 export interface TerminateMachineFields {
   reason: string;
 }
@@ -1374,6 +1392,8 @@ export interface Database {
     reactionState: JsonValue | null,
   ): Promise<AcceptedTriggerRunRecord | undefined>;
   recoverWorkflowDeadlines(now: Date): Promise<readonly WorkflowDeadlineRecovery[]>;
+  /** Finds overdue `workflow_version = 2` runs or running step executions strictly isolated from v1. */
+  findOverdueV2WorkflowRuns(now: Date): Promise<readonly OverdueV2WorkflowRun[]>;
   recoverWorkflowWakeups(now: Date): Promise<void>;
   recoverV2WorkflowWakeups(now: Date): Promise<void>;
   markProviderEventDropped(

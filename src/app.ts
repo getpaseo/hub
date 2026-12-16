@@ -574,6 +574,9 @@ function buildAppDispatcherOptions(
           onWorkflowDeadlineExceeded: async (recovery: WorkflowDeadlineRecovery) => {
             await daemonModule.lifecycle.recoverWorkflowDeadlineExecutions(recovery.executionIds);
           },
+          onCancelExecution: async (execution: { id: string }) => {
+            await daemonModule.lifecycle.recoverWorkflowDeadlineExecutions([execution.id]);
+          },
           onWorkflowRunAccepted: (run: AcceptedTriggerRunRecord) =>
             daemonModule.lifecycle.notifyWorkflowRunAccepted(run),
           onWorkflowRunStarted: (run: AcceptedTriggerRunRecord) =>

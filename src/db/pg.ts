@@ -113,6 +113,7 @@ import type {
   WorkflowAgentCompletionInput,
   WorkflowDeadlineKind,
   WorkflowDeadlineRecovery,
+  OverdueV2WorkflowRun,
   ProjectActivityRunListRecord,
   ProjectActivityRunRecord,
   OrganizationEntitlementsRecord,
@@ -131,18 +132,9 @@ import type {
   OrganizationBillingCustomerRecord,
   ReconcileOrganizationBillingInput,
 } from "./types.js";
+import { isTerminalTriggerRunStatus } from "./types.js";
 
 const OUTPUT_ATTEMPT_LEASE_MS = 5 * 60_000;
-
-function isTerminalTriggerRunStatus(status: TriggerRunRecord["status"]): boolean {
-  return (
-    status === "succeeded" ||
-    status === "failed" ||
-    status === "timed_out" ||
-    status === "cancelled" ||
-    status === "rejected"
-  );
-}
 
 function transitionWithTerminalRun(
   transition: TransitionAgentExecutionResult,
@@ -775,7 +767,11 @@ class PgDatabase implements Database {
           return { stepRun: toWorkflowStepRunRecord(step), execution: undefined, created: false };
         }
         if (run.deadline_at === null || run.deadline_at.getTime() <= startedAt.getTime()) {
-          await timeoutWorkflowRunOnClient(client, run, startedAt);
+          if (run.workflow_version === 2) {
+            await wakeWorkflowRun(client, run.id, startedAt);
+          } else {
+            await timeoutWorkflowRunOnClient(client, run, startedAt);
+          }
           const stepRows = await client.query<WorkflowStepRunRow>(
             `select * from workflow_step_runs where trigger_run_id = $1 and step_id = $2 and ordinal = $3`,
             [input.triggerRunId, input.stepId, input.ordinal],
@@ -1002,6 +998,20 @@ class PgDatabase implements Database {
         if (execution.status === "spawning" || execution.status === "running") {
           const deadlineKind = workflowDeadlineKind(execution, step, run, observedAt);
           if (deadlineKind === "whole_run") {
+            if (run.workflow_version === 2) {
+              const updatedExecution = await failV2ExecutionOnWholeRunTimeout(
+                client,
+                execution,
+                step,
+                run,
+                observedAt,
+              );
+              return {
+                execution: toAgentExecutionRecord(updatedExecution.execution),
+                transitioned: updatedExecution.transitioned,
+                deadlineKind,
+              };
+            }
             const recovery = await timeoutWorkflowRunOnClient(client, run, observedAt);
             const terminalRun = await findTriggerRunOnClient(client, run.id);
             const updatedExecution = await findAgentExecutionOnClient(client, input.executionId);
@@ -1328,6 +1338,73 @@ class PgDatabase implements Database {
     const run = toTriggerRunRecord(row);
     if (run.outcome !== "accepted") throw new Error("trigger branch outcome conflict");
     return run;
+  }
+
+  async findOverdueV2WorkflowRuns(now: Date): Promise<readonly OverdueV2WorkflowRun[]> {
+    const [wholeRunRows, stepRows] = await Promise.all([
+      query<{ id: string }>(
+        this.pool,
+        `select runs.id
+         from trigger_runs runs
+         where runs.workflow_version = 2
+           and runs.outcome = 'accepted'
+           and runs.status in ('running', 'waiting', 'paused')
+           and runs.deadline_at is not null
+           and runs.deadline_at <= $1
+         order by runs.deadline_at, runs.id`,
+        [now],
+      ),
+      query<{
+        trigger_run_id: string;
+        execution_id: string;
+        deadline_at: Date | null;
+        idle_deadline_at: Date | null;
+      }>(
+        this.pool,
+        `select runs.id as trigger_run_id,
+                executions.id as execution_id,
+                coalesce(executions.deadline_at, steps.deadline_at) as deadline_at,
+                coalesce(executions.idle_deadline_at, steps.idle_deadline_at) as idle_deadline_at
+         from trigger_runs runs
+         join workflow_step_runs steps on steps.trigger_run_id = runs.id
+         join agent_executions executions on executions.id = steps.agent_execution_id
+         where runs.workflow_version = 2
+           and runs.outcome = 'accepted'
+           and runs.status = 'running'
+           and (runs.deadline_at is null or runs.deadline_at > $1)
+           and steps.status = 'running'
+           and executions.status in ('spawning', 'running')
+           and (
+             coalesce(executions.deadline_at, steps.deadline_at) <= $1
+             or coalesce(executions.idle_deadline_at, steps.idle_deadline_at) <= $1
+           )
+         order by runs.id, steps.ordinal`,
+        [now],
+      ),
+    ]);
+
+    const results: OverdueV2WorkflowRun[] = [];
+    const seenWholeRuns = new Set<string>();
+    for (const row of wholeRunRows.rows) {
+      seenWholeRuns.add(row.id);
+      results.push({ triggerRunId: row.id, kind: "whole_run" });
+    }
+    for (const row of stepRows.rows) {
+      if (seenWholeRuns.has(row.trigger_run_id)) continue;
+      const hardOverdue = row.deadline_at !== null && row.deadline_at <= now;
+      const idleOverdue = row.idle_deadline_at !== null && row.idle_deadline_at <= now;
+      const stepDeadlineKind =
+        idleOverdue && (!hardOverdue || row.idle_deadline_at! < row.deadline_at!)
+          ? ("step_idle" as const)
+          : ("step_hard" as const);
+      results.push({
+        triggerRunId: row.trigger_run_id,
+        kind: "step",
+        stepExecutionId: row.execution_id,
+        stepDeadlineKind,
+      });
+    }
+    return results;
   }
 
   async recoverWorkflowDeadlines(now: Date): Promise<readonly WorkflowDeadlineRecovery[]> {
@@ -5389,16 +5466,24 @@ async function timeoutWorkflowStepOnClient(
     [execution.id, observedAt, reason],
   );
   const updated = updatedExecution.rows[0] ?? execution;
+  if (run.workflow_version === 2) {
+    // Keep workflow_step_runs.status = 'running' so @getpaseo/workflows's completeAgentStep
+    // reconciles the timed-out execution natively against real DB state.
+    await client.query(
+      `update workflow_step_runs
+       set failure_reason = $2, deadline_kind = $3
+       where id = $1 and status = 'running'`,
+      [step.id, reason, deadlineKind],
+    );
+    if (run.status === "running") await wakeWorkflowRun(client, run.id, observedAt);
+    return updated;
+  }
   await client.query(
     `update workflow_step_runs
      set status = 'timed_out', failure_reason = $2, deadline_kind = $3, completed_at = $4
      where id = $1 and status in ('pending', 'running')`,
     [step.id, reason, deadlineKind, observedAt],
   );
-  if (run.workflow_version === 2) {
-    if (run.status === "running") await wakeWorkflowRun(client, run.id, observedAt);
-    return updated;
-  }
   if (run.status === "running") {
     await client.query(
       `update trigger_runs
@@ -5411,6 +5496,43 @@ async function timeoutWorkflowStepOnClient(
   }
   await client.query(`delete from workflow_wakeups where trigger_run_id = $1`, [run.id]);
   return updated;
+}
+
+async function failV2ExecutionOnWholeRunTimeout(
+  client: QueryHandle,
+  execution: AgentExecutionRow,
+  step: WorkflowStepRunRow,
+  run: TriggerRunRow,
+  observedAt: Date,
+): Promise<{ execution: AgentExecutionRow; transitioned: boolean }> {
+  const updatedExecution = await client.query<AgentExecutionRow>(
+    `update agent_executions
+     set status = 'failed', completed_at = $2,
+         result = jsonb_build_object('status', 'failed', 'reason', 'whole_run_timeout'),
+         idle_deadline_at = null,
+         hub_action = case
+           when daemon_id is null then null
+           when coalesce((launch_intent ->> 'autoArchive')::boolean, false) then 'archive'
+           else 'interrupt'
+         end,
+         hub_action_completed_at = null::timestamptz
+     where id = $1 and status in ('spawning', 'running')
+     returning *`,
+    [execution.id, observedAt],
+  );
+  await client.query(
+    `update workflow_step_runs
+     set failure_reason = 'whole_run_timeout', deadline_kind = 'whole_run'
+     where id = $1 and status = 'running'`,
+    [step.id],
+  );
+  if (run.status === "running") {
+    await wakeWorkflowRun(client, run.id, observedAt);
+  }
+  return {
+    execution: updatedExecution.rows[0] ?? execution,
+    transitioned: updatedExecution.rows.length === 1,
+  };
 }
 
 async function timeoutWorkflowRunOnClient(
@@ -5514,23 +5636,26 @@ async function finishWorkflowStepAndRun(
 
   const completedAt = input.observedAt ?? new Date();
   if (run.workflow_version === 2) {
+    // Keep workflow_step_runs.status = 'running' so @getpaseo/workflows's completeAgentStep
+    // reconciles the completion natively against real DB state without wrapper hacks.
     const outcome = extractWorkflowStepOutcome(input);
-    await client.query(
+    const updated = await client.query<{ id: string }>(
       `update workflow_step_runs
-       set status = $2, output = $3, outcome = $4, failure_reason = $5,
-           deadline_kind = coalesce($7, deadline_kind), completed_at = $6
-       where id = $1`,
+       set output = $2, outcome = $3, failure_reason = $4,
+           deadline_kind = coalesce($5, deadline_kind)
+       where id = $1 and status = 'running'
+       returning id`,
       [
         step.id,
-        input.stepStatus,
         input.stepOutput !== undefined ? input.stepOutput : (input.result ?? null),
         outcome,
         input.failureReason ?? null,
-        completedAt,
         input.deadlineKind ?? null,
       ],
     );
-    if (run.status === "running") await wakeWorkflowRun(client, step.trigger_run_id, completedAt);
+    if (updated.rows.length > 0 && run.status === "running") {
+      await wakeWorkflowRun(client, step.trigger_run_id, completedAt);
+    }
     return;
   }
 

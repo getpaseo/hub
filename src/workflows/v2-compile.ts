@@ -65,6 +65,7 @@ export function compileWorkflowV2Document(
   if (Object.keys(workflowIr.on).length === 0) {
     issues.push({ path: ["on"], message: "at least one event is required" });
   }
+  collectV2EventBindingIssues(workflowIr.on, issues);
   if (issues.length > 0) {
     throw new TriggerDocumentError(issues);
   }
@@ -248,6 +249,55 @@ function toTriggerAgentConfig(agent: AgentSpecIR | undefined): TriggerAgentConfi
     ...(agent.thinkingOptionId === undefined ? {} : { thinkingOptionId: agent.thinkingOptionId }),
     ...(agent.options === undefined ? {} : { options: toHubJsonRecord(agent.options) }),
   };
+}
+
+const STRING_FILTER_KEYS = new Set(["repo", "label", "pattern", "contains", "exclude_contains"]);
+const STRING_ARRAY_FILTER_KEYS = new Set([
+  "labels",
+  "exclude_labels",
+  "from_users",
+  "author_associations",
+]);
+
+function isUnsupportedV2TriggerEvent(eventName: string): boolean {
+  return (
+    eventName === "schedule.tick" ||
+    eventName.startsWith("schedule.") ||
+    eventName === "webhook.received" ||
+    eventName.startsWith("webhook.")
+  );
+}
+
+function collectV2EventBindingIssues(
+  bindings: WorkflowIR["on"],
+  issues: TriggerDocumentIssue[],
+): void {
+  for (const [eventName, binding] of Object.entries(bindings)) {
+    if (isUnsupportedV2TriggerEvent(eventName)) {
+      issues.push({
+        path: ["on", eventName],
+        message: `"${eventName}" triggers are not supported in version: 2 workflows yet`,
+      });
+      continue;
+    }
+    if (binding.filters === undefined) continue;
+    for (const [key, value] of Object.entries(binding.filters)) {
+      if (STRING_FILTER_KEYS.has(key) && (typeof value !== "string" || value.trim().length === 0)) {
+        issues.push({
+          path: ["on", eventName, "filters", key],
+          message: `filter "${key}" must be a non-empty string`,
+        });
+      } else if (
+        STRING_ARRAY_FILTER_KEYS.has(key) &&
+        (!Array.isArray(value) || !value.every((entry) => typeof entry === "string"))
+      ) {
+        issues.push({
+          path: ["on", eventName, "filters", key],
+          message: `filter "${key}" must be an array of strings`,
+        });
+      }
+    }
+  }
 }
 
 function parseErrorPath(path: string): readonly (string | number)[] {

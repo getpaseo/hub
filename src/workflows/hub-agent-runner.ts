@@ -1,4 +1,4 @@
-import type { ExprNode, ExprPath, WorktreeTargetIR } from "@getpaseo/workflows/ir";
+import type { ExprNode, ExprPath, WorkflowIR, WorktreeTargetIR } from "@getpaseo/workflows/ir";
 import type {
   AgentRunner as AgentRunnerContract,
   AgentStepRequest as AgentStepReq,
@@ -7,6 +7,7 @@ import type {
 import type { Logger } from "pino";
 import { parseCompiledHubConfig, type CompiledHubConfig } from "../config/compiler.js";
 import type { WorktreeTarget } from "../config/index.js";
+import { durableExecutionId } from "../daemons/lifecycle.js";
 import type {
   AcceptedTriggerRunRecord,
   AgentExecutionRecord,
@@ -28,7 +29,6 @@ import { logger as defaultLogger } from "../logger.js";
 import { renderExecutionTemplate } from "./expression.js";
 import { toHubJsonRecord, toHubJsonValue, toWorkflowJsonObject } from "./json-bridge.js";
 import {
-  durableExecutionId,
   inputContext,
   isRecord,
   isRecoverablePreHandoffExecution,
@@ -102,6 +102,9 @@ export class HubAgentRunner implements AgentRunnerContract {
     }
 
     const startedAt = this.now();
+    if (run.deadlineAt.getTime() <= startedAt.getTime()) {
+      return { status: "failed", error: "whole_run_timeout" };
+    }
     const maxRuntimeMs = request.maxRuntimeMs ?? DEFAULT_STEP_MAX_RUNTIME_MS;
     const idleTimeoutMs = request.idleTimeoutMs ?? DEFAULT_STEP_IDLE_TIMEOUT_MS;
     const deadlineAt = new Date(
@@ -111,7 +114,7 @@ export class HubAgentRunner implements AgentRunnerContract {
       Math.min(run.deadlineAt.getTime(), deadlineAt.getTime(), startedAt.getTime() + idleTimeoutMs),
     );
 
-    const prepared = await this.prepareStepIntent(run, stepRun, request, deadlineAt);
+    const prepared = await this.prepareStepIntent(run, steps, stepRun, request, deadlineAt);
     if ("error" in prepared) {
       return { status: "failed", error: prepared.error };
     }
@@ -140,9 +143,16 @@ export class HubAgentRunner implements AgentRunnerContract {
         result: { status: "failed", reason },
         hubAction: execution.daemonId === null ? null : "interrupt",
       });
-      await this.options.onCancelExecution?.(execution, reason);
+      if (this.options.onCancelExecution !== undefined) {
+        // DaemonDispatchLifecycle owns session-aware ExecutionAuthority release and daemon interrupt.
+        await this.options.onCancelExecution(execution, reason);
+        return;
+      }
     }
-    await this.releaseAuthority(executionId);
+    // Only release directly when no lifecycle owner handles release (pre-handoff or standalone).
+    if (this.options.onCancelExecution === undefined || execution === undefined) {
+      await this.releaseAuthority(executionId);
+    }
   }
 
   async inspect(executionId: string): Promise<AgentStepRes> {
@@ -151,11 +161,15 @@ export class HubAgentRunner implements AgentRunnerContract {
       return { status: "failed", error: `agent execution not found: ${executionId}` };
     }
     if (execution.status === "succeeded") {
-      await this.releaseAuthority(execution.id);
+      if (this.options.onCancelExecution === undefined) {
+        await this.releaseAuthority(execution.id);
+      }
       return completedResultFromExecution(execution);
     }
     if (execution.status === "failed") {
-      await this.releaseAuthority(execution.id);
+      if (this.options.onCancelExecution === undefined) {
+        await this.releaseAuthority(execution.id);
+      }
       return {
         status: "failed",
         error: readFailureReason(execution.result) ?? "agent_execution_failed",
@@ -191,11 +205,15 @@ export class HubAgentRunner implements AgentRunnerContract {
     execution: Pick<AgentExecutionRecord, "id" | "status" | "result">,
   ): Promise<AgentStepRes> {
     if (execution.status === "succeeded") {
-      await this.releaseAuthority(execution.id);
+      if (this.options.onCancelExecution === undefined) {
+        await this.releaseAuthority(execution.id);
+      }
       return completedResultFromExecution(execution);
     }
     if (execution.status === "failed") {
-      await this.releaseAuthority(execution.id);
+      if (this.options.onCancelExecution === undefined) {
+        await this.releaseAuthority(execution.id);
+      }
       return {
         status: "failed",
         error: readFailureReason(execution.result) ?? "agent_execution_failed",
@@ -322,11 +340,15 @@ export class HubAgentRunner implements AgentRunnerContract {
       throw new Error(`durable dispatch returned a different execution: ${execution.id}`);
     }
     if (execution.status === "succeeded") {
-      await this.releaseAuthority(execution.id);
+      if (this.options.onCancelExecution === undefined) {
+        await this.releaseAuthority(execution.id);
+      }
       return completedResultFromExecution(execution);
     }
     if (execution.status === "failed") {
-      await this.releaseAuthority(execution.id);
+      if (this.options.onCancelExecution === undefined) {
+        await this.releaseAuthority(execution.id);
+      }
       return {
         status: "failed",
         error: readFailureReason(execution.result) ?? "agent_execution_failed",
@@ -337,6 +359,7 @@ export class HubAgentRunner implements AgentRunnerContract {
 
   private async prepareStepIntent(
     run: AcceptedTriggerRunRecord,
+    steps: readonly WorkflowStepRunRecord[],
     stepRun: WorkflowStepRunRecord,
     request: AgentStepReq,
     deadlineAt: Date,
@@ -345,14 +368,7 @@ export class HubAgentRunner implements AgentRunnerContract {
       run.projectId,
       run.configurationRevisionId,
     );
-    let configuration: CompiledHubConfig | undefined;
-    if (revision !== undefined) {
-      try {
-        configuration = parseCompiledHubConfig(revision.normalizedConfiguration);
-      } catch {
-        configuration = undefined;
-      }
-    }
+    const configuration = parseRevisionHubConfig(revision?.normalizedConfiguration);
 
     const executionId = durableExecutionId({
       triggerRunId: run.id,
@@ -361,69 +377,38 @@ export class HubAgentRunner implements AgentRunnerContract {
       workflowStepRunId: stepRun.id,
     });
 
-    const resolvedTarget = await this.resolveTarget(run, request, configuration, executionId);
+    const resolvedTarget = await this.resolveTarget(
+      run,
+      steps,
+      revision?.workflowIr?.values,
+      request,
+      configuration,
+      executionId,
+    );
     if ("error" in resolvedTarget) {
       return resolvedTarget;
     }
 
-    let tools: LaunchMachineIntent["tools"];
-    if (request.tools !== undefined) {
-      const parsedTools = CompiledIntegrationToolGrantsSchema.safeParse(request.tools);
-      if (!parsedTools.success) {
-        return {
-          error: parsedTools.error.issues[0]?.message ?? "invalid integration tool grants",
-        };
-      }
-      tools = parsedTools.data;
+    const parsedTools = parseToolsGrant(request.tools);
+    if ("error" in parsedTools) {
+      return parsedTools;
     }
 
-    const allowOutputs = buildNativeAllowOutputs(request.allowOutputs);
-    const agent = buildNativeAgentConfig(request.agent);
-    const outputSchema =
-      request.outputSchema === undefined ? undefined : toHubJsonValue(request.outputSchema);
-    const continuation = buildNativeContinuation(
+    const intent = assembleLaunchMachineIntent({
+      run,
+      stepRun,
       request,
-      run.conversation,
-      agent,
-      resolvedTarget.environment,
-    );
-
-    const intent: LaunchMachineIntent = {
-      ...buildLaunchMachineIntent({
-        organizationId: run.organizationId,
-        projectId: run.projectId,
-        triggerRunId: run.id,
-        triggerName: request.workflowId,
-        environmentName: resolvedTarget.environmentName,
-        environment: resolvedTarget.environment,
-        ...(Object.keys(request.env).length === 0 ? {} : { env: request.env }),
-        ...(tools === undefined ? {} : { tools }),
-        ...(request.title === undefined ? {} : { title: request.title }),
-        prompt: request.prompt,
-        agent,
-        allowOutputs,
-        ...(request.maxRuntimeMs === undefined ? {} : { timeoutMs: request.maxRuntimeMs }),
-        ...(request.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: request.idleTimeoutMs }),
-        ...(request.startupTimeoutMs === undefined
-          ? {}
-          : { startupTimeoutMs: request.startupTimeoutMs }),
-        autoArchive: request.autoArchive ?? true,
-        background: request.background ?? false,
-        triggerContext: run.triggerContext,
-        outputContext: run.outputContext,
-        configurationRevisionId: run.configurationRevisionId,
-      }),
-      ...(continuation === undefined ? {} : { continuation }),
-      workflowStepRunId: stepRun.id,
-      ...(outputSchema === undefined ? {} : { outputSchema }),
+      resolvedTarget,
+      tools: parsedTools.tools,
       deadlineAt,
-    };
-
+    });
     return { executionId, intent };
   }
 
   private async resolveTarget(
     run: AcceptedTriggerRunRecord,
+    steps: readonly WorkflowStepRunRecord[],
+    workflowValues: WorkflowIR["values"],
     request: AgentStepReq,
     configuration: CompiledHubConfig | undefined,
     executionId: string,
@@ -452,10 +437,16 @@ export class HubAgentRunner implements AgentRunnerContract {
       return { error: "workflow environment is unavailable" };
     }
 
-    const worktree = resolveWorktree(request.target?.worktree, envMatch, {
+    const worktreeResult = resolveWorktree(request.target?.worktree, envMatch, {
       executionId,
       run,
+      stepMap: buildStepContextMap(steps),
+      workflowValues,
     });
+    if ("error" in worktreeResult) {
+      return worktreeResult;
+    }
+    const { worktree } = worktreeResult;
     return {
       environmentName: request.target?.environment ?? resolvedDaemon.authoredSlug,
       environment: {
@@ -530,6 +521,80 @@ export class HubAgentRunner implements AgentRunnerContract {
   }
 }
 
+function parseRevisionHubConfig(raw: unknown): CompiledHubConfig | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    return parseCompiledHubConfig(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseToolsGrant(
+  raw: AgentStepReq["tools"],
+): { tools: LaunchMachineIntent["tools"] } | { error: string } {
+  if (raw === undefined) return { tools: undefined };
+  const parsed = CompiledIntegrationToolGrantsSchema.safeParse(raw);
+  if (!parsed.success) {
+    return { error: parsed.error.issues[0]?.message ?? "invalid integration tool grants" };
+  }
+  return { tools: parsed.data };
+}
+
+function assembleLaunchMachineIntent(input: {
+  readonly run: AcceptedTriggerRunRecord;
+  readonly stepRun: WorkflowStepRunRecord;
+  readonly request: AgentStepReq;
+  readonly resolvedTarget: {
+    environmentName: string;
+    environment: LaunchMachineIntent["environment"];
+  };
+  readonly tools: LaunchMachineIntent["tools"];
+  readonly deadlineAt: Date;
+}): LaunchMachineIntent {
+  const { run, stepRun, request, resolvedTarget, tools, deadlineAt } = input;
+  const allowOutputs = buildNativeAllowOutputs(request.allowOutputs);
+  const agent = buildNativeAgentConfig(request.agent);
+  const outputSchema =
+    request.outputSchema === undefined ? undefined : toHubJsonValue(request.outputSchema);
+  const continuation = buildNativeContinuation(
+    request,
+    run.conversation,
+    agent,
+    resolvedTarget.environment,
+  );
+  return {
+    ...buildLaunchMachineIntent({
+      organizationId: run.organizationId,
+      projectId: run.projectId,
+      triggerRunId: run.id,
+      triggerName: request.workflowId,
+      environmentName: resolvedTarget.environmentName,
+      environment: resolvedTarget.environment,
+      ...(Object.keys(request.env).length === 0 ? {} : { env: request.env }),
+      ...(tools === undefined ? {} : { tools }),
+      ...(request.title === undefined ? {} : { title: request.title }),
+      prompt: request.prompt,
+      agent,
+      allowOutputs,
+      ...(request.maxRuntimeMs === undefined ? {} : { timeoutMs: request.maxRuntimeMs }),
+      ...(request.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: request.idleTimeoutMs }),
+      ...(request.startupTimeoutMs === undefined
+        ? {}
+        : { startupTimeoutMs: request.startupTimeoutMs }),
+      autoArchive: request.autoArchive ?? true,
+      background: request.background ?? false,
+      triggerContext: run.triggerContext,
+      outputContext: run.outputContext,
+      configurationRevisionId: run.configurationRevisionId,
+    }),
+    ...(continuation === undefined ? {} : { continuation }),
+    workflowStepRunId: stepRun.id,
+    ...(outputSchema === undefined ? {} : { outputSchema }),
+    deadlineAt,
+  };
+}
+
 function buildNativeContinuation(
   request: AgentStepReq,
   conversation: AcceptedTriggerRunRecord["conversation"],
@@ -567,23 +632,66 @@ function findMatchingStepRun(
   );
 }
 
+interface StepExpressionState {
+  readonly outcome: string | null;
+  readonly outputs: Readonly<Record<string, unknown>> | null;
+  readonly attempts: number;
+}
+
 interface IRRenderContext {
-  readonly executionId: string;
-  readonly run: AcceptedTriggerRunRecord;
+  readonly executionId: string | null;
+  readonly run: Pick<
+    AcceptedTriggerRunRecord,
+    "subjectKey" | "stateData" | "triggerContext" | "prompt" | "inputs" | "values" | "loopCounts"
+  >;
+  readonly stepMap: Readonly<Record<string, StepExpressionState>>;
+  readonly workflowValues: WorkflowIR["values"] | undefined;
+}
+
+function buildStepContextMap(
+  steps: readonly WorkflowStepRunRecord[],
+): Readonly<Record<string, StepExpressionState>> {
+  const ordered = [...steps].sort(
+    (left, right) => left.ordinal - right.ordinal || left.attempt - right.attempt,
+  );
+  const map: Record<string, StepExpressionState> = {};
+  for (const step of ordered) {
+    const prev = map[step.stepId];
+    const attempts = Math.max(prev?.attempts ?? 0, step.attempt);
+    if (step.status === "succeeded") {
+      map[step.stepId] = {
+        outcome: step.outcome ?? null,
+        outputs: isRecord(step.output) ? step.output : null,
+        attempts,
+      };
+    } else if (prev === undefined) {
+      map[step.stepId] = {
+        outcome: null,
+        outputs: null,
+        attempts,
+      };
+    } else {
+      map[step.stepId] = {
+        ...prev,
+        attempts,
+      };
+    }
+  }
+  return map;
 }
 
 function resolveWorktree(
   targetWorktree: WorktreeTargetIR | undefined,
   envMatch: CompiledHubConfig["environments"][number] | undefined,
   ctx: IRRenderContext,
-): WorktreeTarget | undefined {
+): { worktree: WorktreeTarget | undefined } | { error: string } {
   if (targetWorktree !== undefined) {
     return materializeIRWorktree(targetWorktree, ctx);
   }
   if (envMatch?.kind === "daemon" && envMatch.worktree !== undefined) {
-    return materializeExecutionWorktree(envMatch.worktree, ctx.executionId);
+    return { worktree: materializeExecutionWorktree(envMatch.worktree, ctx.executionId ?? "") };
   }
-  return undefined;
+  return { worktree: undefined };
 }
 
 function buildNativeAllowOutputs(
@@ -640,40 +748,98 @@ function materializeExecutionWorktree(
   return { ...worktree, newBranch: renderExecutionTemplate(worktree.newBranch, executionId) };
 }
 
-function materializeIRWorktree(worktree: WorktreeTargetIR, ctx: IRRenderContext): WorktreeTarget {
+function parsePositiveIntegerPrNumber(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw > 0 ? raw : undefined;
+  }
+  if (typeof raw === "string" && /^[1-9][0-9]*$/u.test(raw.trim())) {
+    const parsed = Number(raw.trim());
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function materializeIRWorktree(
+  worktree: WorktreeTargetIR,
+  ctx: IRRenderContext,
+): { worktree: WorktreeTarget } | { error: string } {
   switch (worktree.mode) {
     case "branch-off":
       return {
-        mode: "branch-off",
-        newBranch: renderIRString(worktree.newBranch, ctx),
-        ...(worktree.base === undefined ? {} : { base: worktree.base }),
+        worktree: {
+          mode: "branch-off",
+          newBranch: renderIRString(worktree.newBranch, ctx),
+          ...(worktree.base === undefined ? {} : { base: worktree.base }),
+        },
       };
     case "checkout-branch":
       return {
-        mode: "checkout-branch",
-        branch: renderIRString(worktree.branch, ctx),
+        worktree: {
+          mode: "checkout-branch",
+          branch: renderIRString(worktree.branch, ctx),
+        },
       };
     case "checkout-pr": {
-      const prRaw = evaluateIRNode(worktree.prNumber, ctx);
-      const prNumber =
-        typeof prRaw === "number" ? prRaw : Number(renderIRString(worktree.prNumber, ctx));
+      const prRaw = evaluateIRNode(worktree.prNumber, ctx, new Set());
+      const prNumber = parsePositiveIntegerPrNumber(prRaw);
+      if (prNumber === undefined) {
+        return {
+          error: `worktree checkout-pr requires a positive integer prNumber (resolved: ${JSON.stringify(prRaw ?? null)})`,
+        };
+      }
       return {
-        mode: "checkout-pr",
-        prNumber,
+        worktree: {
+          mode: "checkout-pr",
+          prNumber,
+        },
       };
     }
     default:
-      throw new Error("unsupported worktree mode");
+      return { error: "unsupported worktree mode" };
   }
+}
+
+/** Evaluates a workflow IR string expression (e.g., `subject.key`) with `@getpaseo/workflows` semantics. */
+export function evaluateWorkflowIRString(
+  node: ExprNode,
+  context: {
+    readonly event?: Readonly<Record<string, unknown>> | null;
+    readonly prompt?: string;
+    readonly inputs?: Readonly<Record<string, unknown>>;
+    readonly subjectKey?: string | null;
+    readonly subjectData?: Readonly<Record<string, unknown>>;
+    readonly workflowValues?: WorkflowIR["values"];
+  },
+): string {
+  const ctx: IRRenderContext = {
+    executionId: null,
+    run: {
+      subjectKey: context.subjectKey ?? null,
+      stateData: {
+        subjectData: context.subjectData ?? {},
+        ...(context.event === undefined || context.event === null
+          ? {}
+          : { event: { payload: context.event } }),
+      },
+      triggerContext: context.event ?? {},
+      prompt: context.prompt ?? "",
+      inputs: (context.inputs ?? {}) as AcceptedTriggerRunRecord["inputs"],
+      values: {},
+      loopCounts: {},
+    },
+    stepMap: {},
+    workflowValues: context.workflowValues,
+  };
+  return renderIRString(node, ctx);
 }
 
 function readNestedPath(root: unknown, segments: readonly string[]): unknown {
   let cursor: unknown = root;
   for (const segment of segments) {
-    if (!isRecord(cursor)) return undefined;
+    if (!isRecord(cursor) || !Object.hasOwn(cursor, segment)) return null;
     cursor = cursor[segment];
   }
-  return cursor;
+  return cursor === undefined ? null : cursor;
 }
 
 function resolveSubjectOrEventPath(
@@ -687,14 +853,47 @@ function resolveSubjectOrEventPath(
       : readNestedPath(stateData?.["subjectData"], path.path);
   }
   if (path.namespace === "gate") {
-    return isRecord(stateData?.["lastGate"]) ? stateData["lastGate"][path.field] : undefined;
+    return isRecord(stateData?.["lastGate"]) ? (stateData["lastGate"][path.field] ?? null) : null;
   }
   const eventRecord = isRecord(stateData?.["event"]) ? stateData["event"] : undefined;
   const payload = eventRecord?.["payload"] ?? ctx.run.triggerContext;
   return readNestedPath(payload, path.path);
 }
 
-function resolveIRPath(path: ExprPath, ctx: IRRenderContext): unknown {
+function resolveStepsPath(
+  path: Extract<ExprPath, { namespace: "steps" }>,
+  ctx: IRRenderContext,
+): unknown {
+  const step = ctx.stepMap[path.stepId];
+  if (step === undefined) {
+    return path.field === "attempts" ? (ctx.run.loopCounts[path.stepId] ?? 0) : null;
+  }
+  if (path.field === "outputs") {
+    return step.outputs === null ? null : readNestedPath(step.outputs, path.path);
+  }
+  if (path.field === "outcome") {
+    return step.outcome;
+  }
+  return step.attempts;
+}
+
+function resolveValuesPath(name: string, ctx: IRRenderContext, seenValues: Set<string>): unknown {
+  const valueExpr = ctx.workflowValues?.[name];
+  if (valueExpr !== undefined) {
+    if (seenValues.has(name)) {
+      throw new Error(`cyclic value reference: ${name}`);
+    }
+    seenValues.add(name);
+    try {
+      return evaluateIRNode(valueExpr, ctx, seenValues);
+    } finally {
+      seenValues.delete(name);
+    }
+  }
+  return isRecord(ctx.run.values) ? (ctx.run.values[name] ?? null) : null;
+}
+
+function resolveIRPath(path: ExprPath, ctx: IRRenderContext, seenValues: Set<string>): unknown {
   const stateData = isRecord(ctx.run.stateData) ? ctx.run.stateData : undefined;
   switch (path.namespace) {
     case "execution":
@@ -708,35 +907,56 @@ function resolveIRPath(path: ExprPath, ctx: IRRenderContext): unknown {
     case "gate":
       return resolveSubjectOrEventPath(path, ctx, stateData);
     case "steps":
-      return path.field === "attempts" ? (ctx.run.loopCounts[path.stepId] ?? 0) : undefined;
+      return resolveStepsPath(path, ctx);
     case "values":
-      return isRecord(ctx.run.values) ? ctx.run.values[path.name] : undefined;
+      return resolveValuesPath(path.name, ctx, seenValues);
     default:
-      return undefined;
+      return null;
   }
 }
 
-function evaluateIRNode(node: ExprNode, ctx: IRRenderContext): unknown {
+function isTruthyExprValue(value: unknown): boolean {
+  return value !== false && value !== null && value !== undefined && value !== 0 && value !== "";
+}
+
+function sameExprJsonValue(left: unknown, right: unknown): boolean {
+  if (typeof left !== typeof right) return false;
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function evaluateIRNode(node: ExprNode, ctx: IRRenderContext, seenValues: Set<string>): unknown {
   if (node.kind === "literal") return node.value;
-  if (node.kind === "path") return resolveIRPath(node.path, ctx);
-  if (node.kind === "not") return !evaluateIRNode(node.value, ctx);
+  if (node.kind === "path") return resolveIRPath(node.path, ctx, seenValues);
+  if (node.kind === "not") return !isTruthyExprValue(evaluateIRNode(node.value, ctx, seenValues));
   if (node.kind === "binary") {
-    const left = evaluateIRNode(node.left, ctx);
-    if (node.operator === "&&") return left ? evaluateIRNode(node.right, ctx) : left;
-    if (node.operator === "||") return left ? left : evaluateIRNode(node.right, ctx);
-    if (node.operator === "??") {
-      return left === null || left === undefined ? evaluateIRNode(node.right, ctx) : left;
+    const left = evaluateIRNode(node.left, ctx, seenValues);
+    if (node.operator === "&&") {
+      return isTruthyExprValue(left) ? evaluateIRNode(node.right, ctx, seenValues) : left;
     }
-    const right = evaluateIRNode(node.right, ctx);
-    return node.operator === "==" ? left === right : left !== right;
+    if (node.operator === "||") {
+      return isTruthyExprValue(left) ? left : evaluateIRNode(node.right, ctx, seenValues);
+    }
+    if (node.operator === "??") {
+      return left === null || left === undefined
+        ? evaluateIRNode(node.right, ctx, seenValues)
+        : left;
+    }
+    const right = evaluateIRNode(node.right, ctx, seenValues);
+    return node.operator === "=="
+      ? sameExprJsonValue(left, right)
+      : !sameExprJsonValue(left, right);
   }
   return node.parts
-    .map((part) => (typeof part === "string" ? part : renderIRString(part, ctx)))
+    .map((part) => (typeof part === "string" ? part : renderIRString(part, ctx, seenValues)))
     .join("");
 }
 
-function renderIRString(node: ExprNode, ctx: IRRenderContext): string {
-  const evaluated = evaluateIRNode(node, ctx);
+function renderIRString(
+  node: ExprNode,
+  ctx: IRRenderContext,
+  seenValues: Set<string> = new Set(),
+): string {
+  const evaluated = evaluateIRNode(node, ctx, seenValues);
   if (evaluated === null || evaluated === undefined) return "";
   if (
     typeof evaluated === "string" ||
