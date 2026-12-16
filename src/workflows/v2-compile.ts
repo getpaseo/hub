@@ -1,0 +1,259 @@
+import { createHash } from "node:crypto";
+import { load } from "js-yaml";
+import { WorkflowValidationError, type AgentSpecIR, type WorkflowIR } from "@getpaseo/workflows";
+import { compileWorkflowObject, WorkflowYamlError } from "@getpaseo/workflows/yaml";
+import type { CompiledEnvironment } from "../config/compiler.js";
+import type { TriggerAgentConfig } from "../triggers/index.js";
+import {
+  TriggerDocumentError,
+  type TriggerDocumentIssue,
+} from "../triggers/configuration/index.js";
+import { IDENTIFIER } from "../triggers/configuration/schema.js";
+import { toHubJsonRecord } from "./json-bridge.js";
+import { isRecord } from "./step-context.js";
+
+export interface CompiledWorkflowV2AgentTarget {
+  readonly stateId: string;
+  readonly daemonSlug: string;
+  readonly cwd: string;
+  readonly agent: TriggerAgentConfig | undefined;
+}
+
+export interface CompiledWorkflowV2EventBinding {
+  readonly eventName: string;
+  readonly connection?: string;
+  readonly filters?: Readonly<Record<string, unknown>>;
+}
+
+export interface CompiledWorkflowV2Document {
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly workflowIr: WorkflowIR;
+  readonly environments: readonly CompiledEnvironment[];
+  readonly agentTargets: readonly CompiledWorkflowV2AgentTarget[];
+  readonly eventBindings: readonly CompiledWorkflowV2EventBinding[];
+  readonly authoredHash: string;
+}
+
+/** True when raw YAML is a mapping with `version: 2`. */
+export function isWorkflowV2Yaml(yaml: string): boolean {
+  try {
+    const parsed = load(yaml);
+    return isRecord(parsed) && parsed["version"] === 2;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Parses and compiles an explicit `version: 2` workflow YAML document into a validated
+ * `@getpaseo/workflows` `WorkflowIR` plus the daemon environments and event bindings
+ * Hub needs to validate and route it.
+ */
+export function compileWorkflowV2Document(
+  yaml: string,
+  options: { readonly enforceAbsoluteCwd?: boolean } = {},
+): CompiledWorkflowV2Document {
+  const raw = parseRawV2Mapping(yaml);
+  validateV2Envelope(raw);
+  const { version: _version, ...stripped } = raw;
+  const workflowIr = compileWorkflowIr(stripped);
+  const { environments, agentTargets, issues } = collectV2AgentTargets(
+    workflowIr,
+    options.enforceAbsoluteCwd !== false,
+  );
+  if (Object.keys(workflowIr.on).length === 0) {
+    issues.push({ path: ["on"], message: "at least one event is required" });
+  }
+  if (issues.length > 0) {
+    throw new TriggerDocumentError(issues);
+  }
+
+  const eventBindings: CompiledWorkflowV2EventBinding[] = [];
+  for (const [eventName, binding] of Object.entries(workflowIr.on)) {
+    const entry: {
+      eventName: string;
+      connection?: string;
+      filters?: Readonly<Record<string, unknown>>;
+    } = { eventName };
+    if (binding.connection !== undefined) entry.connection = binding.connection;
+    if (binding.filters !== undefined) entry.filters = binding.filters;
+    eventBindings.push(entry);
+  }
+
+  return {
+    name: workflowIr.id,
+    enabled: workflowIr.enabled,
+    workflowIr,
+    environments,
+    agentTargets,
+    eventBindings,
+    authoredHash: createHash("sha256").update(yaml).digest("hex"),
+  };
+}
+
+/** Extracts the runtime signature (targets + agents) to decide whether daemon validation is required. */
+export function workflowV2RuntimeSignature(workflowIr: WorkflowIR): string {
+  const entries = Object.entries(workflowIr.states)
+    .filter(([, step]) => step.kind === "agent")
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([stateId, step]) => ({
+      stateId,
+      target: step.kind === "agent" ? step.target : undefined,
+      agent: step.kind === "agent" ? step.agent : undefined,
+    }));
+  return JSON.stringify(entries);
+}
+
+function parseRawV2Mapping(yaml: string): Record<string, unknown> {
+  let raw: unknown;
+  try {
+    raw = load(yaml);
+  } catch (error) {
+    throw new TriggerDocumentError([
+      { path: [], message: error instanceof Error ? error.message : "invalid YAML" },
+    ]);
+  }
+  if (!isRecord(raw) || raw["version"] !== 2) {
+    throw new TriggerDocumentError([{ path: ["version"], message: "expected version: 2" }]);
+  }
+  return raw;
+}
+
+function readAuthoredName(raw: Record<string, unknown>): string | undefined {
+  if (typeof raw["name"] === "string") return raw["name"];
+  if (typeof raw["id"] === "string") return raw["id"];
+  return undefined;
+}
+
+function validateV2Envelope(raw: Record<string, unknown>): void {
+  const issues: TriggerDocumentIssue[] = [];
+  if (raw["run"] !== undefined) {
+    issues.push({
+      path: ["run"],
+      message: 'version: 2 workflows require "initial" and "states" (not "run")',
+    });
+  }
+  if (typeof raw["initial"] !== "string" || raw["initial"].trim().length === 0) {
+    issues.push({
+      path: ["initial"],
+      message: 'version: 2 workflows require a non-empty "initial" state',
+    });
+  }
+  const rawStates = raw["states"] ?? raw["steps"];
+  if (!isRecord(rawStates) || Object.keys(rawStates).length === 0) {
+    issues.push({
+      path: ["states"],
+      message: 'version: 2 workflows require a non-empty "states" (or "steps") mapping',
+    });
+  }
+  const authoredName = readAuthoredName(raw);
+  if (authoredName === undefined || !IDENTIFIER.test(authoredName)) {
+    issues.push({
+      path: [raw["name"] !== undefined ? "name" : "id"],
+      message: "must match /^[a-z][a-z0-9_-]*$/",
+    });
+  }
+  if (issues.length > 0) {
+    throw new TriggerDocumentError(issues);
+  }
+}
+
+function compileWorkflowIr(stripped: Record<string, unknown>): WorkflowIR {
+  try {
+    return compileWorkflowObject(stripped);
+  } catch (error) {
+    if (error instanceof WorkflowYamlError) {
+      throw new TriggerDocumentError([
+        { path: parseErrorPath(error.path), message: error.message },
+      ]);
+    }
+    if (error instanceof WorkflowValidationError) {
+      throw new TriggerDocumentError(
+        error.issues.map((issue) => ({
+          path: parseErrorPath(issue.path),
+          message: issue.message,
+        })),
+      );
+    }
+    throw new TriggerDocumentError([
+      { path: [], message: error instanceof Error ? error.message : "workflow compilation failed" },
+    ]);
+  }
+}
+
+function collectV2AgentTargets(
+  workflowIr: WorkflowIR,
+  enforceAbsoluteCwd: boolean,
+): {
+  environments: CompiledEnvironment[];
+  agentTargets: CompiledWorkflowV2AgentTarget[];
+  issues: TriggerDocumentIssue[];
+} {
+  const issues: TriggerDocumentIssue[] = [];
+  const environmentsByDaemon = new Map<string, CompiledEnvironment>();
+  const agentTargets: CompiledWorkflowV2AgentTarget[] = [];
+
+  for (const [stateId, step] of Object.entries(workflowIr.states)) {
+    if (step.kind !== "agent") continue;
+    const daemonSlug = step.target?.daemon?.trim() ?? "";
+    const cwd = step.target?.cwd?.trim() ?? "";
+    if (daemonSlug.length === 0) {
+      issues.push({
+        path: ["states", stateId, "target", "daemon"],
+        message: "agent state requires target.daemon",
+      });
+    }
+    if (cwd.length === 0) {
+      issues.push({
+        path: ["states", stateId, "target", "cwd"],
+        message: "agent state requires target.cwd",
+      });
+    } else if (enforceAbsoluteCwd && !cwd.startsWith("/")) {
+      issues.push({
+        path: ["states", stateId, "target", "cwd"],
+        message: "must be an absolute path",
+      });
+    }
+    if (daemonSlug.length > 0 && cwd.length > 0) {
+      if (!environmentsByDaemon.has(daemonSlug)) {
+        environmentsByDaemon.set(daemonSlug, {
+          name: daemonSlug,
+          kind: "daemon",
+          daemon: daemonSlug,
+          cwd,
+        });
+      }
+      agentTargets.push({
+        stateId,
+        daemonSlug,
+        cwd,
+        agent: toTriggerAgentConfig(step.agent),
+      });
+    }
+  }
+  return {
+    environments: Array.from(environmentsByDaemon.values()),
+    agentTargets,
+    issues,
+  };
+}
+
+function toTriggerAgentConfig(agent: AgentSpecIR | undefined): TriggerAgentConfig | undefined {
+  if (agent === undefined) return undefined;
+  return {
+    provider: agent.provider,
+    ...(agent.model === undefined ? {} : { model: agent.model }),
+    ...(agent.mode === undefined ? {} : { mode: agent.mode }),
+    ...(agent.thinkingOptionId === undefined ? {} : { thinkingOptionId: agent.thinkingOptionId }),
+    ...(agent.options === undefined ? {} : { options: toHubJsonRecord(agent.options) }),
+  };
+}
+
+function parseErrorPath(path: string): readonly (string | number)[] {
+  if (path === "$" || path.trim().length === 0) return [];
+  return path
+    .replace(/^\$\.?/u, "")
+    .split(".")
+    .filter((segment) => segment.length > 0);
+}

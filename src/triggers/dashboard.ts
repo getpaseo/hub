@@ -138,7 +138,7 @@ async function triggerView(
     lastRun === undefined
       ? null
       : { status: lastRun.status, receivedAt: lastRun.receivedAt.toISOString() };
-  if (trigger.format === "legacy_multistep") {
+  if (trigger.format === "legacy_multistep" || trigger.format === "workflow_v2") {
     return {
       id: trigger.id,
       name: trigger.name,
@@ -146,7 +146,8 @@ async function triggerView(
       format: trigger.format,
       yaml: revision.yaml,
       updatedAt: trigger.updatedAt.toISOString(),
-      blockers: stringArray(evidence?.["conversionBlockers"]),
+      blockers:
+        trigger.format === "legacy_multistep" ? stringArray(evidence?.["conversionBlockers"]) : [],
       draft: null,
       event,
       provider,

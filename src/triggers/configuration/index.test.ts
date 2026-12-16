@@ -374,6 +374,7 @@ it("applies the continuation default when reading old trigger revisions without 
     sourceEvidence: { kind: "organization_trigger_adapter" },
     rawYaml: trigger,
     normalizedConfiguration: stored,
+    workflowIr: null,
     validationErrors: null,
     contentHash: "original",
     createdByUserId: "user",

@@ -1,4 +1,5 @@
 import { parseTriggerDocument } from "../triggers/configuration/index.js";
+import { isWorkflowV2Yaml, type CompiledWorkflowV2EventBinding } from "../workflows/v2-compile.js";
 import { dump, load } from "js-yaml";
 import { z } from "zod";
 import {
@@ -345,12 +346,14 @@ export function triggerDocumentName(revision: ProjectConfigurationRevisionRecord
 }
 
 function triggerDocument(revision: ProjectConfigurationRevisionRecord) {
+  if (revision.workflowIr !== null) return undefined;
   const adapter = z
     .object({ kind: z.literal("organization_trigger_adapter") })
     .safeParse(revision.sourceEvidence);
   if (!adapter.success) return undefined;
   if (revision.rawYaml === null)
     throw new Error("Trigger revision is missing its authored document");
+  if (isWorkflowV2Yaml(revision.rawYaml)) return undefined;
   // Preserved legacy workflows share the adapter but retain their original run policy.
   const legacy = z.object({ legacy_multistep: z.object({}) }).safeParse(load(revision.rawYaml));
   if (legacy.success) return undefined;
@@ -605,6 +608,158 @@ export async function resolveTriggerConfigurationForOrganization(
       resourceId: route.resourceId,
       configuredEventName: eventByInternalName.get(route.triggerName) ?? route.triggerName,
     })),
+  };
+}
+
+/** Organization-level seam for `version: 2` workflow daemon and route resolution. */
+export async function resolveWorkflowV2ConfigurationForOrganization(
+  database: Database,
+  organizationId: string,
+  input: {
+    readonly environments: readonly CompiledHubConfig["environments"][number][];
+    readonly events: readonly CompiledWorkflowV2EventBinding[];
+  },
+): Promise<
+  | {
+      success: true;
+      configuration: CompiledProjectConfiguration;
+      routes: readonly {
+        provider: ConnectionProvider;
+        connectionId: string;
+        resourceId: string | null;
+        configuredEventName: string;
+      }[];
+    }
+  | {
+      success: false;
+      issues: readonly { path: readonly (string | number)[]; message: string }[];
+    }
+> {
+  const resolved = await resolveCompiledConfiguration(database, organizationId, {
+    environments: [...input.environments],
+    triggers: [],
+  });
+  if (!resolved.success) {
+    return { success: false, issues: resolved.issues };
+  }
+
+  const usage = await database.organizationConnectionUsage(organizationId);
+  const routes: {
+    provider: ConnectionProvider;
+    connectionId: string;
+    resourceId: string | null;
+    configuredEventName: string;
+  }[] = [];
+  const issues: { path: readonly (string | number)[]; message: string }[] = [];
+
+  for (const event of input.events) {
+    const result = await resolveWorkflowV2EventRoute(database, organizationId, usage, event);
+    routes.push(...result.routes);
+    issues.push(...result.issues);
+  }
+
+  if (issues.length > 0) {
+    return { success: false, issues };
+  }
+
+  return {
+    success: true,
+    configuration: { environments: resolved.configuration.environments, triggers: [] },
+    routes,
+  };
+}
+
+function buildWorkflowV2RouteFilter(
+  event: CompiledWorkflowV2EventBinding,
+): CompiledTriggerFilter | undefined {
+  const filterRecord = event.filters;
+  if (filterRecord === undefined && event.connection === undefined) return undefined;
+  return {
+    ...(typeof filterRecord?.["repo"] === "string" ? { repo: filterRecord["repo"] } : {}),
+    ...(typeof filterRecord?.["workspace"] === "string"
+      ? { workspace: filterRecord["workspace"] }
+      : {}),
+    ...(typeof filterRecord?.["guild"] === "string" ? { guild: filterRecord["guild"] } : {}),
+    ...(typeof filterRecord?.["project"] === "string" ? { project: filterRecord["project"] } : {}),
+    ...(event.connection === undefined ? {} : { connection: event.connection }),
+  };
+}
+
+async function resolveWorkflowV2EventRoute(
+  database: Database,
+  organizationId: string,
+  usage: Awaited<ReturnType<Database["organizationConnectionUsage"]>>,
+  event: CompiledWorkflowV2EventBinding,
+): Promise<{
+  routes: {
+    provider: ConnectionProvider;
+    connectionId: string;
+    resourceId: string | null;
+    configuredEventName: string;
+  }[];
+  issues: { path: readonly (string | number)[]; message: string }[];
+}> {
+  const provider = providerForEvent(event.eventName);
+  if (provider === undefined) return { routes: [], issues: [] };
+
+  const filter = buildWorkflowV2RouteFilter(event);
+  const authored = readAuthoredResource(provider, filter);
+  const candidates = connectionCandidates(provider, usage, filter);
+  if (event.connection !== undefined && candidates.length === 0) {
+    return {
+      routes: [],
+      issues: [
+        {
+          path: ["on", event.eventName, "connection"],
+          message: `"${event.connection}" does not match any ${providerLabel(provider)} connection (${formatConnectionCandidates(provider, usage[provider])})`,
+        },
+      ],
+    };
+  }
+  if (authored !== undefined) {
+    const resource = await resolveResource(
+      database,
+      organizationId,
+      provider,
+      authored,
+      new Set(candidates.map((connection) => connection.id)),
+    );
+    if (resource === undefined) {
+      return {
+        routes: [],
+        issues: [
+          {
+            path: ["on", event.eventName, "filters", resourceField(provider)],
+            message: `"${authored}" does not match any ${resourceLabel(provider)} (${await formatResourceCandidates(
+              database,
+              organizationId,
+              provider,
+              candidates,
+            )})`,
+          },
+        ],
+      };
+    }
+    return {
+      routes: [
+        {
+          provider,
+          connectionId: resource.connectionId,
+          resourceId: resource.resourceId,
+          configuredEventName: event.eventName,
+        },
+      ],
+      issues: [],
+    };
+  }
+  return {
+    routes: candidates.map((connection) => ({
+      provider,
+      connectionId: connection.id,
+      resourceId: null,
+      configuredEventName: event.eventName,
+    })),
+    issues: [],
   };
 }
 

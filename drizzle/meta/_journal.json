@@ -393,6 +393,13 @@
       "when": 1796876460738,
       "tag": "0055_clear_daemon_public_keys",
       "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1797435719527,
+      "tag": "0056_workflows_v2",
+      "breakpoints": true
     }
   ]
 }

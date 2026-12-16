@@ -223,7 +223,7 @@ export const TriggerExportSchema = z
     id: z.string().uuid(),
     name: z.string(),
     enabled: z.boolean(),
-    format: z.enum(["single_run", "legacy_multistep"]),
+    format: z.enum(["single_run", "legacy_multistep", "workflow_v2"]),
     yaml: z.string(),
   })
   .strict()
@@ -304,7 +304,16 @@ export const DispatchedManualRunSchema = z
     providerEventReceiptId: z.string().uuid(),
     triggerRunId: z.string().uuid(),
     configuredTriggerName: z.string(),
-    workflowStatus: z.enum(["running", "succeeded", "failed", "timed_out"]),
+    workflowStatus: z.enum([
+      "queued",
+      "running",
+      "waiting",
+      "paused",
+      "succeeded",
+      "failed",
+      "timed_out",
+      "cancelled",
+    ]),
   })
   .strict()
   .openapi("DispatchedManualRun", {

@@ -152,7 +152,16 @@ function connectionFault({ provider, label, status }: HomeSnapshot["connections"
 function Figures({ snapshot }: { snapshot: HomeSnapshot }) {
   const slug = snapshot.organization.slug;
   const { runs, range, daemons } = snapshot;
-  const total = runs.running + runs.succeeded + runs.failed + runs.timed_out + runs.rejected;
+  const total =
+    runs.queued +
+    runs.running +
+    runs.waiting +
+    runs.paused +
+    runs.succeeded +
+    runs.failed +
+    runs.timed_out +
+    runs.cancelled +
+    runs.rejected;
   const failed = runs.failed + runs.timed_out + runs.rejected;
   const online = daemons.filter(({ presence }) => presence === "connected").length;
   return (

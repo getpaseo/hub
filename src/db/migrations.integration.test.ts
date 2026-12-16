@@ -315,7 +315,7 @@ describe("database migration application", () => {
     assert.deepEqual(after, before);
     assert.deepEqual(await historicalShape(fixture.url), {
       authTables: 7,
-      drizzleMigrations: 56,
+      drizzleMigrations: 57,
       legacyArtifacts: null,
       legacyOperatorPrincipals: null,
       bootstrapOrganizationId: fixture.organizationId,
@@ -1480,6 +1480,101 @@ describe("database migration application", () => {
        where table_name = 'daemons' and column_name = 'daemon_public_key'`,
     );
     assert.equal(column.rows[0]?.is_nullable, "YES");
+  }, 120_000);
+
+  it("applies 0056_workflows_v2 cleanly over existing pre-0056 trigger, run, and step rows", async () => {
+    const url = await createHistoricalBaseline({
+      postgres,
+      prefix: "workflows_v2_upgrade",
+      through: "0055_clear_daemon_public_keys",
+    });
+    const orgId = "org-v2-upgrade";
+    const projectId = "60000000-0000-4000-8000-000000000001";
+    const revisionId = "60000000-0000-4000-8000-000000000002";
+    const triggerId = "60000000-0000-4000-8000-000000000003";
+    const triggerRevId = "60000000-0000-4000-8000-000000000004";
+    const receiptId = "60000000-0000-4000-8000-000000000005";
+    const runId = "60000000-0000-4000-8000-000000000006";
+    const stepId = "60000000-0000-4000-8000-000000000007";
+
+    await poolQuery(
+      url,
+      `insert into organization (id, name, slug) values ('${orgId}', 'Upgrade Org', 'upgrade-org');
+       insert into projects (id, organization_id, name, slug, status)
+         values ('${projectId}', '${orgId}', 'Runtime', 'runtime-v1', 'active');
+       insert into project_configuration_revisions
+         (id, project_id, organization_id, version, source_kind, source_evidence, raw_yaml, normalized_configuration, content_hash)
+         values ('${revisionId}', '${projectId}', '${orgId}', 1, 'manual', '{}', '', '{"environments":[],"triggers":[]}', 'h1');
+       update projects set active_configuration_revision_id = '${revisionId}' where id = '${projectId}';
+       insert into organization_triggers (id, organization_id, name, enabled, format, runtime_project_id)
+         values ('${triggerId}', '${orgId}', 'existing-v1', true, 'single_run', '${projectId}');
+       insert into organization_trigger_revisions
+         (id, trigger_id, organization_id, version, yaml, normalized_configuration, content_hash, source_kind, source_evidence)
+         values ('${triggerRevId}', '${triggerId}', '${orgId}', 1, 'name: existing-v1', '{"environments":[],"triggers":[]}', 'h1', 'manual', '{}');
+       update organization_triggers set active_revision_id = '${triggerRevId}' where id = '${triggerId}';
+       insert into provider_event_receipts
+         (id, organization_id, provider, delivery_id, source, payload)
+         values ('${receiptId}', '${orgId}', 'manual', 'pre-0056-delivery', 'manual.run', '{}');
+       insert into trigger_runs
+         (id, organization_id, project_id, configuration_revision_id, provider_event_receipt_id,
+          configured_trigger_name, outcome, status, prompt, inputs, values, trigger_context, output_context, deadline_at)
+         values ('${runId}', '${orgId}', '${projectId}', '${revisionId}', '${receiptId}',
+          'existing-v1', 'accepted', 'running', 'hello', '{}', '{}', '{}', '{}', now() + interval '1 hour');
+       insert into workflow_step_runs (id, trigger_run_id, step_id, ordinal, status)
+         values ('${stepId}', '${runId}', 'run', 0, 'pending');`,
+    );
+
+    const database = await createDatabase(url);
+    try {
+      const existingRun = await poolQuery<{
+        workflow_version: number;
+        loop_counts: unknown;
+        state_data: unknown;
+      }>(
+        url,
+        `select workflow_version, loop_counts, state_data from trigger_runs where id = '${runId}'`,
+      );
+      assert.equal(existingRun.rows[0]?.workflow_version, 1);
+      assert.deepEqual(existingRun.rows[0]?.loop_counts, {});
+      assert.deepEqual(existingRun.rows[0]?.state_data, {});
+
+      const existingStep = await poolQuery<{ attempt: number; active_leases: unknown }>(
+        url,
+        `select attempt, active_leases from workflow_step_runs where id = '${stepId}'`,
+      );
+      assert.equal(existingStep.rows[0]?.attempt, 1);
+      assert.deepEqual(existingStep.rows[0]?.active_leases, []);
+
+      // Multiple attempts of the same step_id on a single run are now allowed.
+      await poolQuery(
+        url,
+        `insert into workflow_step_runs (trigger_run_id, step_id, attempt, ordinal, status)
+         values ('${runId}', 'run', 2, 1, 'waiting')`,
+      );
+
+      // Widened organization_triggers.format accepts 'workflow_v2'.
+      const v2TriggerId = "60000000-0000-4000-8000-000000000008";
+      await poolQuery(
+        url,
+        `insert into organization_triggers (id, organization_id, name, enabled, format, runtime_project_id)
+         values ('${v2TriggerId}', '${orgId}', 'new-v2', true, 'workflow_v2', '${projectId}')`,
+      );
+
+      // New workflow_waits, workflow_gates, and workflow_outputs tables exist.
+      const tables = await poolQuery<{ table_name: string }>(
+        url,
+        `select table_name from information_schema.tables
+         where table_schema = 'public'
+           and table_name in ('workflow_waits', 'workflow_gates', 'workflow_outputs')
+         order by table_name`,
+      );
+      assert.deepEqual(
+        tables.rows.map((r) => r.table_name),
+        ["workflow_gates", "workflow_outputs", "workflow_waits"],
+      );
+    } finally {
+      await database.close();
+    }
   }, 120_000);
 });
 

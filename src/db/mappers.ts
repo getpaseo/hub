@@ -292,6 +292,7 @@ export function toProjectConfigurationRevisionRecord(
     sourceEvidence: row.source_evidence,
     rawYaml: row.raw_yaml,
     normalizedConfiguration: row.normalized_configuration,
+    workflowIr: row.workflow_ir ?? null,
     validationErrors: row.validation_errors,
     contentHash: row.content_hash,
     createdByUserId: row.created_by_user_id,

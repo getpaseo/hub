@@ -75,7 +75,7 @@ export class ScheduleRepository implements ScheduleStore {
              from trigger_runs tr
              join provider_event_receipts r on r.id = tr.provider_event_receipt_id
              where tr.organization_id = $1
-               and tr.status = 'running'
+               and tr.status in ('running', 'waiting', 'paused', 'queued')
                and tr.project_id = $2
                and r.provider = 'schedule'
                and r.source = 'schedule.tick'`,

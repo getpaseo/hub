@@ -2,6 +2,15 @@ import { ExecutionAuthorityRepository } from "../execution-authority/index.js";
 import { ActivityRepository } from "../activity/index.js";
 import { WebhookRepository } from "../triggers/webhook/index.js";
 import { ScheduleRepository } from "../triggers/schedule/index.js";
+import {
+  HubWorkflowStore,
+  type HubWorkflowStoreContract,
+  type HubWorkflowStoreScope,
+} from "../workflows/hub-store.js";
+import {
+  extractWorkflowStepOutcome,
+  isTerminalWorkflowStepStatus,
+} from "../workflows/step-context.js";
 import { acceptWorkflowRun } from "./workflow-intake.js";
 import { randomUUID } from "node:crypto";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
@@ -125,11 +134,21 @@ import type {
 
 const OUTPUT_ATTEMPT_LEASE_MS = 5 * 60_000;
 
+function isTerminalTriggerRunStatus(status: TriggerRunRecord["status"]): boolean {
+  return (
+    status === "succeeded" ||
+    status === "failed" ||
+    status === "timed_out" ||
+    status === "cancelled" ||
+    status === "rejected"
+  );
+}
+
 function transitionWithTerminalRun(
   transition: TransitionAgentExecutionResult,
   run: TriggerRunRecord | undefined,
 ): TransitionAgentExecutionResult {
-  return !transition.transitioned || run === undefined || run.status === "running"
+  return !transition.transitioned || run === undefined || !isTerminalTriggerRunStatus(run.status)
     ? transition
     : { ...transition, terminalRun: run };
 }
@@ -143,6 +162,7 @@ class PgDatabase implements Database {
   readonly webhooks;
   readonly schedules;
   readonly executionAuthority;
+  readonly workflows: HubWorkflowStoreContract;
   private readonly connections;
   private readonly triggerAcceptance;
 
@@ -154,12 +174,17 @@ class PgDatabase implements Database {
     this.webhooks = new WebhookRepository(this.pool);
     this.schedules = new ScheduleRepository(this.pool);
     this.executionAuthority = new ExecutionAuthorityRepository(this.pool);
+    this.workflows = new HubWorkflowStore({ runtime: this.pool, locks: this.locks });
     this.connections = new ConnectionRepository(this.pool, locks);
     this.triggerAcceptance = new ProviderEventAcceptanceRepository(
       this.pool,
       locks,
       this.connections,
     );
+  }
+
+  workflowStore(scope: HubWorkflowStoreScope): HubWorkflowStoreContract {
+    return new HubWorkflowStore({ runtime: this.pool, locks: this.locks, scope });
   }
 
   acceptGitHubEvent(input: AcceptGitHubEventInput) {
@@ -664,15 +689,35 @@ class PgDatabase implements Database {
     leaseMs: number,
     dispatchableDaemonIds: readonly string[] = [],
   ) {
+    return this.claimVersionedWorkflowWakeup(1, now, leaseMs, dispatchableDaemonIds);
+  }
+
+  async claimV2WorkflowWakeup(
+    now: Date,
+    leaseMs: number,
+    dispatchableDaemonIds: readonly string[] = [],
+  ) {
+    return this.claimVersionedWorkflowWakeup(2, now, leaseMs, dispatchableDaemonIds);
+  }
+
+  private async claimVersionedWorkflowWakeup(
+    workflowVersion: 1 | 2,
+    now: Date,
+    leaseMs: number,
+    dispatchableDaemonIds: readonly string[] = [],
+  ) {
     try {
       return await this.pool.transaction(async (client) => {
         const selected = await client.query<WorkflowWakeupRow>(
-          `select * from workflow_wakeups
-         where (available_at <= $1 or waiting_for_daemon_id = any($2::uuid[]))
-           and (lease_expires_at is null or lease_expires_at <= $1)
-         order by available_at, trigger_run_id
-         for update skip locked limit 1`,
-          [now, dispatchableDaemonIds],
+          `select wakeups.*
+           from workflow_wakeups wakeups
+           join trigger_runs runs on runs.id = wakeups.trigger_run_id
+           where runs.workflow_version = $3
+             and (wakeups.available_at <= $1 or wakeups.waiting_for_daemon_id = any($2::uuid[]))
+             and (wakeups.lease_expires_at is null or wakeups.lease_expires_at <= $1)
+           order by wakeups.available_at, wakeups.trigger_run_id
+           for update of wakeups skip locked limit 1`,
+          [now, dispatchableDaemonIds, workflowVersion],
         );
         const wakeup = selected.rows[0];
         if (wakeup === undefined) {
@@ -1142,7 +1187,30 @@ class PgDatabase implements Database {
        select runs.id, $1, null
        from trigger_runs runs
        left join workflow_wakeups wakeups on wakeups.trigger_run_id = runs.id
-       where runs.status = 'running'
+       where runs.workflow_version = 1
+         and runs.status = 'running'
+         and runs.deadline_at > $1
+         and not exists (
+           select 1 from agent_executions executions
+           join workflow_step_runs live_steps on live_steps.id = executions.workflow_step_run_id
+           where live_steps.trigger_run_id = runs.id
+             and executions.status in ('spawning', 'running')
+         )
+         and wakeups.trigger_run_id is null
+       on conflict (trigger_run_id) do nothing`,
+      [now],
+    );
+  }
+
+  async recoverV2WorkflowWakeups(now: Date) {
+    await query(
+      this.pool,
+      `insert into workflow_wakeups (trigger_run_id, available_at, lease_expires_at)
+       select runs.id, $1, null
+       from trigger_runs runs
+       left join workflow_wakeups wakeups on wakeups.trigger_run_id = runs.id
+       where runs.workflow_version = 2
+         and runs.status = 'running'
          and runs.deadline_at > $1
          and not exists (
            select 1 from agent_executions executions
@@ -1162,7 +1230,7 @@ class PgDatabase implements Database {
         const selected = await client.query<TriggerRunRow>(
           `select * from trigger_runs
          where outcome = 'accepted'
-           and status <> 'running'
+           and status in ('succeeded', 'failed', 'timed_out', 'cancelled')
            and terminal_notification_pending_at is not null
            and terminal_notification_delivered_at is null
            and terminal_notification_abandoned_at is null
@@ -1268,7 +1336,8 @@ class PgDatabase implements Database {
     const overdueRuns = await query<{ id: string }>(
       this.pool,
       `select runs.id from trigger_runs runs
-       where runs.outcome = 'accepted' and runs.status = 'running'
+       where runs.workflow_version = 1
+         and runs.outcome = 'accepted' and runs.status = 'running'
          and (
            runs.deadline_at <= $1
            or exists (
@@ -1300,7 +1369,7 @@ class PgDatabase implements Database {
       return await this.pool.transaction(async (client) => {
         const runs = await client.query<TriggerRunRow>(
           `select * from trigger_runs
-           where id = $1 and outcome = 'accepted' and status = 'running'
+           where id = $1 and workflow_version = 1 and outcome = 'accepted' and status = 'running'
            for update skip locked`,
           [triggerRunId],
         );
@@ -3253,18 +3322,19 @@ class PgDatabase implements Database {
       }
       const revisionRows = await client.query<OrganizationTriggerRevisionRow>(
         `insert into organization_trigger_revisions (
-           trigger_id, organization_id, version, yaml, normalized_configuration,
+           trigger_id, organization_id, version, yaml, normalized_configuration, workflow_ir,
            content_hash, source_kind, source_evidence, created_by_user_id
          ) values (
            $1, $2,
            coalesce((select max(version) + 1 from organization_trigger_revisions where trigger_id = $1), 1),
-           $3, $4, $5, $6, $7, $8
+           $3, $4, $5, $6, $7, $8, $9
          ) returning *`,
         [
           trigger.id,
           input.organizationId,
           input.yaml,
           input.normalizedConfiguration,
+          input.workflowIr ?? null,
           input.contentHash,
           input.sourceKind,
           input.sourceEvidence,
@@ -3295,12 +3365,12 @@ class PgDatabase implements Database {
       const runtimeRevisionRows = await client.query<ProjectConfigurationRevisionRow>(
         `insert into project_configuration_revisions (
            project_id, organization_id, version, source_kind, source_evidence, raw_yaml,
-           normalized_configuration, validation_errors, content_hash,
+           normalized_configuration, workflow_ir, validation_errors, content_hash,
            created_by_user_id, received_at, validated_at
          ) values (
            $1, $2,
            coalesce((select max(version) + 1 from project_configuration_revisions where project_id = $1), 1),
-           $3, $4, $5, $6, null, $7, $8, clock_timestamp(), clock_timestamp()
+           $3, $4, $5, $6, $7, null, $8, $9, clock_timestamp(), clock_timestamp()
          ) returning *`,
         [
           trigger.runtime_project_id,
@@ -3309,6 +3379,7 @@ class PgDatabase implements Database {
           { kind: "organization_trigger_adapter", triggerId: trigger.id },
           input.yaml,
           input.normalizedConfiguration,
+          input.workflowIr ?? null,
           input.contentHash,
           input.createdByUserId,
         ],
@@ -3512,14 +3583,14 @@ class PgDatabase implements Database {
       this.pool,
       `insert into project_configuration_revisions (
          project_id, organization_id, version, source_kind, source_evidence, raw_yaml,
-         normalized_configuration, validation_errors, content_hash,
+         normalized_configuration, workflow_ir, validation_errors, content_hash,
          created_by_user_id, received_at, validated_at
        ) select
          $1,
          projects.organization_id,
          coalesce((select max(version) + 1 from project_configuration_revisions where project_id = $1), 1),
-         $2, $3, $4, $5, $6, $7, $8, clock_timestamp(),
-         case when $6::jsonb is null then clock_timestamp() else null end
+         $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp(),
+         case when $7::jsonb is null then clock_timestamp() else null end
        from projects
        where projects.id = $1 and projects.status = 'active'
        returning *`,
@@ -3531,6 +3602,7 @@ class PgDatabase implements Database {
         // A rejected save has no compiled document. The column is not-null, so that is
         // stored as the jsonb value `null` — passing JS null would be SQL NULL.
         input.normalizedConfiguration ?? "null",
+        input.workflowIr ?? null,
         input.validationErrors ?? null,
         input.contentHash,
         input.createdByUserId ?? null,
@@ -4516,6 +4588,11 @@ interface TriggerRunRow extends QueryRow {
   configuration_revision_id: string;
   provider_event_receipt_id: string;
   configured_trigger_name: string;
+  workflow_version: number;
+  subject_key: string | null;
+  current_state: string | null;
+  loop_counts: Record<string, number> | null;
+  state_data: Record<string, unknown> | null;
   outcome: TriggerRunRecord["outcome"];
   status: TriggerRunRecord["status"];
   prompt: string;
@@ -4570,7 +4647,11 @@ interface WorkflowStepRunRow extends QueryRow {
   id: string;
   trigger_run_id: string;
   step_id: string;
+  attempt: number;
   ordinal: number;
+  execution_id: string | null;
+  outcome: string | null;
+  active_leases: readonly import("@getpaseo/workflows").ActiveAuthLease[] | null;
   status: WorkflowStepRunRecord["status"];
   agent_execution_id: string | null;
   output: unknown;
@@ -4626,7 +4707,12 @@ function toTriggerRunRecord(row: TriggerRunRow): TriggerRunRecord {
   const accepted: AcceptedTriggerRunRecord = {
     ...evidence,
     outcome: "accepted",
+    workflowVersion: row.workflow_version ?? 1,
     status: row.status,
+    subjectKey: row.subject_key ?? null,
+    currentState: row.current_state ?? null,
+    loopCounts: row.loop_counts ?? {},
+    stateData: row.state_data ?? {},
     deadlineAt: row.deadline_at,
     deadlineKind: row.deadline_kind,
     failureReason: row.failure_reason,
@@ -4647,7 +4733,11 @@ function toWorkflowStepRunRecord(row: WorkflowStepRunRow): WorkflowStepRunRecord
     id: row.id,
     triggerRunId: row.trigger_run_id,
     stepId: row.step_id,
+    attempt: row.attempt ?? 1,
     ordinal: row.ordinal,
+    executionId: row.execution_id ?? null,
+    outcome: row.outcome ?? null,
+    activeLeases: Array.isArray(row.active_leases) ? row.active_leases : [],
     status: row.status,
     agentExecutionId: row.agent_execution_id,
     output: row.output,
@@ -5084,6 +5174,7 @@ export interface ProjectConfigurationRevisionRow extends QueryRow {
   source_evidence: unknown;
   raw_yaml: string | null;
   normalized_configuration: unknown;
+  workflow_ir?: import("@getpaseo/workflows").WorkflowIR | null;
   validation_errors: unknown;
   content_hash: string;
   created_by_user_id: string | null;
@@ -5097,7 +5188,7 @@ interface OrganizationTriggerRow extends QueryRow {
   organization_id: string;
   name: string;
   enabled: boolean;
-  format: "single_run" | "legacy_multistep";
+  format: "single_run" | "legacy_multistep" | "workflow_v2";
   runtime_project_id: string;
   active_revision_id: string | null;
   created_at: Date;
@@ -5111,6 +5202,7 @@ interface OrganizationTriggerRevisionRow extends QueryRow {
   version: number;
   yaml: string;
   normalized_configuration: unknown;
+  workflow_ir?: import("@getpaseo/workflows").WorkflowIR | null;
   content_hash: string;
   source_kind: "manual" | "github" | "project_migration";
   source_evidence: unknown;
@@ -5206,6 +5298,7 @@ function toOrganizationTriggerRevisionRecord(
     version: row.version,
     yaml: row.yaml,
     normalizedConfiguration: row.normalized_configuration,
+    workflowIr: row.workflow_ir ?? null,
     contentHash: row.content_hash,
     sourceKind: row.source_kind,
     sourceEvidence: row.source_evidence,
@@ -5302,6 +5395,10 @@ async function timeoutWorkflowStepOnClient(
      where id = $1 and status in ('pending', 'running')`,
     [step.id, reason, deadlineKind, observedAt],
   );
+  if (run.workflow_version === 2) {
+    if (run.status === "running") await wakeWorkflowRun(client, run.id, observedAt);
+    return updated;
+  }
   if (run.status === "running") {
     await client.query(
       `update trigger_runs
@@ -5416,6 +5513,27 @@ async function finishWorkflowStepAndRun(
   if (isTerminalWorkflowStepStatus(step.status)) return;
 
   const completedAt = input.observedAt ?? new Date();
+  if (run.workflow_version === 2) {
+    const outcome = extractWorkflowStepOutcome(input);
+    await client.query(
+      `update workflow_step_runs
+       set status = $2, output = $3, outcome = $4, failure_reason = $5,
+           deadline_kind = coalesce($7, deadline_kind), completed_at = $6
+       where id = $1`,
+      [
+        step.id,
+        input.stepStatus,
+        input.stepOutput !== undefined ? input.stepOutput : (input.result ?? null),
+        outcome,
+        input.failureReason ?? null,
+        completedAt,
+        input.deadlineKind ?? null,
+      ],
+    );
+    if (run.status === "running") await wakeWorkflowRun(client, step.trigger_run_id, completedAt);
+    return;
+  }
+
   await client.query(
     `update workflow_step_runs
      set status = $2, output = $3, failure_reason = $4,
@@ -5494,10 +5612,6 @@ async function wakeWorkflowRun(
          lease_expires_at = null, waiting_for_daemon_id = null`,
     [triggerRunId, availableAt],
   );
-}
-
-function isTerminalWorkflowStepStatus(status: WorkflowStepRunRow["status"]): boolean {
-  return status === "succeeded" || status === "failed" || status === "timed_out";
 }
 
 interface GitHubConfigurationTargetRow extends GitHubRepositoryRow {

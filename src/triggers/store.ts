@@ -7,9 +7,16 @@ import type {
 } from "../db/types.js";
 import {
   resolveTriggerConfigurationForOrganization,
+  resolveWorkflowV2ConfigurationForOrganization,
   type CompiledProjectConfiguration,
   type DaemonAgentConfigurationValidator,
 } from "../configuration/store.js";
+import {
+  compileWorkflowV2Document,
+  isWorkflowV2Yaml,
+  workflowV2RuntimeSignature,
+  type CompiledWorkflowV2Document,
+} from "../workflows/v2-compile.js";
 import {
   compileTriggerDocument,
   parseTriggerDocument,
@@ -35,6 +42,9 @@ export function configuredTriggerEvents(
   revision: OrganizationTriggerRevisionRecord | undefined,
 ): readonly string[] {
   if (revision === undefined) return [];
+  if (format === "workflow_v2") {
+    return revision.workflowIr !== null ? Object.keys(revision.workflowIr.on) : [];
+  }
   if (format === "legacy_multistep") {
     const inline = /^on:\s+([a-z]+(?:\.[a-z_]+)+)\s*$/mu.exec(revision.yaml)?.[1];
     const nested = /^on:\s*$[\s\S]*?^\s{2}([a-z]+(?:\.[a-z_]+)+):\s*$/mu.exec(revision.yaml)?.[1];
@@ -80,6 +90,26 @@ export class OrganizationTriggerStore {
       input.yaml,
       previousYaml === undefined ? {} : { previousYaml },
     );
+    if (prepared.format === "workflow_v2") {
+      return this.database.saveOrganizationTrigger({
+        organizationId: this.organizationId,
+        ...(input.triggerId === undefined ? {} : { triggerId: input.triggerId }),
+        name: prepared.name,
+        enabled: prepared.workflow.enabled,
+        format: "workflow_v2",
+        yaml: input.yaml,
+        normalizedConfiguration: prepared.resolved.configuration,
+        workflowIr: prepared.workflow.workflowIr,
+        contentHash: prepared.workflow.authoredHash,
+        sourceKind: input.sourceKind ?? "manual",
+        sourceEvidence: input.sourceEvidence ?? {
+          kind: "manual",
+          authoredFormat: "workflow_v2",
+        },
+        createdByUserId: input.userId,
+        routes: prepared.workflow.enabled ? prepared.resolved.routes : [],
+      });
+    }
     const recurrence = prepared.compiled.authored.on["schedule.tick"]?.recurrence;
     return this.database.saveOrganizationTrigger({
       organizationId: this.organizationId,
@@ -90,6 +120,7 @@ export class OrganizationTriggerStore {
       format: "single_run",
       yaml: input.yaml,
       normalizedConfiguration: prepared.resolved.configuration,
+      workflowIr: null,
       contentHash: prepared.compiled.authoredHash,
       sourceKind: input.sourceKind ?? "manual",
       sourceEvidence: input.sourceEvidence ?? {
@@ -108,6 +139,32 @@ export class OrganizationTriggerStore {
    * skips the daemon — a prompt edit does not need the daemon online, a new agent does.
    */
   async validate(yaml: string, options: { previousYaml?: string } = {}) {
+    if (isWorkflowV2Yaml(yaml)) {
+      const workflow = compileWorkflowV2Document(yaml, {
+        enforceAbsoluteCwd: options.previousYaml !== yaml,
+      });
+      const resolved = await resolveWorkflowV2ConfigurationForOrganization(
+        this.database,
+        this.organizationId,
+        {
+          environments: workflow.environments,
+          events: workflow.eventBindings,
+        },
+      );
+      if (!resolved.success) {
+        throw new TriggerDocumentError(resolved.issues);
+      }
+      if (options.previousYaml === undefined || v2RuntimeChanged(options.previousYaml, workflow)) {
+        await this.validateV2AgainstDaemons(workflow, resolved.configuration);
+      }
+      return {
+        format: "workflow_v2" as const,
+        name: workflow.name,
+        workflow,
+        resolved,
+      };
+    }
+
     const compiled = compileTriggerDocument(yaml);
     if (options.previousYaml !== yaml) validateAuthoringContract(compiled.authored);
     const resolved = await resolveTriggerConfigurationForOrganization(
@@ -124,7 +181,7 @@ export class OrganizationTriggerStore {
     if (options.previousYaml === undefined || runtimeChanged(options.previousYaml, compiled)) {
       await this.validateAgainstDaemon(compiled, resolved.configuration);
     }
-    return { compiled, resolved };
+    return { format: "single_run" as const, name: compiled.authored.name, compiled, resolved };
   }
 
   private async activeYaml(triggerId: string | undefined): Promise<string | undefined> {
@@ -162,6 +219,55 @@ export class OrganizationTriggerStore {
         issues.push(
           ...verdict.issues.map((issue) => ({
             path: [...path, ...issue.path.map(authoredFieldName)],
+            message: issue.message,
+          })),
+        );
+      }
+    }
+    if (issues.length > 0) throw new TriggerDocumentError(issues);
+  }
+
+  private async validateV2AgainstDaemons(
+    workflow: CompiledWorkflowV2Document,
+    configuration: CompiledProjectConfiguration,
+  ): Promise<void> {
+    const daemonIdBySlug = new Map<string, string>();
+    for (const environment of configuration.environments) {
+      if (environment.kind === "daemon") {
+        daemonIdBySlug.set(environment.daemon, environment.daemonId);
+      }
+    }
+    const issues: TriggerDocumentIssue[] = [];
+    for (const target of workflow.agentTargets) {
+      if (target.agent === undefined) continue;
+      const daemonId = daemonIdBySlug.get(target.daemonSlug);
+      if (daemonId === undefined) {
+        issues.push({
+          path: ["states", target.stateId, "target", "daemon"],
+          message: `"${target.daemonSlug}" is unavailable`,
+        });
+        continue;
+      }
+      let verdict: Awaited<
+        ReturnType<DaemonAgentConfigurationValidator["validateAgentConfiguration"]>
+      >;
+      try {
+        verdict = await this.agentValidator.validateAgentConfiguration(
+          { daemonId, cwd: target.cwd },
+          target.agent,
+        );
+      } catch (error) {
+        throw new TriggerDocumentError([
+          {
+            path: ["states", target.stateId, "target", "daemon"],
+            message: daemonUnavailable(target.daemonSlug, error),
+          },
+        ]);
+      }
+      if (!verdict.valid) {
+        issues.push(
+          ...verdict.issues.map((issue) => ({
+            path: ["states", target.stateId, "agent", ...issue.path.map(authoredFieldName)],
             message: issue.message,
           })),
         );
@@ -213,6 +319,18 @@ function runtimeChanged(previousYaml: string, compiled: CompiledTriggerDocument)
   const runtime = (document: TriggerDocument) =>
     JSON.stringify({ target: document.run.target, agent: document.run.agent });
   return runtime(previous) !== runtime(compiled.authored);
+}
+
+function v2RuntimeChanged(previousYaml: string, compiled: CompiledWorkflowV2Document): boolean {
+  try {
+    const previous = compileWorkflowV2Document(previousYaml, { enforceAbsoluteCwd: false });
+    return (
+      workflowV2RuntimeSignature(previous.workflowIr) !==
+      workflowV2RuntimeSignature(compiled.workflowIr)
+    );
+  } catch {
+    return true;
+  }
 }
 
 function validateAuthoringContract(trigger: TriggerDocument): void {
