@@ -1,3 +1,4 @@
+import { splitRequestPath } from "../../../base-path.js";
 import { createFileRoute } from "@tanstack/react-router";
 import { methodNotAllowed } from "../../../http/method-not-allowed.js";
 import { getApplication } from "../../../server/runtime.js";
@@ -8,7 +9,7 @@ export const Route = createFileRoute("/agent-executions/$executionId/mcp")({
       POST: async ({ request }) =>
         (await getApplication()).operations.handleExecutionCapabilities(
           request,
-          new URL(request.url).pathname.split("/")[2] ?? "",
+          splitRequestPath(new URL(request.url).pathname)[2] ?? "",
         ),
       // Stateless MCP: no SSE stream to resume (GET) or session to end
       // (DELETE). Unhandled, these fall through to the SPA render and answer
