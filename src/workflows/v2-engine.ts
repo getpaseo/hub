@@ -11,7 +11,9 @@ import {
   type WorkflowStore,
 } from "@getpaseo/workflows";
 import type { Logger } from "pino";
+import { NormalizedGitHubEventSchema, type NormalizedGitHubEvent } from "../auth/github-events.js";
 import type { JsonValue } from "../config/compiler.js";
+import type { TriggerFilter } from "../config/index.js";
 import { DatabaseUnavailableError } from "../db/errors.js";
 import type {
   AcceptedTriggerRunRecord,
@@ -28,6 +30,9 @@ import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { reportFailure } from "../failures/index.js";
 import { logger as defaultLogger } from "../logger.js";
 import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
+import { GitHubAuthorAssociationSchema } from "../triggers/github/author-association.js";
+import { classifyGitHubEvent } from "../triggers/github/classification.js";
+import { matchTriggers } from "../triggers/github/match.js";
 import type { TriggerDispatchOutcome } from "../triggers/index.js";
 import { evaluateWorkflowIRString, HubAgentRunner } from "./hub-agent-runner.js";
 import { HubGateSink } from "./hub-gate-sink.js";
@@ -126,14 +131,18 @@ export class WorkflowV2Engine {
       throw new DatabaseUnavailableError();
     }
 
-    const normalized = await this.normalizeProviderEvent(database, event);
-    const binding = workflowIr.enabled ? workflowIr.on[event.source] : undefined;
+    const ghEvent = event.source.startsWith("github.") ? toNormalizedGitHubEvent(event) : undefined;
+    const ghSemanticEvent =
+      ghEvent === undefined ? undefined : classifyGitHubEvent(ghEvent).semanticEvent;
+    const normalized = await this.normalizeProviderEvent(database, event, ghEvent, ghSemanticEvent);
 
     if (event.source === "manual.run") {
-      return this.acceptManualTriggerEvent(database, event, normalized, workflowIr, binding);
+      const manualBinding = workflowIr.enabled ? workflowIr.on["manual.run"] : undefined;
+      return this.acceptManualTriggerEvent(database, event, normalized, workflowIr, manualBinding);
     }
 
-    if (binding === undefined) {
+    const matchedBinding = resolveMatchingBinding(workflowIr, event.source, ghSemanticEvent);
+    if (matchedBinding === undefined) {
       const signalResult = await this.ingestSignal(normalized, {
         organizationId: event.organizationId,
         projectId: event.projectId,
@@ -147,7 +156,15 @@ export class WorkflowV2Engine {
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
-    const dropReason = matchBindingOrDropReason(binding, normalized, this.integrations);
+    const dropReason = matchBindingOrDropReason({
+      workflowId: workflowIr.id,
+      matchedEventName: matchedBinding.eventName,
+      binding: matchedBinding.binding,
+      event: normalized,
+      ghEvent,
+      connectionId: event.connectionId,
+      integrations: this.integrations,
+    });
     if (dropReason !== undefined) {
       await database.markProviderEventDropped(event.providerEventReceiptId, dropReason);
       return { providerEventReceiptId: event.providerEventReceiptId };
@@ -922,8 +939,12 @@ export class WorkflowV2Engine {
   private async normalizeProviderEvent(
     database: Database,
     event: DurableProviderEvent,
+    ghEvent?: NormalizedGitHubEvent,
+    ghSemanticEvent?: string,
   ): Promise<NormalizedIntegrationEvent> {
-    const rawPayload = toWorkflowJsonObject(event.payload);
+    const rawPayload = toWorkflowJsonObject(
+      ghEvent !== undefined ? ghEvent.payload : event.payload,
+    );
     let connectionSlug: string | undefined;
     if (event.connectionId !== null) {
       const usage = await database.organizationConnectionUsage(event.organizationId);
@@ -936,7 +957,7 @@ export class WorkflowV2Engine {
 
     return {
       id: event.deliveryId,
-      type: event.source,
+      type: ghSemanticEvent ?? event.source,
       ...(connectionSlug === undefined ? {} : { connection: connectionSlug }),
       ...(actor === undefined ? {} : { actor }),
       payload: rawPayload,
@@ -1032,20 +1053,129 @@ function extractActor(
   return undefined;
 }
 
-function matchBindingOrDropReason(
-  binding: WorkflowIR["on"][string],
-  event: NormalizedIntegrationEvent,
-  integrations: readonly WorkflowIntegration[],
-): ProviderEventDropReasonCode | undefined {
+function resolveMatchingBinding(
+  workflowIr: WorkflowIR,
+  source: string,
+  semanticEvent: string | undefined,
+): { eventName: string; binding: WorkflowIR["on"][string] } | undefined {
+  if (!workflowIr.enabled) return undefined;
+  if (workflowIr.on[source] !== undefined) {
+    return { eventName: source, binding: workflowIr.on[source] };
+  }
+  if (semanticEvent !== undefined && workflowIr.on[semanticEvent] !== undefined) {
+    return { eventName: semanticEvent, binding: workflowIr.on[semanticEvent] };
+  }
+  return undefined;
+}
+
+function githubWebhookEventTypeFromSource(source: string): string {
+  if (source === "github.issue_created" || source === "github.issue_label_added") return "issues";
+  if (
+    source === "github.pull_request_created" ||
+    source === "github.pull_request_ready_for_review" ||
+    source === "github.pull_request_synchronized" ||
+    source === "github.pull_request_label_added"
+  ) {
+    return "pull_request";
+  }
+  if (
+    source === "github.issue_comment_created" ||
+    source === "github.pull_request_comment_created"
+  ) {
+    return "issue_comment";
+  }
+  return source.startsWith("github.") ? source.slice("github.".length) : source;
+}
+
+function toNormalizedGitHubEvent(event: DurableProviderEvent): NormalizedGitHubEvent | undefined {
+  const parsed = NormalizedGitHubEventSchema.safeParse(event.payload);
+  if (parsed.success) return parsed.data;
+  if (!isRecord(event.payload)) return undefined;
+  const repo = readPayloadRepo(event.payload);
+  const resourceNumber = event.resourceId === null ? NaN : Number(event.resourceId);
+  const repositoryRecord = isRecord(event.payload["repository"])
+    ? event.payload["repository"]
+    : undefined;
+  const payloadRepoId =
+    typeof repositoryRecord?.["id"] === "number" ? repositoryRecord["id"] : undefined;
+  const repositoryId =
+    Number.isInteger(resourceNumber) && resourceNumber > 0 ? resourceNumber : (payloadRepoId ?? 1);
+  const installationRecord = isRecord(event.payload["installation"])
+    ? event.payload["installation"]
+    : undefined;
+  const installationId =
+    typeof installationRecord?.["id"] === "number" ? installationRecord["id"] : 0;
+  return {
+    id: event.deliveryId,
+    type: githubWebhookEventTypeFromSource(event.source),
+    repo: repo ?? "",
+    repositoryId,
+    installationId,
+    payload: event.payload,
+    createdAt: event.receivedAt.toISOString(),
+  };
+}
+
+function readStringArray(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) {
+    return undefined;
+  }
+  return value;
+}
+
+function toV1GitHubTriggerFilter(
+  filters: Readonly<Record<string, unknown>> | undefined,
+): TriggerFilter | undefined {
+  if (filters === undefined) return undefined;
+  const rawAssociations = readStringArray(filters["author_associations"]);
+  const authorAssociations = rawAssociations
+    ?.map((entry) => GitHubAuthorAssociationSchema.safeParse(entry))
+    .filter((parsed) => parsed.success)
+    .map((parsed) => parsed.data);
+  if (
+    rawAssociations !== undefined &&
+    (authorAssociations === undefined || authorAssociations.length !== rawAssociations.length)
+  ) {
+    return undefined;
+  }
+  const fromUsers = readStringArray(filters["from_users"]);
+  const labels = readStringArray(filters["labels"]);
+  const excludeLabels = readStringArray(filters["exclude_labels"]);
+  return {
+    ...(typeof filters["repo"] === "string" ? { repo: filters["repo"] } : {}),
+    ...(typeof filters["label"] === "string" ? { label: filters["label"] } : {}),
+    ...(labels === undefined ? {} : { labels }),
+    ...(excludeLabels === undefined ? {} : { exclude_labels: excludeLabels }),
+    ...(fromUsers === undefined ? {} : { from_users: fromUsers }),
+    ...(authorAssociations === undefined ? {} : { author_associations: authorAssociations }),
+    ...(typeof filters["pattern"] === "string" ? { pattern: filters["pattern"] } : {}),
+    ...(typeof filters["contains"] === "string" ? { contains: filters["contains"] } : {}),
+    ...(typeof filters["exclude_contains"] === "string"
+      ? { exclude_contains: filters["exclude_contains"] }
+      : {}),
+  };
+}
+
+function matchBindingOrDropReason(input: {
+  readonly workflowId: string;
+  readonly matchedEventName: string;
+  readonly binding: WorkflowIR["on"][string];
+  readonly event: NormalizedIntegrationEvent;
+  readonly ghEvent: NormalizedGitHubEvent | undefined;
+  readonly connectionId: string | null;
+  readonly integrations: readonly WorkflowIntegration[];
+}): ProviderEventDropReasonCode | undefined {
+  const { workflowId, matchedEventName, binding, event, ghEvent, connectionId, integrations } =
+    input;
   if (binding.connection !== undefined && binding.connection !== event.connection) {
     return "trigger_filters_rejected";
   }
   const filters = binding.filters;
-  const dotIdx = event.type.indexOf(".");
+  const dotIdx = matchedEventName.indexOf(".");
   if (dotIdx > 0) {
-    const integrationId = event.type.slice(0, dotIdx);
+    const integrationId = matchedEventName.slice(0, dotIdx);
     const integration = integrations.find((item) => item.id === integrationId);
-    const triggerSpec = integration?.triggers?.[event.type];
+    const triggerSpec = integration?.triggers?.[matchedEventName];
     if (triggerSpec?.matchFilters !== undefined) {
       return triggerSpec.matchFilters(event, filters ?? {})
         ? undefined
@@ -1053,77 +1183,42 @@ function matchBindingOrDropReason(
     }
   }
 
-  // Without a registered integration trigger matcher, only `github.*` events are admitted
-  // here (and use v1's closed-by-default actor gate requiring `from_users` or `author_associations`).
-  if (!event.type.startsWith("github.") || !admitsGitHubActor(event, filters)) {
+  if (ghEvent === undefined) {
     return "trigger_filters_rejected";
   }
 
-  if (filters === undefined || Object.keys(filters).length === 0) {
-    return undefined;
-  }
-
-  for (const [key, expected] of Object.entries(filters)) {
-    if (!matchFilterEntry(event, key, expected)) {
-      return "trigger_filters_rejected";
-    }
-  }
-  return undefined;
-}
-
-function admitsGitHubActor(
-  event: NormalizedIntegrationEvent,
-  filters: Readonly<Record<string, unknown>> | undefined,
-): boolean {
-  const fromUsers = filters?.["from_users"];
-  const associations = filters?.["author_associations"];
-  if (fromUsers === undefined && associations === undefined) {
-    return false;
-  }
-  if (fromUsers !== undefined && !matchFromUsers(event, fromUsers)) {
-    return false;
-  }
-  if (associations !== undefined && !matchAuthorAssociations(event.payload, associations)) {
-    return false;
-  }
-  return true;
-}
-
-function matchFromUsers(event: NormalizedIntegrationEvent, expected: unknown): boolean {
-  if (!Array.isArray(expected)) return false;
-  if (expected.includes("*")) return true;
-  const login = event.actor?.login;
-  const id = event.actor?.id;
-  return expected.some((item) => item === login || item === id);
-}
-
-function readActorAssociation(payload: Readonly<Record<string, unknown>>): string | undefined {
-  for (const candidate of [
-    payload["author_association"],
-    isRecord(payload["comment"]) ? payload["comment"]["author_association"] : undefined,
-    isRecord(payload["review"]) ? payload["review"]["author_association"] : undefined,
-    isRecord(payload["issue"]) ? payload["issue"]["author_association"] : undefined,
-    isRecord(payload["pull_request"]) ? payload["pull_request"]["author_association"] : undefined,
-  ]) {
-    if (typeof candidate === "string" && candidate.length > 0) return candidate;
-  }
-  return undefined;
-}
-
-function matchAuthorAssociations(
-  payload: Readonly<Record<string, unknown>>,
-  expected: unknown,
-): boolean {
-  if (!Array.isArray(expected)) return false;
-  const association = readActorAssociation(payload);
-  return association !== undefined && expected.includes(association);
-}
-
-function sameLabel(expected: string, actual: string | undefined): boolean {
-  return (
-    actual !== undefined &&
-    expected.localeCompare(actual, undefined, { sensitivity: "accent" }) === 0
+  // Reuse v1's canonical GitHub event classifier and trigger matcher (actor ownership on
+  // author_associations, closed-by-default actor gate, title+body text matching, labels.every).
+  const v1Filter = toV1GitHubTriggerFilter(filters);
+  const matches = matchTriggers(
+    {
+      triggers: [
+        {
+          name: workflowId,
+          on: matchedEventName,
+          ...(v1Filter === undefined ? {} : { filters: v1Filter }),
+        },
+      ],
+    },
+    ghEvent,
+    connectionId,
   );
+  if (matches.length === 0) {
+    return "trigger_filters_rejected";
+  }
+
+  const excludeLabels = v1Filter?.exclude_labels;
+  if (excludeLabels !== undefined && excludeLabels.length > 0) {
+    const classified = classifyGitHubEvent(ghEvent);
+    const hasExcluded = excludeLabels.some((excluded) =>
+      classified.labels.some(
+        (actual) => excluded.localeCompare(actual, undefined, { sensitivity: "accent" }) === 0,
+      ),
+    );
+    if (hasExcluded) return "trigger_filters_rejected";
+  }
+
+  return undefined;
 }
 
 function readPayloadRepo(payload: Readonly<Record<string, unknown>>): string | undefined {
@@ -1133,94 +1228,4 @@ function readPayloadRepo(payload: Readonly<Record<string, unknown>>): string | u
     return repository["full_name"];
   }
   return undefined;
-}
-
-function readPayloadLabelName(payload: Readonly<Record<string, unknown>>): string | undefined {
-  const rawLabel = payload["label"];
-  if (typeof rawLabel === "string") return rawLabel;
-  if (isRecord(rawLabel) && typeof rawLabel["name"] === "string") return rawLabel["name"];
-  return undefined;
-}
-
-function matchGenericPayloadValue(actual: unknown, expected: unknown): boolean {
-  if (Array.isArray(expected)) {
-    if (Array.isArray(actual)) return expected.some((item) => actual.includes(item));
-    return expected.includes(actual);
-  }
-  if (Array.isArray(actual)) return actual.includes(expected);
-  return JSON.stringify(actual) === JSON.stringify(expected);
-}
-
-function matchFilterEntry(
-  event: NormalizedIntegrationEvent,
-  key: string,
-  expected: unknown,
-): boolean {
-  const payload = event.payload;
-  if (key === "repo" && typeof expected === "string") {
-    return readPayloadRepo(payload) === expected;
-  }
-  if (key === "label" && typeof expected === "string") {
-    return sameLabel(expected, readPayloadLabelName(payload));
-  }
-  if (key === "labels" && Array.isArray(expected)) {
-    const actualLabels = extractIssueOrPrLabels(payload);
-    return expected.every(
-      (item) => typeof item === "string" && actualLabels.some((actual) => sameLabel(item, actual)),
-    );
-  }
-  if (key === "exclude_labels" && Array.isArray(expected)) {
-    const actualLabels = extractIssueOrPrLabels(payload);
-    return !expected.some(
-      (item) => typeof item === "string" && actualLabels.some((actual) => sameLabel(item, actual)),
-    );
-  }
-  if (key === "from_users") {
-    return matchFromUsers(event, expected);
-  }
-  if (key === "author_associations") {
-    return matchAuthorAssociations(payload, expected);
-  }
-  if (key === "contains" && typeof expected === "string") {
-    return extractEventText(event).includes(expected);
-  }
-  if (key === "exclude_contains" && typeof expected === "string") {
-    return !extractEventText(event).includes(expected);
-  }
-  if (key === "pattern" && typeof expected === "string") {
-    return extractEventText(event).startsWith(expected);
-  }
-  return matchGenericPayloadValue(payload[key], expected);
-}
-
-function extractIssueOrPrLabels(payload: Readonly<Record<string, unknown>>): string[] {
-  const names: string[] = [];
-  const topLabel = payload["label"];
-  if (typeof topLabel === "string") names.push(topLabel);
-  else if (isRecord(topLabel) && typeof topLabel["name"] === "string") names.push(topLabel["name"]);
-
-  for (const containerKey of ["issue", "pull_request"] as const) {
-    const container = payload[containerKey];
-    if (!isRecord(container) || !Array.isArray(container["labels"])) continue;
-    for (const label of container["labels"]) {
-      if (typeof label === "string") names.push(label);
-      else if (isRecord(label) && typeof label["name"] === "string") names.push(label["name"]);
-    }
-  }
-  return names;
-}
-
-function extractEventText(event: NormalizedIntegrationEvent): string {
-  if (typeof event.prompt === "string" && event.prompt.length > 0) return event.prompt;
-  const payload = event.payload;
-  for (const candidate of [
-    payload["body"],
-    payload["text"],
-    isRecord(payload["comment"]) ? payload["comment"]["body"] : undefined,
-    isRecord(payload["issue"]) ? payload["issue"]["body"] : undefined,
-    isRecord(payload["pull_request"]) ? payload["pull_request"]["body"] : undefined,
-  ]) {
-    if (typeof candidate === "string") return candidate;
-  }
-  return "";
 }

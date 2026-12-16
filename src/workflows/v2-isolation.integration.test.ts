@@ -1081,6 +1081,139 @@ states:
     }
   });
 
+  it("reuses v1 GitHub author_associations ownership and title+body matching on v2 workflows", async () => {
+    const fx = await createPGliteFixture();
+    try {
+      const connectionId = randomUUID();
+      await fx.runtime.query(
+        `insert into github_connections
+           (id, organization_id, slug, installation_id, account_id, account_login, account_type, status)
+         values ($1, $2, 'acme-gh', 99002, '12345', 'acme', 'Organization', 'active')`,
+        [connectionId, fx.organizationId],
+      );
+      await fx.runtime.query(
+        `insert into github_repositories
+           (organization_id, connection_id, repository_id, full_name, default_branch)
+         values ($1, $2, 555002, 'acme/app', 'main')`,
+        [fx.organizationId, connectionId],
+      );
+
+      const ownerOnlyYaml = `version: 2
+name: gh-owner-title-v2
+on:
+  github.issue_label_added:
+    connection: acme-gh
+    filters:
+      repo: acme/app
+      label: factory-v2
+      author_associations:
+        - OWNER
+      pattern: "[paseo]"
+      contains: "Ship v2"
+initial: triage
+states:
+  triage:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "Triage issue #\${{ event.issue.number }}"
+    on:
+      ok:
+        terminal: done
+`;
+      const { trigger } = await fx.triggerStore.save({
+        yaml: ownerOnlyYaml,
+        userId: fx.userId,
+      });
+
+      const launched: LaunchMachineIntent[] = [];
+      const currentTime = new Date("2026-10-01T14:30:00.000Z");
+      const { handler, v2Engine } = createDispatcherWithEngine({
+        database: fx.database,
+        entitlements: fx.entitlements,
+        dispatchableDaemonIds: () => [fx.daemonId],
+        now: () => currentTime,
+        dispatchLaunchMachineIntent: async (intent) => {
+          launched.push(intent);
+          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
+            intent.workflowStepRunId!,
+          );
+          return { execution };
+        },
+      });
+
+      const makeWebhookEnvelope = (deliveryId: string, senderLogin: string) => ({
+        id: deliveryId,
+        type: "issues",
+        repo: "acme/app",
+        repositoryId: 555002,
+        installationId: 99002,
+        createdAt: currentTime.toISOString(),
+        payload: {
+          action: "labeled",
+          label: { name: "factory-v2" },
+          issue: {
+            number: 201,
+            title: "[paseo] Ship v2",
+            body: "body without keyword",
+            user: { login: "mo" },
+            author_association: "OWNER",
+          },
+          repository: { id: 555002, full_name: "acme/app" },
+          sender: { id: 9, login: senderLogin, type: "User" },
+        },
+      });
+
+      // 1. Non-author `ext` labels owner `mo`'s issue -> MUST be rejected under author_associations: [OWNER].
+      const spoofed = await fx.database.acceptGitHubEvent({
+        installationId: 99002,
+        repositoryId: 555002,
+        deliveryId: "gh-v2-ext-label",
+        source: "github.issues",
+        repo: "acme/app",
+        payload: makeWebhookEnvelope("gh-v2-ext-label", "ext"),
+        receivedAt: currentTime,
+      });
+      assert.equal(spoofed.status, "accepted");
+      const spoofedEvent = spoofed.events.find((e) => e.projectId === trigger.runtimeProjectId)!;
+      await handler(spoofedEvent);
+      await v2Engine.processAvailable();
+      assert.equal(launched.length, 0);
+      assert.equal(
+        (await fx.database.findProviderEventReceiptById(spoofed.receiptId))?.droppedReason,
+        "trigger_filters_rejected",
+      );
+
+      // 2. Owner `mo` labels their own issue -> matches author_association AND title pattern/contains!
+      const authentic = await fx.database.acceptGitHubEvent({
+        installationId: 99002,
+        repositoryId: 555002,
+        deliveryId: "gh-v2-owner-label",
+        source: "github.issues",
+        repo: "acme/app",
+        payload: makeWebhookEnvelope("gh-v2-owner-label", "mo"),
+        receivedAt: currentTime,
+      });
+      assert.equal(authentic.status, "accepted");
+      const authenticEvent = authentic.events.find(
+        (e) => e.projectId === trigger.runtimeProjectId,
+      )!;
+      await handler(authenticEvent);
+      await v2Engine.processAvailable();
+      assert.equal(launched.length, 1);
+      assert.equal(launched[0]?.prompt, "Triage issue #201");
+      assert.equal(
+        (await fx.database.findProviderEventReceiptById(authentic.receiptId))?.droppedReason,
+        null,
+      );
+    } finally {
+      await fx.close();
+    }
+  });
+
   it("wires onCancelExecution through real DaemonDispatchLifecycle without double-releasing ExecutionAuthority or sending workflow_failed", async () => {
     const fx = await createPGliteFixture();
     try {

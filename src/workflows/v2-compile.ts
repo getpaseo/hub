@@ -11,6 +11,7 @@ import {
 import { IDENTIFIER } from "../triggers/configuration/schema.js";
 import { toHubJsonRecord } from "./json-bridge.js";
 import { isRecord } from "./step-context.js";
+import { GitHubAuthorAssociationSchema } from "../triggers/github/author-association.js";
 
 export interface CompiledWorkflowV2AgentTarget {
   readonly stateId: string;
@@ -275,21 +276,43 @@ function collectV2EventBindingIssues(
       });
       continue;
     }
-    if (binding.filters === undefined) continue;
-    for (const [key, value] of Object.entries(binding.filters)) {
-      if (STRING_FILTER_KEYS.has(key) && (typeof value !== "string" || value.trim().length === 0)) {
-        issues.push({
-          path: ["on", eventName, "filters", key],
-          message: `filter "${key}" must be a non-empty string`,
-        });
-      } else if (
-        STRING_ARRAY_FILTER_KEYS.has(key) &&
-        (!Array.isArray(value) || !value.every((entry) => typeof entry === "string"))
-      ) {
-        issues.push({
-          path: ["on", eventName, "filters", key],
-          message: `filter "${key}" must be an array of strings`,
-        });
+    if (binding.filters !== undefined) {
+      collectV2FilterIssues(eventName, binding.filters, issues);
+    }
+  }
+}
+
+function collectV2FilterIssues(
+  eventName: string,
+  filters: Readonly<Record<string, unknown>>,
+  issues: TriggerDocumentIssue[],
+): void {
+  for (const [key, value] of Object.entries(filters)) {
+    if (STRING_FILTER_KEYS.has(key) && (typeof value !== "string" || value.trim().length === 0)) {
+      issues.push({
+        path: ["on", eventName, "filters", key],
+        message: `filter "${key}" must be a non-empty string`,
+      });
+      continue;
+    }
+    if (
+      STRING_ARRAY_FILTER_KEYS.has(key) &&
+      (!Array.isArray(value) || !value.every((entry) => typeof entry === "string"))
+    ) {
+      issues.push({
+        path: ["on", eventName, "filters", key],
+        message: `filter "${key}" must be an array of strings`,
+      });
+      continue;
+    }
+    if (key === "author_associations" && Array.isArray(value)) {
+      for (let idx = 0; idx < value.length; idx += 1) {
+        if (!GitHubAuthorAssociationSchema.safeParse(value[idx]).success) {
+          issues.push({
+            path: ["on", eventName, "filters", key, idx],
+            message: `invalid GitHub author_association "${String(value[idx])}"`,
+          });
+        }
       }
     }
   }
