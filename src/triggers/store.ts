@@ -239,7 +239,6 @@ export class OrganizationTriggerStore {
     }
     const issues: TriggerDocumentIssue[] = [];
     for (const target of workflow.agentTargets) {
-      if (target.agent === undefined) continue;
       const daemonId = daemonIdBySlug.get(target.daemonSlug);
       if (daemonId === undefined) {
         issues.push({

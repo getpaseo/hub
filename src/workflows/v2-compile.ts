@@ -38,7 +38,7 @@ export interface CompiledWorkflowV2AgentTarget {
   readonly stateId: string;
   readonly daemonSlug: string;
   readonly cwd: string;
-  readonly agent: TriggerAgentConfig | undefined;
+  readonly agent: TriggerAgentConfig;
 }
 
 export interface CompiledWorkflowV2EventBinding {
@@ -205,6 +205,54 @@ function compileWorkflowIr(stripped: Record<string, unknown>): WorkflowIR {
   }
 }
 
+function collectV2AgentTarget(
+  stateId: string,
+  step: Extract<WorkflowIR["states"][string], { kind: "agent" }>,
+  enforceAbsoluteCwd: boolean,
+  issues: TriggerDocumentIssue[],
+): CompiledWorkflowV2AgentTarget | undefined {
+  const daemonSlug = step.target?.daemon?.trim() ?? "";
+  const cwd = step.target?.cwd?.trim() ?? "";
+  const provider = step.agent?.provider?.trim() ?? "";
+  if (daemonSlug.length === 0) {
+    issues.push({
+      path: ["states", stateId, "target", "daemon"],
+      message: "agent state requires target.daemon",
+    });
+  }
+  if (cwd.length === 0) {
+    issues.push({
+      path: ["states", stateId, "target", "cwd"],
+      message: "agent state requires target.cwd",
+    });
+  } else if (enforceAbsoluteCwd && !cwd.startsWith("/")) {
+    issues.push({
+      path: ["states", stateId, "target", "cwd"],
+      message: "must be an absolute path",
+    });
+  }
+  if (provider.length === 0) {
+    issues.push({
+      path: ["states", stateId, "agent", "provider"],
+      message: "agent state requires agent.provider",
+    });
+  }
+  if (
+    daemonSlug.length === 0 ||
+    cwd.length === 0 ||
+    step.agent === undefined ||
+    provider.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    stateId,
+    daemonSlug,
+    cwd,
+    agent: toTriggerAgentConfig(step.agent, provider),
+  };
+}
+
 function collectV2AgentTargets(
   workflowIr: WorkflowIR,
   enforceAbsoluteCwd: boolean,
@@ -219,41 +267,17 @@ function collectV2AgentTargets(
 
   for (const [stateId, step] of Object.entries(workflowIr.states)) {
     if (step.kind !== "agent") continue;
-    const daemonSlug = step.target?.daemon?.trim() ?? "";
-    const cwd = step.target?.cwd?.trim() ?? "";
-    if (daemonSlug.length === 0) {
-      issues.push({
-        path: ["states", stateId, "target", "daemon"],
-        message: "agent state requires target.daemon",
+    const target = collectV2AgentTarget(stateId, step, enforceAbsoluteCwd, issues);
+    if (target === undefined) continue;
+    if (!environmentsByDaemon.has(target.daemonSlug)) {
+      environmentsByDaemon.set(target.daemonSlug, {
+        name: target.daemonSlug,
+        kind: "daemon",
+        daemon: target.daemonSlug,
+        cwd: target.cwd,
       });
     }
-    if (cwd.length === 0) {
-      issues.push({
-        path: ["states", stateId, "target", "cwd"],
-        message: "agent state requires target.cwd",
-      });
-    } else if (enforceAbsoluteCwd && !cwd.startsWith("/")) {
-      issues.push({
-        path: ["states", stateId, "target", "cwd"],
-        message: "must be an absolute path",
-      });
-    }
-    if (daemonSlug.length > 0 && cwd.length > 0) {
-      if (!environmentsByDaemon.has(daemonSlug)) {
-        environmentsByDaemon.set(daemonSlug, {
-          name: daemonSlug,
-          kind: "daemon",
-          daemon: daemonSlug,
-          cwd,
-        });
-      }
-      agentTargets.push({
-        stateId,
-        daemonSlug,
-        cwd,
-        agent: toTriggerAgentConfig(step.agent),
-      });
-    }
+    agentTargets.push(target);
   }
   return {
     environments: Array.from(environmentsByDaemon.values()),
@@ -262,10 +286,9 @@ function collectV2AgentTargets(
   };
 }
 
-function toTriggerAgentConfig(agent: AgentSpecIR | undefined): TriggerAgentConfig | undefined {
-  if (agent === undefined) return undefined;
+function toTriggerAgentConfig(agent: AgentSpecIR, provider: string): TriggerAgentConfig {
   return {
-    provider: agent.provider,
+    provider,
     ...(agent.model === undefined ? {} : { model: agent.model }),
     ...(agent.mode === undefined ? {} : { mode: agent.mode }),
     ...(agent.thinkingOptionId === undefined ? {} : { thinkingOptionId: agent.thinkingOptionId }),

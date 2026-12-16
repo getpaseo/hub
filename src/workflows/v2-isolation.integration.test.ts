@@ -938,6 +938,35 @@ states:
 `),
         TriggerDocumentError,
       );
+
+      // Agent state without agent.provider is refused at validate time (never silently defaults).
+      let missingProviderError: unknown;
+      try {
+        await fx.triggerStore.validate(`version: 2
+name: missing-agent-provider
+on:
+  manual.run: {}
+initial: a
+states:
+  a:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    prompt: "hi"
+    on:
+      ok:
+        terminal: done
+`);
+      } catch (error) {
+        missingProviderError = error;
+      }
+      assert.ok(missingProviderError instanceof TriggerDocumentError);
+      assert.ok(
+        missingProviderError.issues.some(
+          (issue) => issue.path.join(".") === "states.a.agent.provider",
+        ),
+      );
     } finally {
       await fx.close();
     }

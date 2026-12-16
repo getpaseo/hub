@@ -385,11 +385,17 @@ export class HubAgentRunner implements AgentRunnerContract {
       return parsedTools;
     }
 
+    const parsedAgent = buildNativeAgentConfig(request.agent);
+    if ("error" in parsedAgent) {
+      return parsedAgent;
+    }
+
     const intent = assembleLaunchMachineIntent({
       run,
       stepRun,
       request,
       resolvedTarget,
+      agent: parsedAgent.agent,
       tools: parsedTools.tools,
       deadlineAt,
     });
@@ -540,12 +546,12 @@ function assembleLaunchMachineIntent(input: {
     environmentName: string;
     environment: LaunchMachineIntent["environment"];
   };
+  readonly agent: LaunchMachineIntent["agent"];
   readonly tools: LaunchMachineIntent["tools"];
   readonly deadlineAt: Date;
 }): LaunchMachineIntent {
-  const { run, stepRun, request, resolvedTarget, tools, deadlineAt } = input;
+  const { run, stepRun, request, resolvedTarget, agent, tools, deadlineAt } = input;
   const allowOutputs = buildNativeAllowOutputs(request.allowOutputs);
-  const agent = buildNativeAgentConfig(request.agent);
   const outputSchema =
     request.outputSchema === undefined ? undefined : toHubJsonValue(request.outputSchema);
   const continuation = buildNativeContinuation(
@@ -699,13 +705,21 @@ function buildNativeAllowOutputs(
   return out;
 }
 
-function buildNativeAgentConfig(raw: AgentStepReq["agent"]): LaunchMachineIntent["agent"] {
+function buildNativeAgentConfig(
+  raw: AgentStepReq["agent"],
+): { agent: LaunchMachineIntent["agent"] } | { error: string } {
+  const provider = raw?.provider?.trim() ?? "";
+  if (provider.length === 0) {
+    return { error: "agent state requires agent.provider" };
+  }
   return {
-    provider: raw?.provider ?? "codex",
-    ...(raw?.model === undefined ? {} : { model: raw.model }),
-    ...(raw?.mode === undefined ? {} : { mode: raw.mode }),
-    ...(raw?.thinkingOptionId === undefined ? {} : { thinkingOptionId: raw.thinkingOptionId }),
-    ...(raw?.options === undefined ? {} : { options: toHubJsonRecord(raw.options) }),
+    agent: {
+      provider,
+      ...(raw?.model === undefined ? {} : { model: raw.model }),
+      ...(raw?.mode === undefined ? {} : { mode: raw.mode }),
+      ...(raw?.thinkingOptionId === undefined ? {} : { thinkingOptionId: raw.thinkingOptionId }),
+      ...(raw?.options === undefined ? {} : { options: toHubJsonRecord(raw.options) }),
+    },
   };
 }
 
