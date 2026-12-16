@@ -104,7 +104,6 @@ describe("durable Hub action acknowledgement state", () => {
         triggerContext: {},
         outputContext: {},
         configurationRevisionId: "revision-reconnect",
-        hubConfig: {},
       };
       await database.insertAgentExecution({
         id: EXECUTION_ID,

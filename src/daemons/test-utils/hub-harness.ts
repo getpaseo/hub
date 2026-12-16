@@ -1932,7 +1932,6 @@ export class HubHarness {
       triggerContext: { provider: "manual-discord", deliveryId: randomUUID() },
       outputContext: { channelId: "channel-1" },
       configurationRevisionId: this.configurationRevisionId,
-      hubConfig: { triggers: [{ name: "discord-ping" }] },
     };
   }
 

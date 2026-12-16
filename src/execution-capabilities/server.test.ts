@@ -986,7 +986,6 @@ function launchIntent(
     outputContext: slackOutputContext,
     ...(outputSchema === undefined ? {} : { outputSchema }),
     configurationRevisionId: randomUUID(),
-    hubConfig: {},
   };
 }
 
