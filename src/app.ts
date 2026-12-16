@@ -53,7 +53,7 @@ import type { BrowserOrganizationAccess } from "./auth/browser-organization-acce
 import { createPublicApi, type PublicApi, type PublicApiComposition } from "./public-api/index.js";
 import { createPublicOperations } from "./public-operations/index.js";
 import { createDatabasePublicOperationRepository } from "./public-operations/database-adapter.js";
-import type { WorkflowIntegration } from "@getpaseo/workflows";
+import type { HubWorkflowIntegration } from "./workflows/integration-contract.js";
 import type { EntitlementsService } from "./entitlements/service.js";
 import type { ExecutionAuthority } from "./execution-authority/index.js";
 
@@ -65,7 +65,7 @@ export interface HubRuntimeOptions {
   providers?: readonly TriggerProvider[];
   providerFactories?: readonly TriggerProviderFactory[];
   executionAuthority?: ExecutionAuthority;
-  workflowIntegrations?: readonly WorkflowIntegration[];
+  workflowIntegrations?: readonly HubWorkflowIntegration[];
   attachmentResolvers?: Partial<Record<AttachmentProvider, AttachmentResolver>>;
   connectionsForProject?: TriggerProviderResources["connectionsForProject"];
   configurationRevisionId?: string;

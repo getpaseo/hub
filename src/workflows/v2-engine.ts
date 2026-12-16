@@ -7,7 +7,6 @@ import {
   type NormalizedIntegrationEvent,
   type WorkflowEngine,
   type WorkflowIR,
-  type WorkflowIntegration,
   type WorkflowRunSnapshot,
   type WorkflowStore,
 } from "@getpaseo/workflows";
@@ -29,11 +28,8 @@ import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js
 import type { EntitlementsService } from "../entitlements/service.js";
 import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { reportFailure } from "../failures/index.js";
-import {
-  GITHUB_WORKFLOW_INTEGRATION_ID,
-  isGitHubWaitSignalSource,
-} from "../integrations/github/index.js";
-import type { HubIntegrationStepSpec } from "./integration-contract.js";
+import { GITHUB_WORKFLOW_INTEGRATION_ID } from "../integrations/github/index.js";
+import type { HubWorkflowIntegration } from "./integration-contract.js";
 import { logger as defaultLogger } from "../logger.js";
 import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import { classifyGitHubEvent } from "../triggers/github/classification.js";
@@ -63,7 +59,7 @@ export interface WorkflowV2EngineOptions {
   readonly database: Database | null;
   readonly entitlements: EntitlementsService | null;
   readonly executionAuthority?: ExecutionAuthority;
-  readonly integrations?: readonly WorkflowIntegration[];
+  readonly integrations?: readonly HubWorkflowIntegration[];
   readonly dispatchLaunchMachineIntent?: (intent: LaunchMachineIntent) => Promise<unknown>;
   readonly dispatchableDaemonIds?: () => readonly string[];
   readonly validateLaunchMachineIntent?: (intent: LaunchMachineIntent) => void;
@@ -99,7 +95,7 @@ export class WorkflowV2Engine {
   private readonly integrationPollIntervalMs: number | undefined;
   private readonly now: () => Date;
   private readonly logger: Pick<Logger, "info" | "warn" | "error">;
-  private readonly integrations: readonly WorkflowIntegration[];
+  private readonly integrations: readonly HubWorkflowIntegration[];
   private readonly gateSink: HubGateSink;
   private worker: ReturnType<typeof setInterval> | undefined;
   private inFlight: Promise<void> | undefined;
@@ -208,7 +204,7 @@ export class WorkflowV2Engine {
       integrations: this.integrations,
     });
     if (dropReason !== undefined) {
-      const enqueued = isGitHubWaitSignalSource(event.source) ? await enqueueSignal() : false;
+      const enqueued = this.acceptsSignalSource(event.source) ? await enqueueSignal() : false;
       if (enqueued) {
         await markHandled();
       } else {
@@ -217,7 +213,7 @@ export class WorkflowV2Engine {
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
-    if (isGitHubWaitSignalSource(event.source)) {
+    if (this.acceptsSignalSource(event.source)) {
       await enqueueSignal();
     }
 
@@ -243,6 +239,11 @@ export class WorkflowV2Engine {
     await this.acceptAndEnqueueRun(database, scopedStore, workflowIr, normalized, {});
     await markHandled();
     return { providerEventReceiptId: event.providerEventReceiptId };
+  }
+
+  /** Returns true when any registered Hub integration accepts `source` as a wait signal. */
+  acceptsSignalSource(source: string): boolean {
+    return this.integrations.some((item) => item.acceptsSignalSource?.(source) === true);
   }
 
   /**
@@ -291,7 +292,7 @@ export class WorkflowV2Engine {
       const wait = entry.wait;
       if (wait.kind !== "integration") continue;
       const integration = this.integrations.find((item) => item.id === wait.integrationId);
-      const stepSpec = integration?.steps?.[wait.stepName] as HubIntegrationStepSpec | undefined;
+      const stepSpec = integration?.steps?.[wait.stepName];
       if (stepSpec?.onEvent === undefined) continue;
       if (
         stepSpec.matchesWaitEvent !== undefined &&
@@ -456,7 +457,7 @@ export class WorkflowV2Engine {
 
     for (const entry of waits) {
       const integration = this.integrations.find((item) => item.id === entry.integrationId);
-      const stepSpec = integration?.steps?.[entry.stepName] as HubIntegrationStepSpec | undefined;
+      const stepSpec = integration?.steps?.[entry.stepName];
       const waitPoll = stepSpec?.waitPoll;
       if (waitPoll === undefined) continue;
       if (entry.wakeAt !== undefined && entry.wakeAt.getTime() <= now.getTime()) {
@@ -1310,7 +1311,7 @@ function matchBindingOrDropReason(input: {
   readonly event: NormalizedIntegrationEvent;
   readonly ghEvent: NormalizedGitHubEvent | undefined;
   readonly connectionId: string | null;
-  readonly integrations: readonly WorkflowIntegration[];
+  readonly integrations: readonly HubWorkflowIntegration[];
 }): ProviderEventDropReasonCode | undefined {
   const { workflowId, matchedEventName, binding, event, ghEvent, connectionId, integrations } =
     input;

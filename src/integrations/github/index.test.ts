@@ -9,16 +9,15 @@ import type {
   NormalizedIntegrationEvent,
 } from "@getpaseo/workflows";
 import {
-  buildWaitCiKey,
   createGitHubWorkflowIntegration,
   createOctokitGitHubWorkflowApiClient,
-  GITHUB_WAIT_CI_POLL_EVENT,
   type GitHubCheckRun,
   type GitHubCombinedStatus,
   type GitHubMergePullRequestResult,
   type GitHubPullRequestState,
   type GitHubWorkflowApiClient,
 } from "./index.js";
+import { buildWaitCiKey, GITHUB_WAIT_CI_POLL_EVENT } from "./internal/webhook-match.js";
 
 function createTestContext(
   connections: readonly IntegrationConnectionRecord[] = [

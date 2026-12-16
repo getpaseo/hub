@@ -245,6 +245,7 @@ class PgDatabase implements Database {
           select 1 from trigger_runs
           where provider_event_receipt_id = $1
             and outcome = 'accepted'
+            and workflow_version = 2
         )`,
       [providerEventReceiptId, reason],
     );

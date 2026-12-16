@@ -1518,7 +1518,11 @@ class MemoryDatabase implements Database {
     if (receipt === undefined)
       throw new Error(`provider event receipt not found: ${providerEventReceiptId}`);
     for (const run of this.triggerRuns.values()) {
-      if (run.providerEventReceiptId === providerEventReceiptId && run.outcome === "accepted") {
+      if (
+        run.providerEventReceiptId === providerEventReceiptId &&
+        run.outcome === "accepted" &&
+        run.workflowVersion === 2
+      ) {
         return;
       }
     }

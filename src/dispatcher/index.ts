@@ -1,8 +1,6 @@
-import type { WorkflowIntegration } from "@getpaseo/workflows";
 import type { AgentExecutionRecord, Database, DurableProviderEvent } from "../db/types.js";
 import type { EntitlementsService } from "../entitlements/service.js";
 import type { ExecutionAuthority } from "../execution-authority/index.js";
-import { isGitHubWaitSignalSource } from "../integrations/github/index.js";
 import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import type { TriggerHandler, TriggerProvider } from "../triggers/index.js";
 import {
@@ -10,6 +8,7 @@ import {
   DurableWorkflowEngine,
   type DurableWorkflowEngineOptions,
 } from "../workflows/engine.js";
+import type { HubWorkflowIntegration } from "../workflows/integration-contract.js";
 import { WorkflowV2Engine, type WorkflowV2EngineOptions } from "../workflows/v2-engine.js";
 import type { LaunchMachineIntent } from "./launch-machine-intent.js";
 
@@ -23,7 +22,7 @@ export interface DispatcherOptions {
   entitlements: EntitlementsService | null;
   providers?: readonly TriggerProvider[];
   executionAuthority?: ExecutionAuthority;
-  integrations?: readonly WorkflowIntegration[];
+  integrations?: readonly HubWorkflowIntegration[];
   dispatchLaunchMachineIntent?: (intent: LaunchMachineIntent) => Promise<unknown>;
   dispatchableDaemonIds?: DurableWorkflowEngineOptions["dispatchableDaemonIds"];
   validateLaunchMachineIntent?: DurableWorkflowEngineOptions["validateLaunchMachineIntent"];
@@ -71,13 +70,24 @@ export function createDispatcherWithEngine(options: DispatcherOptions): {
 
   const handler: TriggerHandler = async (event) => {
     if (options.database !== null) {
+      if (event.signalOnly === true) {
+        const enqueued = await enqueueSignalOnce(event);
+        if (!enqueued) {
+          await receiptGuard.markDroppedFromV2(
+            event.providerEventReceiptId,
+            "no_trigger_for_source",
+          );
+        }
+        return { providerEventReceiptId: event.providerEventReceiptId };
+      }
       const revision = await options.database.findProjectConfigurationRevision(
         event.projectId,
         event.configurationRevisionId,
       );
-      if (revision?.workflowIr !== null && revision?.workflowIr !== undefined) {
+      const workflowIr = revision?.workflowIr;
+      if (workflowIr !== null && workflowIr !== undefined) {
         return receiptGuard.trackInFlight(event.providerEventReceiptId, () =>
-          v2Engine.handleTriggerEvent(event, revision.workflowIr!, {
+          v2Engine.handleTriggerEvent(event, workflowIr, {
             enqueueSignal: () => enqueueSignalOnce(event),
             onReceiptHandled: (receiptId) => receiptGuard.markHandledByV2(receiptId),
             onReceiptDropped: (receiptId, reason) =>
@@ -85,7 +95,7 @@ export function createDispatcherWithEngine(options: DispatcherOptions): {
           }),
         );
       }
-      if (isGitHubWaitSignalSource(event.source)) {
+      if (v2Engine.acceptsSignalSource(event.source)) {
         await enqueueSignalOnce(event);
       }
     }

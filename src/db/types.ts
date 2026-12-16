@@ -616,6 +616,8 @@ export interface DurableProviderEvent {
   receivedAt: Date;
   connectionId: string | null;
   resourceId: string | null;
+  /** True when the route exists solely to wake a suspended v2 workflow wait (never starts new runs). */
+  signalOnly?: boolean;
 }
 
 export type ProviderEventAcceptance =

@@ -1335,4 +1335,204 @@ states:
       await fx.close();
     }
   });
+
+  it("does not route non-signal webhooks to a stale revision while wait_ci is suspended", async () => {
+    const fx = await createGitHubV2Fixture();
+    try {
+      const v1LabelYaml = `version: 2
+name: stale-rev-wait-ci
+on:
+  github.issue_label_added:
+    filters:
+      repo: getpaseo/paseo
+      label: run-ci
+      from_users: [boudra]
+initial: wait_ci
+states:
+  wait_ci:
+    kind: github.wait_ci
+    timeout: 90m
+    input:
+      connection: getpaseo
+      repo: getpaseo/paseo
+      pr_number: 99
+      head_sha: sha-99
+    on:
+      green:
+        terminal: done
+      red:
+        terminal: failed
+      dirty_or_behind:
+        terminal: failed
+      timeout:
+        terminal: failed
+`;
+      const deployed = await fx.triggerStore.save({
+        yaml: v1LabelYaml,
+        userId: fx.userId,
+      });
+
+      const ghClient = new InjectableGitHubApiClient();
+      ghClient.pr.number = 99;
+      ghClient.pr.headSha = "sha-99";
+      ghClient.checkRuns = [{ id: 1, name: "ci", status: "in_progress", conclusion: null }];
+
+      const now = new Date("2026-10-01T16:00:00.000Z");
+      const { handler, v2Engine } = createDispatcherWithEngine({
+        database: fx.database,
+        entitlements: fx.entitlements,
+        integrations: [createGitHubWorkflowIntegration({ client: ghClient })],
+        dispatchableDaemonIds: () => [fx.daemonId],
+        now: () => now,
+      });
+
+      // Start run on revision 1 via issue_label_added -> suspends in wait_ci.
+      const startAccepted = await fx.database.acceptGitHubEvent({
+        installationId: fx.installationId,
+        repositoryId: fx.repositoryId,
+        deliveryId: "stale-rev-start-1",
+        signatureHash: "sig-stale-1",
+        source: "github.issues",
+        repo: "getpaseo/paseo",
+        payload: {
+          id: "stale-rev-start-1",
+          type: "issues",
+          repo: "getpaseo/paseo",
+          repositoryId: fx.repositoryId,
+          installationId: fx.installationId,
+          payload: {
+            action: "labeled",
+            label: { name: "run-ci" },
+            issue: {
+              number: 99,
+              title: "Test",
+              user: { login: "boudra" },
+              labels: [{ name: "run-ci" }],
+            },
+            sender: { id: 101, login: "boudra", type: "User" },
+            repository: { id: fx.repositoryId, full_name: "getpaseo/paseo" },
+            installation: { id: fx.installationId },
+          },
+          createdAt: now.toISOString(),
+        },
+        receivedAt: now,
+      });
+      assert.equal(startAccepted.status, "accepted");
+      for (const ev of startAccepted.events) {
+        await handler(ev);
+      }
+      await v2Engine.processAvailable();
+      const [suspendedRun] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+        startAccepted.receiptId,
+      );
+      assert.ok(suspendedRun !== undefined);
+      assert.equal(suspendedRun.status, "waiting");
+
+      // Deploy revision 2 removing the github.issue_label_added trigger completely.
+      await fx.triggerStore.save({
+        triggerId: deployed.trigger.id,
+        yaml: `version: 2
+name: stale-rev-wait-ci
+on:
+  manual.run: {}
+initial: wait_ci
+states:
+  wait_ci:
+    kind: github.wait_ci
+    timeout: 90m
+    input:
+      connection: getpaseo
+      repo: getpaseo/paseo
+      pr_number: 99
+      head_sha: sha-99
+    on:
+      green:
+        terminal: done
+      red:
+        terminal: failed
+      dirty_or_behind:
+        terminal: failed
+      timeout:
+        terminal: failed
+`,
+        userId: fx.userId,
+      });
+
+      // A new issue_label_added webhook must drop as no_project_route — never hit stale revision 1.
+      const nonSignalAccepted = await fx.database.acceptGitHubEvent({
+        installationId: fx.installationId,
+        repositoryId: fx.repositoryId,
+        deliveryId: "stale-rev-label-after-removal",
+        signatureHash: "sig-stale-2",
+        source: "github.issues",
+        repo: "getpaseo/paseo",
+        payload: {
+          id: "stale-rev-label-after-removal",
+          type: "issues",
+          repo: "getpaseo/paseo",
+          repositoryId: fx.repositoryId,
+          installationId: fx.installationId,
+          payload: {
+            action: "labeled",
+            label: { name: "run-ci" },
+            issue: {
+              number: 100,
+              title: "Test 2",
+              user: { login: "boudra" },
+              labels: [{ name: "run-ci" }],
+            },
+            sender: { id: 101, login: "boudra", type: "User" },
+            repository: { id: fx.repositoryId, full_name: "getpaseo/paseo" },
+            installation: { id: fx.installationId },
+          },
+          createdAt: now.toISOString(),
+        },
+        receivedAt: now,
+      });
+      assert.equal(nonSignalAccepted.status, "dropped");
+      assert.equal(nonSignalAccepted.reason, "no_project_route");
+
+      // A check_suite signal webhook STILL routes as signalOnly and wakes the suspended wait_ci.
+      ghClient.checkRuns = [{ id: 1, name: "ci", status: "completed", conclusion: "success" }];
+      const signalAccepted = await fx.database.acceptGitHubEvent({
+        installationId: fx.installationId,
+        repositoryId: fx.repositoryId,
+        deliveryId: "stale-rev-check-suite-green",
+        signatureHash: "sig-stale-3",
+        source: "github.check_suite",
+        repo: "getpaseo/paseo",
+        payload: {
+          id: "stale-rev-check-suite-green",
+          type: "check_suite",
+          repo: "getpaseo/paseo",
+          repositoryId: fx.repositoryId,
+          installationId: fx.installationId,
+          payload: {
+            action: "completed",
+            repository: { id: fx.repositoryId, full_name: "getpaseo/paseo" },
+            installation: { id: fx.installationId },
+            check_suite: { head_sha: "sha-99", pull_requests: [{ number: 99 }] },
+          },
+          createdAt: now.toISOString(),
+        },
+        receivedAt: now,
+      });
+      assert.equal(signalAccepted.status, "accepted");
+      assert.equal(signalAccepted.events.length, 1);
+      assert.equal(signalAccepted.events[0]?.signalOnly, true);
+      for (const ev of signalAccepted.events) {
+        await handler(ev);
+      }
+      await v2Engine.processAvailable();
+
+      const completed = await fx.database.findTriggerRunById(suspendedRun.id);
+      assert.equal(completed?.status, "succeeded");
+      const runsForSignalReceipt = await fx.database.findTriggerRunsByProviderEventReceiptId(
+        signalAccepted.receiptId,
+      );
+      assert.equal(runsForSignalReceipt.length, 0);
+    } finally {
+      await fx.close();
+    }
+  });
 });

@@ -1,5 +1,9 @@
 import type { Locks } from "./runtime/locks/index.js";
 import { and, eq, isNull, or, lte, sql, isNotNull } from "drizzle-orm";
+import {
+  GITHUB_WORKFLOW_INTEGRATION_ID,
+  isGitHubWaitSignalSource,
+} from "../integrations/github/index.js";
 import { linearConnectionRequiresReauthorization } from "../providers/linear/client.js";
 import type { DatabaseRuntime, DrizzleHandle } from "./runtime/index.js";
 import * as schema from "./schema.js";
@@ -124,18 +128,19 @@ export class ProviderEventAcceptanceRepository {
           ),
         );
 
-      const waitRoutes =
-        provider === "github" && typeof input.repo === "string" && input.repo.length > 0
-          ? await findSuspendedV2GitHubWaitRoutes(
-              transaction,
-              connection.organizationId,
-              connection.id,
-              resourceId === undefined ? null : String(resourceId),
-              input.repo,
-            )
-          : [];
+      const waitRoutes = await findSuspendedV2WaitRoutes(
+        transaction,
+        provider,
+        connection.organizationId,
+        connection.id,
+        resourceId === undefined ? null : String(resourceId),
+        input,
+      );
 
-      const selectedRoutes = selectFirstRoutePerProject([...routes, ...waitRoutes]);
+      const selectedRoutes = selectFirstRoutePerProject<AcceptedRouteCandidate>([
+        ...routes,
+        ...waitRoutes,
+      ]);
       if (selectedRoutes.length === 0) {
         const reason = "no_project_route";
         await transaction
@@ -158,18 +163,7 @@ export class ProviderEventAcceptanceRepository {
 
       return {
         status: "accepted",
-        events: acceptedRoutes.map((route) => ({
-          providerEventReceiptId: receipt.id,
-          organizationId: connection.organizationId,
-          projectId: route.projectId,
-          configurationRevisionId: route.configurationRevisionId,
-          deliveryId: input.deliveryId,
-          source: input.source,
-          payload: input.payload,
-          receivedAt: input.receivedAt,
-          connectionId: route.connectionId,
-          resourceId: route.resourceId,
-        })),
+        events: buildAcceptedEvents(receipt.id, connection.organizationId, input, selectedRoutes),
         receiptId: receipt.id,
       };
     });
@@ -688,20 +682,60 @@ async function auditGitHubLifecycle(
   });
 }
 
-async function findSuspendedV2GitHubWaitRoutes(
+interface AcceptedRouteCandidate {
+  projectId: string;
+  revisionId: string;
+  connectionId: string;
+  resourceId: string | null;
+  signalOnly?: boolean;
+}
+
+function buildAcceptedEvents(
+  receiptId: string,
+  organizationId: string,
+  input: {
+    deliveryId: string;
+    source: string;
+    payload: unknown;
+    receivedAt: Date;
+  },
+  selectedRoutes: readonly AcceptedRouteCandidate[],
+): import("./types.js").DurableProviderEvent[] {
+  const events: import("./types.js").DurableProviderEvent[] = [];
+  for (const route of selectedRoutes) {
+    events.push({
+      providerEventReceiptId: receiptId,
+      organizationId,
+      projectId: route.projectId,
+      configurationRevisionId: route.revisionId,
+      deliveryId: input.deliveryId,
+      source: input.source,
+      payload: input.payload,
+      receivedAt: input.receivedAt,
+      connectionId: route.connectionId,
+      resourceId: route.resourceId,
+      ...(route.signalOnly === true ? { signalOnly: true } : {}),
+    });
+  }
+  return events;
+}
+
+async function findSuspendedV2WaitRoutes(
   transaction: HubTransaction,
+  provider: "github" | "slack" | "discord" | "linear",
   organizationId: string,
   connectionId: string,
   resourceId: string | null,
-  repoFullName: string,
-): Promise<
-  Array<{
-    projectId: string;
-    revisionId: string;
-    connectionId: string;
-    resourceId: string | null;
-  }>
-> {
+  input: Pick<ProviderEventEvidence, "source" | "repo">,
+): Promise<AcceptedRouteCandidate[]> {
+  if (
+    provider !== GITHUB_WORKFLOW_INTEGRATION_ID ||
+    !isGitHubWaitSignalSource(input.source) ||
+    typeof input.repo !== "string" ||
+    input.repo.length === 0
+  ) {
+    return [];
+  }
   const rows = await transaction
     .select({
       projectId: schema.triggerRuns.projectId,
@@ -721,8 +755,8 @@ async function findSuspendedV2GitHubWaitRoutes(
         or(eq(schema.triggerRuns.status, "waiting"), eq(schema.triggerRuns.status, "paused")),
         eq(schema.workflowStepRuns.status, "waiting"),
         eq(schema.workflowWaits.kind, "integration"),
-        eq(schema.workflowWaits.integrationId, "github"),
-        sql`lower(coalesce(${schema.workflowWaits.waitInput}->>'repo', '')) = lower(${repoFullName})`,
+        eq(schema.workflowWaits.integrationId, GITHUB_WORKFLOW_INTEGRATION_ID),
+        sql`lower(coalesce(${schema.workflowWaits.waitInput}->>'repo', '')) = lower(${input.repo})`,
       ),
     );
   return rows.map((row) => ({
@@ -730,6 +764,7 @@ async function findSuspendedV2GitHubWaitRoutes(
     revisionId: row.revisionId,
     connectionId,
     resourceId,
+    signalOnly: true,
   }));
 }
 
