@@ -21,6 +21,7 @@ import { createGitHubConfigurationProvider } from "./configuration.js";
 import type { ConnectionResolutionContext } from "../../config/connections.js";
 import type { ProjectConfigurationStore } from "../../configuration/store.js";
 import { replyOutputTool } from "../../execution-capabilities/outputs.js";
+import { createOctokitGitHubWorkflowApiClient } from "../../integrations/github/index.js";
 import { createGitHubReplyExecutor, githubReplyAvailable } from "../../triggers/github/reply.js";
 
 export interface GitHubRegistrationConfiguration {
@@ -219,6 +220,7 @@ export function createGitHubRegistration(
         },
         revoke: (token) => appAuth.revokeInstallationToken(token),
       },
+      githubWorkflowClient: createOctokitGitHubWorkflowApiClient({ appAuth }),
     },
     triggerProviders: [
       ({ configurationStoreForProject }) => {

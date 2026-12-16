@@ -124,7 +124,18 @@ export class ProviderEventAcceptanceRepository {
           ),
         );
 
-      const selectedRoutes = selectFirstRoutePerProject(routes);
+      const waitRoutes =
+        provider === "github" && typeof input.repo === "string" && input.repo.length > 0
+          ? await findSuspendedV2GitHubWaitRoutes(
+              transaction,
+              connection.organizationId,
+              connection.id,
+              resourceId === undefined ? null : String(resourceId),
+              input.repo,
+            )
+          : [];
+
+      const selectedRoutes = selectFirstRoutePerProject([...routes, ...waitRoutes]);
       if (selectedRoutes.length === 0) {
         const reason = "no_project_route";
         await transaction
@@ -675,6 +686,51 @@ async function auditGitHubLifecycle(
       dropReason: GITHUB_LIFECYCLE,
     },
   });
+}
+
+async function findSuspendedV2GitHubWaitRoutes(
+  transaction: HubTransaction,
+  organizationId: string,
+  connectionId: string,
+  resourceId: string | null,
+  repoFullName: string,
+): Promise<
+  Array<{
+    projectId: string;
+    revisionId: string;
+    connectionId: string;
+    resourceId: string | null;
+  }>
+> {
+  const rows = await transaction
+    .select({
+      projectId: schema.triggerRuns.projectId,
+      revisionId: schema.triggerRuns.configurationRevisionId,
+    })
+    .from(schema.workflowWaits)
+    .innerJoin(
+      schema.workflowStepRuns,
+      eq(schema.workflowStepRuns.id, schema.workflowWaits.stepAttemptId),
+    )
+    .innerJoin(schema.triggerRuns, eq(schema.triggerRuns.id, schema.workflowWaits.triggerRunId))
+    .where(
+      and(
+        eq(schema.triggerRuns.organizationId, organizationId),
+        eq(schema.triggerRuns.workflowVersion, 2),
+        eq(schema.triggerRuns.outcome, "accepted"),
+        or(eq(schema.triggerRuns.status, "waiting"), eq(schema.triggerRuns.status, "paused")),
+        eq(schema.workflowStepRuns.status, "waiting"),
+        eq(schema.workflowWaits.kind, "integration"),
+        eq(schema.workflowWaits.integrationId, "github"),
+        sql`lower(coalesce(${schema.workflowWaits.waitInput}->>'repo', '')) = lower(${repoFullName})`,
+      ),
+    );
+  return rows.map((row) => ({
+    projectId: row.projectId,
+    revisionId: row.revisionId,
+    connectionId,
+    resourceId,
+  }));
 }
 
 async function githubSyncOwnerActive(

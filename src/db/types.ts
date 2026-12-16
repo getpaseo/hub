@@ -1404,10 +1404,32 @@ export interface Database {
   findOverdueV2WorkflowRuns(now: Date): Promise<readonly OverdueV2WorkflowRun[]>;
   recoverWorkflowWakeups(now: Date): Promise<void>;
   recoverV2WorkflowWakeups(now: Date): Promise<void>;
+  enqueueV2WorkflowSignal(
+    runId: string,
+    signal: import("@getpaseo/workflows").NormalizedIntegrationEvent,
+    now: Date,
+  ): Promise<boolean>;
+  enqueueV2WorkflowPollSignal(
+    runId: string,
+    attemptId: string,
+    signal: import("@getpaseo/workflows").NormalizedIntegrationEvent,
+    now: Date,
+    pollIntervalMs: number,
+  ): Promise<boolean>;
+  peekV2WorkflowSignals(
+    runId: string,
+  ): Promise<readonly import("@getpaseo/workflows").NormalizedIntegrationEvent[]>;
+  acknowledgeV2WorkflowSignals(
+    runId: string,
+    signalIds: readonly string[],
+    now: Date,
+    options?: { readonly preserveWakeup?: boolean },
+  ): Promise<{ readonly hasMoreSignals: boolean }>;
   markProviderEventDropped(
     providerEventReceiptId: string,
     reason: ProviderEventDropReasonCode,
   ): Promise<void>;
+  clearProviderEventDropped(providerEventReceiptId: string): Promise<void>;
   acceptGitHubEvent(input: AcceptGitHubEventInput): Promise<ProviderEventAcceptance>;
   acceptDiscordEvent(input: AcceptDiscordEventInput): Promise<ProviderEventAcceptance>;
   acceptSlackEvent(input: AcceptSlackEventInput): Promise<ProviderEventAcceptance>;

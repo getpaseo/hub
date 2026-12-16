@@ -253,6 +253,11 @@ class MemoryDatabase implements Database {
   >();
   private readonly workflowStepRuns = new Map<string, WorkflowStepRunRecord>();
   private readonly workflowWakeups = new Map<string, WorkflowWakeupRecord>();
+  private readonly pendingV2Signals = new Map<
+    string,
+    import("@getpaseo/workflows").NormalizedIntegrationEvent[]
+  >();
+  private readonly lastV2WaitPolls = new Map<string, Date>();
   private readonly workflowWaits = new Map<string, SuspendedWaitRecord>();
   private readonly workflowGates = new Map<string, WorkflowGateRecord>();
   private readonly workflowOutputs = new Map<string, PublishedWorkflowOutput>();
@@ -601,6 +606,90 @@ class MemoryDatabase implements Database {
 
   async deleteWorkflowWakeup(triggerRunId: string) {
     this.workflowWakeups.delete(triggerRunId);
+  }
+
+  async enqueueV2WorkflowSignal(
+    runId: string,
+    signal: import("@getpaseo/workflows").NormalizedIntegrationEvent,
+    now: Date,
+  ): Promise<boolean> {
+    const run = this.triggerRuns.get(runId);
+    if (
+      run === undefined ||
+      run.outcome !== "accepted" ||
+      run.workflowVersion !== 2 ||
+      (run.status !== "waiting" && run.status !== "paused")
+    ) {
+      return false;
+    }
+    const existing = this.pendingV2Signals.get(runId) ?? [];
+    if (!existing.some((item) => item.id === signal.id)) {
+      this.pendingV2Signals.set(runId, [...existing, signal]);
+    }
+    const current = this.workflowWakeups.get(runId);
+    this.workflowWakeups.set(runId, {
+      triggerRunId: runId,
+      availableAt: current === undefined || current.availableAt > now ? now : current.availableAt,
+      leaseExpiresAt: current?.leaseExpiresAt ?? null,
+      leasedBeforeClaim: current?.leasedBeforeClaim ?? false,
+      waitingForDaemonId: null,
+    });
+    return true;
+  }
+
+  async enqueueV2WorkflowPollSignal(
+    runId: string,
+    attemptId: string,
+    signal: import("@getpaseo/workflows").NormalizedIntegrationEvent,
+    now: Date,
+    pollIntervalMs: number,
+  ): Promise<boolean> {
+    const run = this.triggerRuns.get(runId);
+    if (
+      run === undefined ||
+      run.outcome !== "accepted" ||
+      run.workflowVersion !== 2 ||
+      run.status !== "waiting"
+    ) {
+      return false;
+    }
+    const key = `${runId}:${attemptId}`;
+    const lastPollAt = this.lastV2WaitPolls.get(key) ?? run.createdAt;
+    if (now.getTime() - lastPollAt.getTime() < pollIntervalMs) {
+      return false;
+    }
+    this.lastV2WaitPolls.set(key, now);
+    return this.enqueueV2WorkflowSignal(runId, signal, now);
+  }
+
+  async peekV2WorkflowSignals(
+    runId: string,
+  ): Promise<readonly import("@getpaseo/workflows").NormalizedIntegrationEvent[]> {
+    return [...(this.pendingV2Signals.get(runId) ?? [])];
+  }
+
+  async acknowledgeV2WorkflowSignals(
+    runId: string,
+    signalIds: readonly string[],
+    now: Date,
+    options?: { readonly preserveWakeup?: boolean },
+  ): Promise<{ readonly hasMoreSignals: boolean }> {
+    const processed = new Set(signalIds);
+    const remaining = (this.pendingV2Signals.get(runId) ?? []).filter(
+      (item) => !processed.has(item.id),
+    );
+    if (remaining.length > 0) {
+      this.pendingV2Signals.set(runId, remaining);
+      if (options?.preserveWakeup !== true) {
+        await this.wakeWorkflowRun(runId, now);
+      }
+      return { hasMoreSignals: true };
+    }
+    this.pendingV2Signals.delete(runId);
+    if (options?.preserveWakeup !== true) {
+      this.workflowWakeups.delete(runId);
+    }
+    return { hasMoreSignals: false };
   }
 
   async createWorkflowStepExecution(input: WorkflowStepExecutionInput) {
@@ -1385,6 +1474,15 @@ class MemoryDatabase implements Database {
     this.providerEventReceipts.set(providerEventReceiptId, {
       ...receipt,
       droppedReason: receipt.droppedReason ?? reason,
+    });
+  }
+
+  async clearProviderEventDropped(providerEventReceiptId: string): Promise<void> {
+    const receipt = this.providerEventReceipts.get(providerEventReceiptId);
+    if (receipt === undefined) return;
+    this.providerEventReceipts.set(providerEventReceiptId, {
+      ...receipt,
+      droppedReason: null,
     });
   }
 
@@ -3036,7 +3134,10 @@ class MemoryDatabase implements Database {
       contentHash: input.contentHash,
       createdByUserId: input.createdByUserId,
     });
-    const configuration = parseCompiledHubConfig(input.normalizedConfiguration);
+    const configuration =
+      input.format === "workflow_v2"
+        ? undefined
+        : parseCompiledHubConfig(input.normalizedConfiguration);
     await this.activateProjectConfigurationRevision(
       runtimeProjectId,
       runtimeRevision.id,
@@ -3045,8 +3146,8 @@ class MemoryDatabase implements Database {
         connectionId: route.connectionId,
         resourceId: route.resourceId,
         triggerName:
-          configuration.triggers.find(({ on }) => on === route.configuredEventName)?.name ??
-          configuration.triggers[0]?.name ??
+          configuration?.triggers.find(({ on }) => on === route.configuredEventName)?.name ??
+          configuration?.triggers[0]?.name ??
           input.name,
       })),
     );

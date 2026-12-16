@@ -172,9 +172,11 @@ interface StoredStateData {
   terminalReason?: string;
   terminalOutputs?: JsonObject;
   updatedAt?: string;
+  pendingSignals?: SerializedNormalizedEvent[];
+  lastWaitPollAt?: Record<string, string>;
 }
 
-interface SerializedNormalizedEvent {
+export interface SerializedNormalizedEvent {
   id: string;
   type: string;
   connection?: string;
@@ -592,6 +594,10 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       };
       if (input.status !== "paused") {
         delete nextData.pausedFromStatus;
+      }
+      if (terminal) {
+        delete nextData.pendingSignals;
+        delete nextData.lastWaitPollAt;
       }
 
       const updated = await tx.query<TriggerRunRow>(
@@ -1435,7 +1441,9 @@ function updateStateData(
   return { ...readStateData(raw), ...patch };
 }
 
-function serializeEvent(event: NormalizedIntegrationEvent): SerializedNormalizedEvent {
+export function serializeWorkflowEvent(
+  event: NormalizedIntegrationEvent,
+): SerializedNormalizedEvent {
   return {
     id: event.id,
     type: event.type,
@@ -1448,7 +1456,9 @@ function serializeEvent(event: NormalizedIntegrationEvent): SerializedNormalized
   };
 }
 
-function deserializeEvent(event: SerializedNormalizedEvent): NormalizedIntegrationEvent {
+export function deserializeWorkflowEvent(
+  event: SerializedNormalizedEvent,
+): NormalizedIntegrationEvent {
   return {
     id: event.id,
     type: event.type,
@@ -1459,4 +1469,12 @@ function deserializeEvent(event: SerializedNormalizedEvent): NormalizedIntegrati
     ...(event.prompt === undefined ? {} : { prompt: event.prompt }),
     occurredAt: new Date(event.occurredAt),
   };
+}
+
+function serializeEvent(event: NormalizedIntegrationEvent): SerializedNormalizedEvent {
+  return serializeWorkflowEvent(event);
+}
+
+function deserializeEvent(event: SerializedNormalizedEvent): NormalizedIntegrationEvent {
+  return deserializeWorkflowEvent(event);
 }

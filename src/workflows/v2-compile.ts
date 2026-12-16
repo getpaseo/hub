@@ -2,8 +2,16 @@ import { createHash } from "node:crypto";
 import { load } from "js-yaml";
 import { z } from "zod";
 import { WorkflowValidationError, type AgentSpecIR, type WorkflowIR } from "@getpaseo/workflows";
+import type { ExprNode, IntegrationStepIR } from "@getpaseo/workflows/ir";
 import { compileWorkflowObject, WorkflowYamlError } from "@getpaseo/workflows/yaml";
 import type { CompiledEnvironment } from "../config/compiler.js";
+import {
+  GITHUB_MERGE_METHODS,
+  GITHUB_WORKFLOW_INTEGRATION_ID,
+  isRegisteredGitHubWorkflowStep,
+  parseGitHubRepo,
+  parsePositivePrNumber,
+} from "../integrations/github/index.js";
 import type { TriggerAgentConfig } from "../triggers/index.js";
 import {
   TriggerDocumentError,
@@ -47,6 +55,14 @@ export interface CompiledWorkflowV2EventBinding {
   readonly filters?: Readonly<Record<string, unknown>>;
 }
 
+export interface CompiledWorkflowV2IntegrationStepBinding {
+  readonly stateId: string;
+  readonly integration: string;
+  readonly step: string;
+  readonly connection?: string;
+  readonly connectionPath: readonly (string | number)[];
+}
+
 export interface CompiledWorkflowV2Document {
   readonly name: string;
   readonly enabled: boolean;
@@ -54,6 +70,7 @@ export interface CompiledWorkflowV2Document {
   readonly environments: readonly CompiledEnvironment[];
   readonly agentTargets: readonly CompiledWorkflowV2AgentTarget[];
   readonly eventBindings: readonly CompiledWorkflowV2EventBinding[];
+  readonly integrationSteps: readonly CompiledWorkflowV2IntegrationStepBinding[];
   readonly authoredHash: string;
 }
 
@@ -88,6 +105,7 @@ export function compileWorkflowV2Document(
     issues.push({ path: ["on"], message: "at least one event is required" });
   }
   collectV2EventBindingIssues(workflowIr.on, issues);
+  const integrationSteps = collectV2IntegrationStepBindingsAndIssues(workflowIr, issues);
   if (issues.length > 0) {
     throw new TriggerDocumentError(issues);
   }
@@ -111,6 +129,7 @@ export function compileWorkflowV2Document(
     environments,
     agentTargets,
     eventBindings,
+    integrationSteps,
     authoredHash: createHash("sha256").update(yaml).digest("hex"),
   };
 }
@@ -375,4 +394,224 @@ function parseErrorPath(path: string): readonly (string | number)[] {
     .replace(/^\$\.?/u, "")
     .split(".")
     .filter((segment) => segment.length > 0);
+}
+
+const WAIT_CI_ALLOWED_INPUT_KEYS = new Set(["connection", "repo", "pr_number", "head_sha"]);
+const WAIT_CI_REQUIRED_INPUT_KEYS = ["repo", "pr_number", "head_sha"] as const;
+const MERGE_PR_ALLOWED_INPUT_KEYS = new Set([
+  "connection",
+  "repo",
+  "pr_number",
+  "expected_head_sha",
+  "method",
+  "delete_branch",
+]);
+const MERGE_PR_REQUIRED_INPUT_KEYS = ["repo", "pr_number", "expected_head_sha", "method"] as const;
+
+function collectV2IntegrationStepBindingsAndIssues(
+  workflowIr: WorkflowIR,
+  issues: TriggerDocumentIssue[],
+): CompiledWorkflowV2IntegrationStepBinding[] {
+  const bindings: CompiledWorkflowV2IntegrationStepBinding[] = [];
+
+  for (const [stateId, step] of Object.entries(workflowIr.states)) {
+    if (step.kind !== "integration") continue;
+    const binding = validateV2IntegrationStep(stateId, step, issues);
+    if (binding !== undefined) {
+      bindings.push(binding);
+    }
+  }
+
+  return bindings;
+}
+
+function validateV2IntegrationStep(
+  stateId: string,
+  step: IntegrationStepIR,
+  issues: TriggerDocumentIssue[],
+): CompiledWorkflowV2IntegrationStepBinding | undefined {
+  if (
+    step.integration !== GITHUB_WORKFLOW_INTEGRATION_ID ||
+    !isRegisteredGitHubWorkflowStep(step.step)
+  ) {
+    issues.push({
+      path: ["states", stateId, "kind"],
+      message: `unsupported integration step "${step.integration}.${step.step}" (supported: github.wait_ci, github.merge_pr)`,
+    });
+    return undefined;
+  }
+
+  const allowedKeys =
+    step.step === "wait_ci" ? WAIT_CI_ALLOWED_INPUT_KEYS : MERGE_PR_ALLOWED_INPUT_KEYS;
+  const requiredKeys =
+    step.step === "wait_ci" ? WAIT_CI_REQUIRED_INPUT_KEYS : MERGE_PR_REQUIRED_INPUT_KEYS;
+
+  for (const key of Object.keys(step.input)) {
+    if (!allowedKeys.has(key)) {
+      issues.push({
+        path: ["states", stateId, "input", key],
+        message: `unknown input "${key}" for ${step.integration}.${step.step}`,
+      });
+    }
+  }
+
+  for (const key of requiredKeys) {
+    if (step.input[key] === undefined) {
+      issues.push({
+        path: ["states", stateId, "input", key],
+        message: `${step.integration}.${step.step} requires input.${key}`,
+      });
+    }
+  }
+
+  validateLiteralRepoInput(stateId, step.input["repo"], issues);
+  validateLiteralPrNumberInput(stateId, step.input["pr_number"], issues);
+
+  if (step.step === "wait_ci") {
+    validateLiteralNonEmptyStringInput(stateId, "head_sha", step.input["head_sha"], issues);
+  } else {
+    validateLiteralNonEmptyStringInput(
+      stateId,
+      "expected_head_sha",
+      step.input["expected_head_sha"],
+      issues,
+    );
+    validateLiteralMethodInput(stateId, step.input["method"], issues);
+    validateLiteralBooleanInput(stateId, "delete_branch", step.input["delete_branch"], issues);
+  }
+
+  return validateGitHubIntegrationConnection(stateId, step, issues);
+}
+
+function validateGitHubIntegrationConnection(
+  stateId: string,
+  step: IntegrationStepIR,
+  issues: TriggerDocumentIssue[],
+): CompiledWorkflowV2IntegrationStepBinding | undefined {
+  const inputConnection = step.input["connection"];
+  const authGitHub = step.auth?.["github"];
+  const authConnection = authGitHub?.["connection"];
+
+  if (inputConnection === undefined && authConnection === undefined) {
+    issues.push({
+      path: ["states", stateId, "input", "connection"],
+      message: `${step.integration}.${step.step} requires input.connection or auth.github.connection`,
+    });
+    return undefined;
+  }
+
+  if (inputConnection !== undefined) {
+    if (inputConnection.kind !== "literal") {
+      return {
+        stateId,
+        integration: step.integration,
+        step: step.step,
+        connectionPath: ["states", stateId, "input", "connection"],
+      };
+    }
+    if (typeof inputConnection.value !== "string" || inputConnection.value.trim().length === 0) {
+      issues.push({
+        path: ["states", stateId, "input", "connection"],
+        message: "must be a non-empty string",
+      });
+      return undefined;
+    }
+    return {
+      stateId,
+      integration: step.integration,
+      step: step.step,
+      connection: inputConnection.value.trim(),
+      connectionPath: ["states", stateId, "input", "connection"],
+    };
+  }
+
+  if (typeof authConnection !== "string" || authConnection.trim().length === 0) {
+    issues.push({
+      path: ["states", stateId, "auth", "github", "connection"],
+      message: "must be a non-empty string",
+    });
+    return undefined;
+  }
+  return {
+    stateId,
+    integration: step.integration,
+    step: step.step,
+    connection: authConnection.trim(),
+    connectionPath: ["states", stateId, "auth", "github", "connection"],
+  };
+}
+
+function validateLiteralRepoInput(
+  stateId: string,
+  expr: ExprNode | undefined,
+  issues: TriggerDocumentIssue[],
+): void {
+  if (expr === undefined || expr.kind !== "literal") return;
+  if (typeof expr.value !== "string" || parseGitHubRepo(expr.value) === undefined) {
+    issues.push({
+      path: ["states", stateId, "input", "repo"],
+      message: 'must be formatted as "owner/repo"',
+    });
+  }
+}
+
+function validateLiteralPrNumberInput(
+  stateId: string,
+  expr: ExprNode | undefined,
+  issues: TriggerDocumentIssue[],
+): void {
+  if (expr === undefined || expr.kind !== "literal") return;
+  if (parsePositivePrNumber(expr.value) === undefined) {
+    issues.push({
+      path: ["states", stateId, "input", "pr_number"],
+      message: "must be a positive integer",
+    });
+  }
+}
+
+function validateLiteralNonEmptyStringInput(
+  stateId: string,
+  field: string,
+  expr: ExprNode | undefined,
+  issues: TriggerDocumentIssue[],
+): void {
+  if (expr === undefined || expr.kind !== "literal") return;
+  if (typeof expr.value !== "string" || expr.value.trim().length === 0) {
+    issues.push({
+      path: ["states", stateId, "input", field],
+      message: "must be a non-empty string",
+    });
+  }
+}
+
+function validateLiteralMethodInput(
+  stateId: string,
+  expr: ExprNode | undefined,
+  issues: TriggerDocumentIssue[],
+): void {
+  if (expr === undefined || expr.kind !== "literal") return;
+  if (
+    typeof expr.value !== "string" ||
+    !(GITHUB_MERGE_METHODS as readonly string[]).includes(expr.value)
+  ) {
+    issues.push({
+      path: ["states", stateId, "input", "method"],
+      message: `must be one of: ${GITHUB_MERGE_METHODS.join(", ")}`,
+    });
+  }
+}
+
+function validateLiteralBooleanInput(
+  stateId: string,
+  field: string,
+  expr: ExprNode | undefined,
+  issues: TriggerDocumentIssue[],
+): void {
+  if (expr === undefined || expr.kind !== "literal") return;
+  if (typeof expr.value !== "boolean") {
+    issues.push({
+      path: ["states", stateId, "input", field],
+      message: "must be a boolean",
+    });
+  }
 }

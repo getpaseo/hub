@@ -385,6 +385,48 @@ export class DynamicProviderRuntime implements ProviderRuntimeOwner {
                   return this.withLease(active, () => authority.revoke(token));
                 },
               },
+              githubWorkflowClient: {
+                getPullRequest: (input) => {
+                  const active = slot.active;
+                  const workflowClient = active?.registration.integration?.githubWorkflowClient;
+                  if (active === undefined || workflowClient === undefined) {
+                    throw unavailable("github_workflow_client_unavailable");
+                  }
+                  return this.withLease(active, () => workflowClient.getPullRequest(input));
+                },
+                listCheckRuns: (input) => {
+                  const active = slot.active;
+                  const workflowClient = active?.registration.integration?.githubWorkflowClient;
+                  if (active === undefined || workflowClient === undefined) {
+                    throw unavailable("github_workflow_client_unavailable");
+                  }
+                  return this.withLease(active, () => workflowClient.listCheckRuns(input));
+                },
+                getCombinedStatus: (input) => {
+                  const active = slot.active;
+                  const workflowClient = active?.registration.integration?.githubWorkflowClient;
+                  if (active === undefined || workflowClient === undefined) {
+                    throw unavailable("github_workflow_client_unavailable");
+                  }
+                  return this.withLease(active, () => workflowClient.getCombinedStatus(input));
+                },
+                mergePullRequest: (input) => {
+                  const active = slot.active;
+                  const workflowClient = active?.registration.integration?.githubWorkflowClient;
+                  if (active === undefined || workflowClient === undefined) {
+                    throw unavailable("github_workflow_client_unavailable");
+                  }
+                  return this.withLease(active, () => workflowClient.mergePullRequest(input));
+                },
+                deleteBranch: (input) => {
+                  const active = slot.active;
+                  const workflowClient = active?.registration.integration?.githubWorkflowClient;
+                  if (active === undefined || workflowClient === undefined) {
+                    throw unavailable("github_workflow_client_unavailable");
+                  }
+                  return this.withLease(active, () => workflowClient.deleteBranch(input));
+                },
+              },
             },
           }
         : {}),

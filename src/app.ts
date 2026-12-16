@@ -53,6 +53,7 @@ import type { BrowserOrganizationAccess } from "./auth/browser-organization-acce
 import { createPublicApi, type PublicApi, type PublicApiComposition } from "./public-api/index.js";
 import { createPublicOperations } from "./public-operations/index.js";
 import { createDatabasePublicOperationRepository } from "./public-operations/database-adapter.js";
+import type { WorkflowIntegration } from "@getpaseo/workflows";
 import type { EntitlementsService } from "./entitlements/service.js";
 import type { ExecutionAuthority } from "./execution-authority/index.js";
 
@@ -64,6 +65,7 @@ export interface HubRuntimeOptions {
   providers?: readonly TriggerProvider[];
   providerFactories?: readonly TriggerProviderFactory[];
   executionAuthority?: ExecutionAuthority;
+  workflowIntegrations?: readonly WorkflowIntegration[];
   attachmentResolvers?: Partial<Record<AttachmentProvider, AttachmentResolver>>;
   connectionsForProject?: TriggerProviderResources["connectionsForProject"];
   configurationRevisionId?: string;
@@ -517,6 +519,9 @@ function createAppDaemonModule(
     ...(options.executionAuthority === undefined
       ? {}
       : { executionAuthority: options.executionAuthority }),
+    ...(options.workflowIntegrations === undefined
+      ? {}
+      : { integrations: options.workflowIntegrations }),
     ...(options.publicBaseUrl === undefined ? {} : { publicBaseUrl: options.publicBaseUrl }),
     ...(usesTestTiming
       ? {
@@ -551,6 +556,9 @@ function buildAppDispatcherOptions(
     ...(options.executionAuthority === undefined
       ? {}
       : { executionAuthority: options.executionAuthority }),
+    ...(options.workflowIntegrations === undefined
+      ? {}
+      : { integrations: options.workflowIntegrations }),
     ...(options.configurationRevisionId === undefined
       ? {}
       : { configurationRevisionId: options.configurationRevisionId }),

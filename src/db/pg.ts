@@ -3,9 +3,12 @@ import { ActivityRepository } from "../activity/index.js";
 import { WebhookRepository } from "../triggers/webhook/index.js";
 import { ScheduleRepository } from "../triggers/schedule/index.js";
 import {
+  deserializeWorkflowEvent,
   HubWorkflowStore,
+  serializeWorkflowEvent,
   type HubWorkflowStoreContract,
   type HubWorkflowStoreScope,
+  type SerializedNormalizedEvent,
 } from "../workflows/hub-store.js";
 import {
   extractWorkflowStepOutcome,
@@ -242,6 +245,16 @@ class PgDatabase implements Database {
     );
     if (rows.rowCount === 0)
       throw new Error(`provider event receipt not found: ${providerEventReceiptId}`);
+  }
+
+  async clearProviderEventDropped(providerEventReceiptId: string): Promise<void> {
+    await query(
+      this.pool,
+      `update provider_event_receipts
+      set dropped_reason = null
+      where id = $1`,
+      [providerEventReceiptId],
+    );
   }
 
   async findProviderEventReceiptByDeliveryId(
@@ -745,6 +758,172 @@ class PgDatabase implements Database {
     await query(this.pool, `delete from workflow_wakeups where trigger_run_id = $1`, [
       triggerRunId,
     ]);
+  }
+
+  async enqueueV2WorkflowSignal(
+    runId: string,
+    signal: import("@getpaseo/workflows").NormalizedIntegrationEvent,
+    now: Date,
+  ): Promise<boolean> {
+    return this.pool.transaction(async (client) => {
+      const rows = await client.query<{
+        id: string;
+        status: string;
+        state_data: Record<string, unknown> | null;
+      }>(
+        `select id, status, state_data
+         from trigger_runs
+         where id = $1 and workflow_version = 2 and outcome = 'accepted'
+         for update`,
+        [runId],
+      );
+      const run = rows.rows[0];
+      if (run === undefined || (run.status !== "waiting" && run.status !== "paused")) {
+        return false;
+      }
+      const data = run.state_data === null ? {} : { ...run.state_data };
+      const existing = readPendingSignals(data);
+      const alreadyQueued = existing.some((item) => item.id === signal.id);
+      const nextSignals = alreadyQueued ? existing : [...existing, serializeWorkflowEvent(signal)];
+      data["pendingSignals"] = nextSignals;
+      await client.query(`update trigger_runs set state_data = $2 where id = $1`, [runId, data]);
+      await client.query(
+        `insert into workflow_wakeups (trigger_run_id, available_at, lease_expires_at)
+         values ($1, $2, null)
+         on conflict (trigger_run_id) do update
+         set available_at = least(workflow_wakeups.available_at, excluded.available_at),
+             waiting_for_daemon_id = null`,
+        [runId, now],
+      );
+      return true;
+    });
+  }
+
+  async enqueueV2WorkflowPollSignal(
+    runId: string,
+    attemptId: string,
+    signal: import("@getpaseo/workflows").NormalizedIntegrationEvent,
+    now: Date,
+    pollIntervalMs: number,
+  ): Promise<boolean> {
+    return this.pool.transaction(async (client) => {
+      const rows = await client.query<{
+        id: string;
+        status: string;
+        state_data: Record<string, unknown> | null;
+      }>(
+        `select id, status, state_data
+         from trigger_runs
+         where id = $1 and workflow_version = 2 and outcome = 'accepted'
+         for update`,
+        [runId],
+      );
+      const run = rows.rows[0];
+      if (run === undefined || run.status !== "waiting") {
+        return false;
+      }
+      const waitRows = await client.query<{ wake_at: Date | null; started_at: Date | null }>(
+        `select waits.wake_at, steps.started_at
+         from workflow_waits waits
+         join workflow_step_runs steps on steps.id = waits.step_attempt_id
+         where waits.trigger_run_id = $1
+           and waits.step_attempt_id = $2
+           and steps.status = 'waiting'
+         limit 1`,
+        [runId, attemptId],
+      );
+      const wait = waitRows.rows[0];
+      if (wait === undefined) {
+        return false;
+      }
+      if (wait.wake_at !== null && wait.wake_at.getTime() <= now.getTime()) {
+        return false;
+      }
+      const data = run.state_data === null ? {} : { ...run.state_data };
+      const pollMap = readLastWaitPollMap(data);
+      const lastIso = pollMap[attemptId];
+      const baseline = lastIso !== undefined ? new Date(lastIso) : (wait.started_at ?? new Date(0));
+      if (now.getTime() - baseline.getTime() < pollIntervalMs) {
+        return false;
+      }
+      pollMap[attemptId] = now.toISOString();
+      data["lastWaitPollAt"] = pollMap;
+      const existing = readPendingSignals(data);
+      const alreadyQueued = existing.some((item) => item.id === signal.id);
+      data["pendingSignals"] = alreadyQueued
+        ? existing
+        : [...existing, serializeWorkflowEvent(signal)];
+      await client.query(`update trigger_runs set state_data = $2 where id = $1`, [runId, data]);
+      await client.query(
+        `insert into workflow_wakeups (trigger_run_id, available_at, lease_expires_at)
+         values ($1, $2, null)
+         on conflict (trigger_run_id) do update
+         set available_at = least(workflow_wakeups.available_at, excluded.available_at),
+             waiting_for_daemon_id = null`,
+        [runId, now],
+      );
+      return true;
+    });
+  }
+
+  async peekV2WorkflowSignals(
+    runId: string,
+  ): Promise<readonly import("@getpaseo/workflows").NormalizedIntegrationEvent[]> {
+    const rows = await query<{ state_data: Record<string, unknown> | null }>(
+      this.pool,
+      `select state_data from trigger_runs where id = $1 and workflow_version = 2 limit 1`,
+      [runId],
+    );
+    const data = rows.rows[0]?.state_data;
+    if (data === null || data === undefined) return [];
+    return readPendingSignals(data).map(deserializeWorkflowEvent);
+  }
+
+  async acknowledgeV2WorkflowSignals(
+    runId: string,
+    signalIds: readonly string[],
+    now: Date,
+    options?: { readonly preserveWakeup?: boolean },
+  ): Promise<{ readonly hasMoreSignals: boolean }> {
+    return this.pool.transaction(async (client) => {
+      const rows = await client.query<{ state_data: Record<string, unknown> | null }>(
+        `select state_data from trigger_runs where id = $1 and workflow_version = 2 for update`,
+        [runId],
+      );
+      const row = rows.rows[0];
+      if (row === undefined) {
+        if (options?.preserveWakeup !== true) {
+          await client.query(`delete from workflow_wakeups where trigger_run_id = $1`, [runId]);
+        }
+        return { hasMoreSignals: false };
+      }
+      const processed = new Set(signalIds);
+      const data = row.state_data === null ? {} : { ...row.state_data };
+      const remaining = readPendingSignals(data).filter((item) => !processed.has(item.id));
+      if (remaining.length === 0) {
+        delete data["pendingSignals"];
+      } else {
+        data["pendingSignals"] = remaining;
+      }
+      await client.query(`update trigger_runs set state_data = $2 where id = $1`, [runId, data]);
+      if (options?.preserveWakeup === true) {
+        return { hasMoreSignals: remaining.length > 0 };
+      }
+      if (remaining.length > 0) {
+        await client.query(
+          `insert into workflow_wakeups (trigger_run_id, available_at, lease_expires_at)
+           values ($1, $2, null)
+           on conflict (trigger_run_id) do update
+           set available_at = least(workflow_wakeups.available_at, excluded.available_at),
+               lease_expires_at = null,
+               waiting_for_daemon_id = null`,
+          [runId, now],
+        );
+        return { hasMoreSignals: true };
+      }
+      await client.query(`delete from workflow_wakeups where trigger_run_id = $1`, [runId]);
+      return { hasMoreSignals: false };
+    });
   }
 
   async createWorkflowStepExecution(input: WorkflowStepExecutionInput) {
@@ -3465,11 +3644,14 @@ class PgDatabase implements Database {
       await client.query(`delete from project_trigger_routes where project_id = $1`, [
         trigger.runtime_project_id,
       ]);
-      const configuration = parseCompiledHubConfig(input.normalizedConfiguration);
+      const configuration =
+        input.format === "workflow_v2"
+          ? undefined
+          : parseCompiledHubConfig(input.normalizedConfiguration);
       for (const route of input.routes) {
         const configuredTriggerName =
-          configuration.triggers.find(({ on }) => on === route.configuredEventName)?.name ??
-          configuration.triggers[0]?.name ??
+          configuration?.triggers.find(({ on }) => on === route.configuredEventName)?.name ??
+          configuration?.triggers[0]?.name ??
           input.name;
         await client.query(
           `insert into project_trigger_routes (
@@ -3503,7 +3685,7 @@ class PgDatabase implements Database {
       const initialWebhookSecret = await WebhookRepository.synchronize(
         client,
         trigger.id,
-        configuration.triggers.some(({ on }) => on === "webhook.received"),
+        configuration?.triggers.some(({ on }) => on === "webhook.received") ?? false,
       );
       return {
         trigger: toOrganizationTriggerRecord(activated.rows[0]!),
@@ -5765,4 +5947,29 @@ interface TenantRouteAccessRow extends QueryRow {
   project_updated_at: Date | null;
   project_archived_at: Date | null;
   project_active_configuration_revision_id: string | null;
+}
+
+function readPendingSignals(data: Record<string, unknown>): SerializedNormalizedEvent[] {
+  const raw = data["pendingSignals"];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item): item is SerializedNormalizedEvent =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof Reflect.get(item, "id") === "string" &&
+      typeof Reflect.get(item, "type") === "string" &&
+      typeof Reflect.get(item, "occurredAt") === "string",
+  );
+}
+
+function readLastWaitPollMap(data: Record<string, unknown>): Record<string, string> {
+  const raw = data["lastWaitPollAt"];
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === "string") {
+      result[key] = value;
+    }
+  }
+  return result;
 }
