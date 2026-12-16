@@ -599,13 +599,7 @@ function buildNativeContinuation(
   target: LaunchMachineIntent["environment"],
 ): LaunchMachineIntent["continuation"] | undefined {
   if (request.continuation === undefined) return undefined;
-  let key: string | null = null;
-  if (request.continuation.mode === "conversation") {
-    key = conversation?.key ?? null;
-  } else if (request.continuation.mode !== "new") {
-    const rawKey = (request.continuation as Readonly<Record<string, unknown>>)["key"];
-    key = typeof rawKey === "string" && rawKey.trim().length > 0 ? `custom:${rawKey}` : null;
-  }
+  const key = request.continuation.mode === "conversation" ? (conversation?.key ?? null) : null;
   return {
     key,
     compatibility: {

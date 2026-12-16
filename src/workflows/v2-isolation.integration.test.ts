@@ -967,6 +967,40 @@ states:
           (issue) => issue.path.join(".") === "states.a.agent.provider",
         ),
       );
+
+      // Unsupported continuation.mode (e.g. "key", whose key field is not carried by @getpaseo/workflows@0.1.0 IR) is refused.
+      let badContinuationError: unknown;
+      try {
+        await fx.triggerStore.validate(`version: 2
+name: bad-continuation-mode
+on:
+  manual.run: {}
+initial: a
+states:
+  a:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    continuation:
+      mode: key
+      key: "issue-1"
+    prompt: "hi"
+    on:
+      ok:
+        terminal: done
+`);
+      } catch (error) {
+        badContinuationError = error;
+      }
+      assert.ok(badContinuationError instanceof TriggerDocumentError);
+      assert.ok(
+        badContinuationError.issues.some(
+          (issue) => issue.path.join(".") === "states.a.continuation.mode",
+        ),
+      );
     } finally {
       await fx.close();
     }

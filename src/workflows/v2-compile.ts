@@ -205,6 +205,20 @@ function compileWorkflowIr(stripped: Record<string, unknown>): WorkflowIR {
   }
 }
 
+function validateV2AgentContinuation(
+  stateId: string,
+  continuation: Extract<WorkflowIR["states"][string], { kind: "agent" }>["continuation"],
+  issues: TriggerDocumentIssue[],
+): void {
+  if (continuation === undefined) return;
+  if (continuation.mode !== "conversation" && continuation.mode !== "new") {
+    issues.push({
+      path: ["states", stateId, "continuation", "mode"],
+      message: `unsupported continuation.mode "${continuation.mode}" (supported: "conversation", "new")`,
+    });
+  }
+}
+
 function collectV2AgentTarget(
   stateId: string,
   step: Extract<WorkflowIR["states"][string], { kind: "agent" }>,
@@ -237,6 +251,7 @@ function collectV2AgentTarget(
       message: "agent state requires agent.provider",
     });
   }
+  validateV2AgentContinuation(stateId, step.continuation, issues);
   if (
     daemonSlug.length === 0 ||
     cwd.length === 0 ||
