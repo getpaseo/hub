@@ -45,7 +45,6 @@ export interface LaunchMachineIntent {
   outputSchema?: JsonValue;
   configurationRevisionId: string;
   deadlineAt?: Date;
-  hubConfig: unknown;
 }
 
 export function buildLaunchMachineIntent(input: {
@@ -70,7 +69,6 @@ export function buildLaunchMachineIntent(input: {
   background: boolean;
   triggerContext: unknown;
   outputContext: unknown;
-  hubConfig: unknown;
 }): LaunchMachineIntent {
   return {
     kind: "launch_machine",
@@ -95,6 +93,5 @@ export function buildLaunchMachineIntent(input: {
     triggerContext: input.triggerContext,
     outputContext: input.outputContext,
     configurationRevisionId: input.configurationRevisionId,
-    hubConfig: input.hubConfig,
   };
 }

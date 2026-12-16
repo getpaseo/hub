@@ -156,7 +156,6 @@ describe("Scoped integration tools through Hub MCP", () => {
             background: false,
             triggerContext: null,
             outputContext: null,
-            hubConfig: {},
             tools,
           }),
           machineId: null,

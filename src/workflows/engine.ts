@@ -1070,7 +1070,6 @@ function buildStepIntent(
       triggerContext: run.triggerContext,
       outputContext: run.outputContext,
       configurationRevisionId: run.configurationRevisionId,
-      hubConfig: configuration,
     }),
     ...(step.continuation === undefined
       ? {}
