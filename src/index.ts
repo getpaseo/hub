@@ -164,6 +164,7 @@ async function createProductionRuntime(): Promise<ApplicationRuntime> {
       providerApplications,
       publicBaseUrl: identity.appUrl,
       completionTokenSecret: identity.authSecret,
+      enableTestWorkflowIntegration: config.enableTestWorkflowIntegration === true,
       close: () => resources.close(),
     });
     await activateProviderApplicationsAtStartup({
@@ -267,6 +268,7 @@ function loadRuntimeConfig(): RuntimeConfig {
     bind: process.env["PASEO_HUB_BIND"] ?? "0.0.0.0",
     ...(trustedClientIpHeader === undefined ? {} : { trustedClientIpHeader }),
     authPolicy: readInstanceAuthPolicy(process.env),
+    enableTestWorkflowIntegration: process.env["HUB_ENABLE_TEST_INTEGRATION"] === "1",
   };
 }
 
