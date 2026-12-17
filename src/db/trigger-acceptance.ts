@@ -1,6 +1,11 @@
 import type { Locks } from "./runtime/locks/index.js";
 import { and, eq, isNull, or, lte, sql, isNotNull } from "drizzle-orm";
+import {
+  GITHUB_WORKFLOW_INTEGRATION_ID,
+  isGitHubWaitSignalSource,
+} from "../integrations/github/index.js";
 import { linearConnectionRequiresReauthorization } from "../providers/linear/client.js";
+import { WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON } from "../triggers/drop-reason.js";
 import type { DatabaseRuntime, DrizzleHandle } from "./runtime/index.js";
 import * as schema from "./schema.js";
 import { ConnectionRepository, replaceGitHubRepositories } from "./connections.js";
@@ -124,7 +129,20 @@ export class ProviderEventAcceptanceRepository {
           ),
         );
 
-      const selectedRoutes = selectFirstRoutePerProject(routes);
+      const activeRoutes = selectFirstRoutePerProject<AcceptedRouteCandidate>(routes);
+      const waitRoutes = await findSuspendedV2WaitRoutes(
+        transaction,
+        provider,
+        connection.organizationId,
+        connection.id,
+        resourceId === undefined ? null : String(resourceId),
+        input,
+      );
+
+      // Emit at most one wait-signal-only route per receipt alongside active routes so
+      // v1/v2 trigger paths stay completely decoupled from suspended wait wakeups.
+      const selectedRoutes: AcceptedRouteCandidate[] =
+        waitRoutes.length > 0 ? [...activeRoutes, waitRoutes[0]!] : activeRoutes;
       if (selectedRoutes.length === 0) {
         const reason = "no_project_route";
         await transaction
@@ -134,12 +152,16 @@ export class ProviderEventAcceptanceRepository {
         return { status: "dropped", receiptId: receipt.id, reason };
       }
 
-      const acceptedRoutes: ProviderEventRouteSnapshot[] = selectedRoutes.map((route) => ({
-        projectId: route.projectId,
-        configurationRevisionId: route.revisionId,
-        connectionId: route.connectionId,
-        resourceId: route.resourceId,
-      }));
+      const acceptedRoutes: ProviderEventRouteSnapshot[] = [];
+      for (const route of selectedRoutes) {
+        acceptedRoutes.push({
+          projectId: route.projectId,
+          configurationRevisionId: route.revisionId,
+          connectionId: route.connectionId,
+          resourceId: route.resourceId,
+          ...(route.signalOnly === true ? { signalOnly: true as const } : {}),
+        });
+      }
       await transaction
         .update(schema.providerEventReceipts)
         .set({ acceptedRoutes })
@@ -147,18 +169,7 @@ export class ProviderEventAcceptanceRepository {
 
       return {
         status: "accepted",
-        events: acceptedRoutes.map((route) => ({
-          providerEventReceiptId: receipt.id,
-          organizationId: connection.organizationId,
-          projectId: route.projectId,
-          configurationRevisionId: route.configurationRevisionId,
-          deliveryId: input.deliveryId,
-          source: input.source,
-          payload: input.payload,
-          receivedAt: input.receivedAt,
-          connectionId: route.connectionId,
-          resourceId: route.resourceId,
-        })),
+        events: buildAcceptedEvents(receipt.id, connection.organizationId, input, selectedRoutes),
         receiptId: receipt.id,
       };
     });
@@ -500,15 +511,17 @@ async function findReceipt(
 function replayProviderReceipt(
   receipt: typeof schema.providerEventReceipts.$inferSelect,
 ): ProviderEventAcceptance {
-  if (receipt.droppedReason !== null) {
+  if (
+    receipt.droppedReason !== null &&
+    receipt.droppedReason !== WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON
+  ) {
     return { status: "dropped", receiptId: receipt.id, reason: receipt.droppedReason };
   }
   const routes = parseAcceptedRoutes(receipt.acceptedRoutes);
   if (routes === null) return { status: "duplicate", receiptId: receipt.id };
-  return {
-    status: "accepted",
-    receiptId: receipt.id,
-    events: routes.map((route) => ({
+  const events: import("./types.js").DurableProviderEvent[] = [];
+  for (const route of routes) {
+    events.push({
       providerEventReceiptId: receipt.id,
       organizationId: receipt.organizationId,
       projectId: route.projectId,
@@ -519,29 +532,45 @@ function replayProviderReceipt(
       receivedAt: receipt.receivedAt,
       connectionId: route.connectionId,
       resourceId: route.resourceId,
-    })),
+      ...(route.signalOnly === true ? { signalOnly: true } : {}),
+    });
+  }
+  return {
+    status: "accepted",
+    receiptId: receipt.id,
+    events,
   };
 }
 
 function parseAcceptedRoutes(value: unknown): ProviderEventRouteSnapshot[] | null {
   if (value === null) return null;
   if (!Array.isArray(value)) throw new Error("invalid accepted provider routes");
-  return value.map((candidate) => {
+  const parsed: ProviderEventRouteSnapshot[] = [];
+  for (const candidate of value) {
     if (!isRecord(candidate)) throw new Error("invalid accepted provider route");
     const projectId = candidate["projectId"];
     const configurationRevisionId = candidate["configurationRevisionId"];
     const connectionId = candidate["connectionId"];
     const resourceId = candidate["resourceId"];
+    const signalOnly = candidate["signalOnly"];
     if (
       typeof projectId !== "string" ||
       typeof configurationRevisionId !== "string" ||
       (connectionId !== null && typeof connectionId !== "string") ||
-      (resourceId !== null && typeof resourceId !== "string")
+      (resourceId !== null && typeof resourceId !== "string") ||
+      (signalOnly !== undefined && typeof signalOnly !== "boolean")
     ) {
       throw new Error("invalid accepted provider route");
     }
-    return { projectId, configurationRevisionId, connectionId, resourceId };
-  });
+    parsed.push({
+      projectId,
+      configurationRevisionId,
+      connectionId,
+      resourceId,
+      ...(signalOnly === true ? { signalOnly: true as const } : {}),
+    });
+  }
+  return parsed;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -675,6 +704,92 @@ async function auditGitHubLifecycle(
       dropReason: GITHUB_LIFECYCLE,
     },
   });
+}
+
+interface AcceptedRouteCandidate {
+  projectId: string;
+  revisionId: string;
+  connectionId: string;
+  resourceId: string | null;
+  signalOnly?: boolean;
+}
+
+function buildAcceptedEvents(
+  receiptId: string,
+  organizationId: string,
+  input: {
+    deliveryId: string;
+    source: string;
+    payload: unknown;
+    receivedAt: Date;
+  },
+  selectedRoutes: readonly AcceptedRouteCandidate[],
+): import("./types.js").DurableProviderEvent[] {
+  const events: import("./types.js").DurableProviderEvent[] = [];
+  for (const route of selectedRoutes) {
+    events.push({
+      providerEventReceiptId: receiptId,
+      organizationId,
+      projectId: route.projectId,
+      configurationRevisionId: route.revisionId,
+      deliveryId: input.deliveryId,
+      source: input.source,
+      payload: input.payload,
+      receivedAt: input.receivedAt,
+      connectionId: route.connectionId,
+      resourceId: route.resourceId,
+      ...(route.signalOnly === true ? { signalOnly: true } : {}),
+    });
+  }
+  return events;
+}
+
+async function findSuspendedV2WaitRoutes(
+  transaction: HubTransaction,
+  provider: "github" | "slack" | "discord" | "linear",
+  organizationId: string,
+  connectionId: string,
+  resourceId: string | null,
+  input: Pick<ProviderEventEvidence, "source" | "repo">,
+): Promise<AcceptedRouteCandidate[]> {
+  if (
+    provider !== GITHUB_WORKFLOW_INTEGRATION_ID ||
+    !isGitHubWaitSignalSource(input.source) ||
+    typeof input.repo !== "string" ||
+    input.repo.length === 0
+  ) {
+    return [];
+  }
+  const rows = await transaction
+    .select({
+      projectId: schema.triggerRuns.projectId,
+      revisionId: schema.triggerRuns.configurationRevisionId,
+    })
+    .from(schema.workflowWaits)
+    .innerJoin(
+      schema.workflowStepRuns,
+      eq(schema.workflowStepRuns.id, schema.workflowWaits.stepAttemptId),
+    )
+    .innerJoin(schema.triggerRuns, eq(schema.triggerRuns.id, schema.workflowWaits.triggerRunId))
+    .where(
+      and(
+        eq(schema.triggerRuns.organizationId, organizationId),
+        eq(schema.triggerRuns.workflowVersion, 2),
+        eq(schema.triggerRuns.outcome, "accepted"),
+        or(eq(schema.triggerRuns.status, "waiting"), eq(schema.triggerRuns.status, "paused")),
+        eq(schema.workflowStepRuns.status, "waiting"),
+        eq(schema.workflowWaits.kind, "integration"),
+        eq(schema.workflowWaits.integrationId, GITHUB_WORKFLOW_INTEGRATION_ID),
+        sql`lower(coalesce(${schema.workflowWaits.waitInput}->>'repo', '')) = lower(${input.repo})`,
+      ),
+    );
+  return rows.map((row) => ({
+    projectId: row.projectId,
+    revisionId: row.revisionId,
+    connectionId,
+    resourceId,
+    signalOnly: true,
+  }));
 }
 
 async function githubSyncOwnerActive(

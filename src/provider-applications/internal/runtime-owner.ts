@@ -385,6 +385,18 @@ export class DynamicProviderRuntime implements ProviderRuntimeOwner {
                   return this.withLease(active, () => authority.revoke(token));
                 },
               },
+              githubWorkflowClient: {
+                getPullRequest: (input) =>
+                  this.withGitHubWorkflowClient(slot, (client) => client.getPullRequest(input)),
+                listCheckRuns: (input) =>
+                  this.withGitHubWorkflowClient(slot, (client) => client.listCheckRuns(input)),
+                getCombinedStatus: (input) =>
+                  this.withGitHubWorkflowClient(slot, (client) => client.getCombinedStatus(input)),
+                mergePullRequest: (input) =>
+                  this.withGitHubWorkflowClient(slot, (client) => client.mergePullRequest(input)),
+                deleteBranch: (input) =>
+                  this.withGitHubWorkflowClient(slot, (client) => client.deleteBranch(input)),
+              },
             },
           }
         : {}),
@@ -543,6 +555,20 @@ export class DynamicProviderRuntime implements ProviderRuntimeOwner {
             Promise.resolve(),
         ),
     };
+  }
+
+  private withGitHubWorkflowClient<T>(
+    slot: Slot,
+    operation: (
+      client: NonNullable<NonNullable<ProviderRegistration["integration"]>["githubWorkflowClient"]>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    const active = slot.active;
+    const workflowClient = active?.registration.integration?.githubWorkflowClient;
+    if (active === undefined || workflowClient === undefined) {
+      throw unavailable("github_workflow_client_unavailable");
+    }
+    return this.withLease(active, () => operation(workflowClient));
   }
 
   private async withLease<T>(active: ActiveRegistration, operation: () => Promise<T>): Promise<T> {

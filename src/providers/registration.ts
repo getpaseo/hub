@@ -9,6 +9,7 @@ import type {
   AttachmentProvider,
   AttachmentResolver,
 } from "../attachments/capabilities.js";
+import type { GitHubWorkflowApiClient } from "../integrations/github/index.js";
 import type { SlackDeliveryStatus } from "../triggers/slack/source/index.js";
 
 export interface TriggerProviderResources {
@@ -29,6 +30,7 @@ export interface ProviderIntegrationRegistration {
     context?: ConnectionResolutionContext,
   ): Promise<string>;
   githubAuthority?: GitHubAuthorityRegistration;
+  githubWorkflowClient?: GitHubWorkflowApiClient;
 }
 
 export interface GitHubAuthorityRegistration {

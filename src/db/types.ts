@@ -48,6 +48,7 @@ export interface ProviderEventRouteSnapshot {
   configurationRevisionId: string;
   connectionId: string | null;
   resourceId: string | null;
+  signalOnly?: true;
 }
 
 export type AttachmentProvider = "slack" | "discord";
@@ -616,6 +617,8 @@ export interface DurableProviderEvent {
   receivedAt: Date;
   connectionId: string | null;
   resourceId: string | null;
+  /** True when the route exists solely to wake a suspended v2 workflow wait (never starts new runs). */
+  signalOnly?: boolean;
 }
 
 export type ProviderEventAcceptance =
@@ -1246,6 +1249,16 @@ export interface WorkflowDeadlineRecovery {
   executionIds: readonly string[];
 }
 
+export interface DueV2IntegrationWaitForPoll {
+  readonly runId: string;
+  readonly attemptId: string;
+  readonly integrationId: string;
+  readonly stepName: string;
+  readonly waitKey: string;
+  readonly input: import("@getpaseo/workflows").JsonObject;
+  readonly wakeAt?: Date;
+}
+
 export interface OverdueV2WorkflowRun {
   triggerRunId: string;
   kind: "whole_run" | "step";
@@ -1404,10 +1417,37 @@ export interface Database {
   findOverdueV2WorkflowRuns(now: Date): Promise<readonly OverdueV2WorkflowRun[]>;
   recoverWorkflowWakeups(now: Date): Promise<void>;
   recoverV2WorkflowWakeups(now: Date): Promise<void>;
+  listDueV2IntegrationWaitsForPoll(
+    now: Date,
+    pollIntervalMs: number,
+  ): Promise<readonly DueV2IntegrationWaitForPoll[]>;
+  enqueueV2WorkflowSignal(
+    runId: string,
+    signal: import("@getpaseo/workflows").NormalizedIntegrationEvent,
+    now: Date,
+  ): Promise<boolean>;
+  enqueueV2WorkflowPollSignal(
+    runId: string,
+    attemptId: string,
+    signal: import("@getpaseo/workflows").NormalizedIntegrationEvent,
+    now: Date,
+    pollIntervalMs: number,
+  ): Promise<boolean>;
+  peekV2WorkflowSignals(
+    runId: string,
+  ): Promise<readonly import("@getpaseo/workflows").NormalizedIntegrationEvent[]>;
+  acknowledgeV2WorkflowSignals(
+    runId: string,
+    signalIds: readonly string[],
+    now: Date,
+    options?: { readonly preserveWakeup?: boolean },
+  ): Promise<{ readonly hasMoreSignals: boolean }>;
   markProviderEventDropped(
     providerEventReceiptId: string,
     reason: ProviderEventDropReasonCode,
   ): Promise<void>;
+  /** Records that a receipt woke a suspended v2 wait without starting a run, making it retention-eligible. */
+  markProviderEventWaitSignal(providerEventReceiptId: string): Promise<void>;
   acceptGitHubEvent(input: AcceptGitHubEventInput): Promise<ProviderEventAcceptance>;
   acceptDiscordEvent(input: AcceptDiscordEventInput): Promise<ProviderEventAcceptance>;
   acceptSlackEvent(input: AcceptSlackEventInput): Promise<ProviderEventAcceptance>;

@@ -2,8 +2,13 @@ import { createHash } from "node:crypto";
 import { load } from "js-yaml";
 import { z } from "zod";
 import { WorkflowValidationError, type AgentSpecIR, type WorkflowIR } from "@getpaseo/workflows";
+import type { IntegrationStepIR } from "@getpaseo/workflows/ir";
 import { compileWorkflowObject, WorkflowYamlError } from "@getpaseo/workflows/yaml";
 import type { CompiledEnvironment } from "../config/compiler.js";
+import {
+  GITHUB_WORKFLOW_INTEGRATION_ID,
+  validateGitHubIntegrationStep,
+} from "../integrations/github/index.js";
 import type { TriggerAgentConfig } from "../triggers/index.js";
 import {
   TriggerDocumentError,
@@ -47,6 +52,14 @@ export interface CompiledWorkflowV2EventBinding {
   readonly filters?: Readonly<Record<string, unknown>>;
 }
 
+export interface CompiledWorkflowV2IntegrationStepBinding {
+  readonly stateId: string;
+  readonly integration: string;
+  readonly step: string;
+  readonly connection?: string;
+  readonly connectionPath: readonly (string | number)[];
+}
+
 export interface CompiledWorkflowV2Document {
   readonly name: string;
   readonly enabled: boolean;
@@ -54,6 +67,7 @@ export interface CompiledWorkflowV2Document {
   readonly environments: readonly CompiledEnvironment[];
   readonly agentTargets: readonly CompiledWorkflowV2AgentTarget[];
   readonly eventBindings: readonly CompiledWorkflowV2EventBinding[];
+  readonly integrationSteps: readonly CompiledWorkflowV2IntegrationStepBinding[];
   readonly authoredHash: string;
 }
 
@@ -88,6 +102,7 @@ export function compileWorkflowV2Document(
     issues.push({ path: ["on"], message: "at least one event is required" });
   }
   collectV2EventBindingIssues(workflowIr.on, issues);
+  const integrationSteps = collectV2IntegrationStepBindingsAndIssues(workflowIr, issues);
   if (issues.length > 0) {
     throw new TriggerDocumentError(issues);
   }
@@ -111,6 +126,7 @@ export function compileWorkflowV2Document(
     environments,
     agentTargets,
     eventBindings,
+    integrationSteps,
     authoredHash: createHash("sha256").update(yaml).digest("hex"),
   };
 }
@@ -375,4 +391,52 @@ function parseErrorPath(path: string): readonly (string | number)[] {
     .replace(/^\$\.?/u, "")
     .split(".")
     .filter((segment) => segment.length > 0);
+}
+
+function collectV2IntegrationStepBindingsAndIssues(
+  workflowIr: WorkflowIR,
+  issues: TriggerDocumentIssue[],
+): CompiledWorkflowV2IntegrationStepBinding[] {
+  const bindings: CompiledWorkflowV2IntegrationStepBinding[] = [];
+
+  for (const [stateId, step] of Object.entries(workflowIr.states)) {
+    if (step.kind !== "integration") continue;
+    const binding = validateV2IntegrationStep(stateId, step, issues);
+    if (binding !== undefined) {
+      bindings.push(binding);
+    }
+  }
+
+  return bindings;
+}
+
+function validateV2IntegrationStep(
+  stateId: string,
+  step: IntegrationStepIR,
+  issues: TriggerDocumentIssue[],
+): CompiledWorkflowV2IntegrationStepBinding | undefined {
+  if (step.integration !== GITHUB_WORKFLOW_INTEGRATION_ID) {
+    issues.push({
+      path: ["states", stateId, "kind"],
+      message: `unsupported integration step "${step.integration}.${step.step}" (supported: github.wait_ci, github.merge_pr)`,
+    });
+    return undefined;
+  }
+
+  const validated = validateGitHubIntegrationStep(stateId, step);
+  for (const issue of validated.issues) {
+    issues.push({ path: issue.path, message: issue.message });
+  }
+  if (validated.connection === undefined) {
+    return undefined;
+  }
+  return {
+    stateId,
+    integration: step.integration,
+    step: step.step,
+    ...(validated.connection.connection === undefined
+      ? {}
+      : { connection: validated.connection.connection }),
+    connectionPath: validated.connection.connectionPath,
+  };
 }

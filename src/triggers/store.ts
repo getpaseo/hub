@@ -149,6 +149,7 @@ export class OrganizationTriggerStore {
         {
           environments: workflow.environments,
           events: workflow.eventBindings,
+          integrationSteps: workflow.integrationSteps,
         },
       );
       if (!resolved.success) {

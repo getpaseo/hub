@@ -42,6 +42,11 @@ export interface MemoryWorkflowStoreBacking {
   readonly workflowWaits?: Map<string, SuspendedWaitRecord>;
   readonly workflowGates?: Map<string, WorkflowGateRecord>;
   readonly workflowOutputs?: Map<string, PublishedWorkflowOutput>;
+  readonly pendingV2Signals?: Map<
+    string,
+    import("@getpaseo/workflows").NormalizedIntegrationEvent[]
+  >;
+  readonly lastV2WaitPolls?: Map<string, Date>;
   readonly scope?: HubWorkflowStoreScope;
   readonly now?: () => Date;
 }
@@ -415,6 +420,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       terminal && (input.status !== "cancelled" || input.terminalReason === "whole_run_timeout");
     if (terminal) {
       this.backing.workflowWakeups.delete(input.runId);
+      this.clearSignalsForRun(input.runId);
       for (const [attemptId, wait] of this.waitsByAttempt.entries()) {
         if (wait.runId === input.runId) {
           this.waitsByAttempt.delete(attemptId);
@@ -817,6 +823,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       }
     }
     this.backing.workflowWakeups.delete(run.id);
+    this.clearSignalsForRun(run.id);
     const state = readStateData(run);
     state.terminalReason = reason;
     state.updatedAt = now.toISOString();
@@ -829,6 +836,18 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     };
     this.backing.triggerRuns.set(run.id, cancelled);
     return cancelled;
+  }
+
+  private clearSignalsForRun(runId: string): void {
+    this.backing.pendingV2Signals?.delete(runId);
+    if (this.backing.lastV2WaitPolls !== undefined) {
+      const prefix = `${runId}:`;
+      for (const key of this.backing.lastV2WaitPolls.keys()) {
+        if (key.startsWith(prefix)) {
+          this.backing.lastV2WaitPolls.delete(key);
+        }
+      }
+    }
   }
 
   private toStepAttemptRecord(step: WorkflowStepRunRecord): StepAttemptRecord {

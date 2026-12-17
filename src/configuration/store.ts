@@ -1,5 +1,9 @@
 import { parseTriggerDocument } from "../triggers/configuration/index.js";
-import { isWorkflowV2Yaml, type CompiledWorkflowV2EventBinding } from "../workflows/v2-compile.js";
+import {
+  isWorkflowV2Yaml,
+  type CompiledWorkflowV2EventBinding,
+  type CompiledWorkflowV2IntegrationStepBinding,
+} from "../workflows/v2-compile.js";
 import { dump, load } from "js-yaml";
 import { z } from "zod";
 import {
@@ -618,6 +622,7 @@ export async function resolveWorkflowV2ConfigurationForOrganization(
   input: {
     readonly environments: readonly CompiledHubConfig["environments"][number][];
     readonly events: readonly CompiledWorkflowV2EventBinding[];
+    readonly integrationSteps?: readonly CompiledWorkflowV2IntegrationStepBinding[];
   },
 ): Promise<
   | {
@@ -635,12 +640,16 @@ export async function resolveWorkflowV2ConfigurationForOrganization(
       issues: readonly { path: readonly (string | number)[]; message: string }[];
     }
 > {
-  const resolved = await resolveCompiledConfiguration(database, organizationId, {
-    environments: [...input.environments],
-    triggers: [],
-  });
-  if (!resolved.success) {
-    return { success: false, issues: resolved.issues };
+  let resolvedEnvironments: CompiledProjectConfiguration["environments"] = [];
+  if (input.environments.length > 0) {
+    const resolved = await resolveCompiledConfiguration(database, organizationId, {
+      environments: [...input.environments],
+      triggers: [],
+    });
+    if (!resolved.success) {
+      return { success: false, issues: resolved.issues };
+    }
+    resolvedEnvironments = resolved.configuration.environments;
   }
 
   const usage = await database.organizationConnectionUsage(organizationId);
@@ -658,13 +667,25 @@ export async function resolveWorkflowV2ConfigurationForOrganization(
     issues.push(...result.issues);
   }
 
+  for (const step of input.integrationSteps ?? []) {
+    if (step.integration === "github" && step.connection !== undefined) {
+      const matched = usage.github.some((candidate) => candidate.slug === step.connection);
+      if (!matched) {
+        issues.push({
+          path: step.connectionPath,
+          message: `"${step.connection}" does not match any GitHub connection (${formatConnectionCandidates("github", usage.github)})`,
+        });
+      }
+    }
+  }
+
   if (issues.length > 0) {
     return { success: false, issues };
   }
 
   return {
     success: true,
-    configuration: { environments: resolved.configuration.environments, triggers: [] },
+    configuration: { environments: resolvedEnvironments, triggers: [] },
     routes,
   };
 }
