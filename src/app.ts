@@ -221,43 +221,17 @@ export function createHubApplication(options: HubRuntimeOptions): HubApplication
       ? undefined
       : (intent: Parameters<DaemonModule["lifecycle"]["handoffLaunchMachineIntent"]>[0]) =>
           daemonModule.lifecycle.handoffLaunchMachineIntent(intent);
-  const dispatcherOptions = {
-    dispatchableDaemonIds: () => daemonConnections.dispatchableDaemonIds(),
-    database: options.database,
-    entitlements: options.entitlements,
+  const dispatcherOptions = buildAppDispatcherOptions(
+    options,
+    daemonConnections,
     providers,
-    ...(options.configurationRevisionId === undefined
-      ? {}
-      : { configurationRevisionId: options.configurationRevisionId }),
-    ...(options.executionDeadlineClock === undefined
-      ? {}
-      : { now: () => new Date(options.executionDeadlineClock!.now()) }),
-    ...(options.outputRegistry === undefined
-      ? {}
-      : {
-          validateLaunchMachineIntent: (
-            intent: import("./dispatcher/launch-machine-intent.js").LaunchMachineIntent,
-          ) =>
-            options.outputRegistry!.validateRequiredOutputs(
-              intent.allowOutputs,
-              intent.outputContext,
-            ),
-        }),
-    ...(daemonModule === null
-      ? {}
-      : {
-          onWorkflowDeadlineExceeded: async (recovery: WorkflowDeadlineRecovery) => {
-            await daemonModule.lifecycle.recoverWorkflowDeadlineExecutions(recovery.executionIds);
-          },
-          onWorkflowRunAccepted: (run: AcceptedTriggerRunRecord) =>
-            daemonModule.lifecycle.notifyWorkflowRunAccepted(run),
-          onWorkflowRunStarted: (run: AcceptedTriggerRunRecord) =>
-            daemonModule.lifecycle.notifyWorkflowRunStarted(run),
-          onWorkflowRunTerminal: (run: TriggerRunRecord) =>
-            daemonModule.lifecycle.notifyWorkflowRunTerminal(run),
-        }),
-  };
-  const { handler: workflowDispatcher, engine: workflowEngine } = createDispatcherWithEngine({
+    daemonModule,
+  );
+  const {
+    handler: workflowDispatcher,
+    engine: workflowEngine,
+    v2Engine,
+  } = createDispatcherWithEngine({
     ...dispatcherOptions,
     ...(durableDispatchHandler === undefined
       ? {}
@@ -273,7 +247,10 @@ export function createHubApplication(options: HubRuntimeOptions): HubApplication
     resourceCounts: () => ({
       executionSubscriptions: daemonModule?.lifecycle.activeExecutionObservationCount() ?? 0,
     }),
-    processWorkflowOutbox: () => workflowEngine.processAvailable(),
+    processWorkflowOutbox: async () => {
+      await workflowEngine.processAvailable();
+      await v2Engine.processAvailable();
+    },
     handleUpgrade:
       options.database === null ? null : createDaemonUpgradeHandler(options.database, daemons!),
     async start(sources = []) {
@@ -283,6 +260,7 @@ export function createHubApplication(options: HubRuntimeOptions): HubApplication
         daemonModule?.lifecycle.recoverPendingHubActions(),
       ]);
       workflowEngine.start();
+      v2Engine.start();
       activeSources = [
         ...(manualSource === undefined ? [] : [manualSource]),
         ...(scheduleSource === undefined ? [] : [scheduleSource]),
@@ -294,7 +272,12 @@ export function createHubApplication(options: HubRuntimeOptions): HubApplication
       try {
         await Promise.all(activeSources.map(async (source) => source.stop()));
         activeSources = [];
-        await Promise.all([workflowEngine.stop(), daemonModule?.lifecycle.stop(), daemons?.stop()]);
+        await Promise.all([
+          workflowEngine.stop(),
+          v2Engine.stop(),
+          daemonModule?.lifecycle.stop(),
+          daemons?.stop(),
+        ]);
       } finally {
         await options.executionAuthority?.stop();
       }
@@ -413,13 +396,11 @@ function createAppPublicOperations(
           },
           async validate(yaml) {
             const prepared = await store.validate(yaml);
-            return { name: prepared.compiled.authored.name };
+            return { name: prepared.name };
           },
           async install(input) {
             const prepared = await store.validate(input.yaml);
-            const existing = (await store.list()).find(
-              ({ name }) => name === prepared.compiled.authored.name,
-            );
+            const existing = (await store.list()).find(({ name }) => name === prepared.name);
             const { trigger } = await store.save({
               ...(existing === undefined ? {} : { triggerId: existing.id }),
               yaml: input.yaml,
@@ -427,7 +408,8 @@ function createAppPublicOperations(
               sourceEvidence: {
                 kind: input.credentialKind === "apiKey" ? "api-key" : "cli-credential",
                 credentialId: input.credentialId,
-                authoredFormat: "self_contained_trigger_v1",
+                authoredFormat:
+                  prepared.format === "workflow_v2" ? "workflow_v2" : "self_contained_trigger_v1",
               },
             });
             const revision = await store.activeRevision(trigger);
@@ -553,4 +535,54 @@ function createAppDaemonModule(
 
 function appScheduleSource(database: Database | null): TriggerSource | undefined {
   return database === null ? undefined : createScheduleSource(database.schedules);
+}
+
+function buildAppDispatcherOptions(
+  options: HubRuntimeOptions,
+  daemonConnections: DaemonConnections,
+  providers: readonly TriggerProvider[],
+  daemonModule: DaemonModule | null,
+) {
+  return {
+    dispatchableDaemonIds: () => daemonConnections.dispatchableDaemonIds(),
+    database: options.database,
+    entitlements: options.entitlements,
+    providers,
+    ...(options.executionAuthority === undefined
+      ? {}
+      : { executionAuthority: options.executionAuthority }),
+    ...(options.configurationRevisionId === undefined
+      ? {}
+      : { configurationRevisionId: options.configurationRevisionId }),
+    ...(options.executionDeadlineClock === undefined
+      ? {}
+      : { now: () => new Date(options.executionDeadlineClock!.now()) }),
+    ...(options.outputRegistry === undefined
+      ? {}
+      : {
+          validateLaunchMachineIntent: (
+            intent: import("./dispatcher/launch-machine-intent.js").LaunchMachineIntent,
+          ) =>
+            options.outputRegistry!.validateRequiredOutputs(
+              intent.allowOutputs,
+              intent.outputContext,
+            ),
+        }),
+    ...(daemonModule === null
+      ? {}
+      : {
+          onWorkflowDeadlineExceeded: async (recovery: WorkflowDeadlineRecovery) => {
+            await daemonModule.lifecycle.recoverWorkflowDeadlineExecutions(recovery.executionIds);
+          },
+          onCancelExecution: async (execution: { id: string }) => {
+            await daemonModule.lifecycle.recoverWorkflowDeadlineExecutions([execution.id]);
+          },
+          onWorkflowRunAccepted: (run: AcceptedTriggerRunRecord) =>
+            daemonModule.lifecycle.notifyWorkflowRunAccepted(run),
+          onWorkflowRunStarted: (run: AcceptedTriggerRunRecord) =>
+            daemonModule.lifecycle.notifyWorkflowRunStarted(run),
+          onWorkflowRunTerminal: (run: TriggerRunRecord) =>
+            daemonModule.lifecycle.notifyWorkflowRunTerminal(run),
+        }),
+  };
 }

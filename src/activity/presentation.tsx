@@ -4,16 +4,18 @@ import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import type { ActivityProvider, ActivityRange, RunStatus } from "./query-contract.js";
 import { PAYLOAD_PREVIEW_CHARACTERS } from "./store.js";
 
-/** How a run's state reads wherever a run is shown: green done, red ended badly, grey busy. */
+/** How a run's state reads wherever a run is shown: green done, red ended badly, amber waiting, grey active/cancelled. */
 export function runStatusTone(status: RunStatus): StatusTone {
   if (status === "succeeded") return "success";
-  if (status === "running") return "neutral";
+  if (status === "waiting" || status === "paused") return "warning";
+  if (status === "running" || status === "queued" || status === "cancelled") return "neutral";
   return "danger";
 }
 
 /** How a workflow step's state reads in a run's step list. */
 export function stepStatusTone(status: string): StatusTone {
   if (status === "succeeded") return "success";
+  if (status === "waiting") return "warning";
   if (status === "failed" || status === "timed_out") return "danger";
   return "neutral";
 }

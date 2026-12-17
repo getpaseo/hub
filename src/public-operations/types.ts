@@ -99,7 +99,15 @@ export type DispatchManualRunResult =
       providerEventReceiptId: string;
       triggerRunId: string;
       configuredTriggerName: string;
-      workflowStatus: "running" | "succeeded" | "failed" | "timed_out";
+      workflowStatus:
+        | "queued"
+        | "running"
+        | "waiting"
+        | "paused"
+        | "succeeded"
+        | "failed"
+        | "timed_out"
+        | "cancelled";
     }
   | { status: "project_not_found" }
   | { status: "actor_forbidden" }
@@ -156,7 +164,7 @@ export interface PublicTrigger {
   id: string;
   name: string;
   enabled: boolean;
-  format: "single_run" | "legacy_multistep";
+  format: "single_run" | "legacy_multistep" | "workflow_v2";
   yaml: string;
 }
 

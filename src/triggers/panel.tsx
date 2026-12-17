@@ -171,11 +171,7 @@ export function TriggersPanel() {
                         {trigger.name}
                       </Link>
                     }
-                    secondary={
-                      trigger.format === "legacy_multistep"
-                        ? "Legacy YAML"
-                        : (trigger.draft?.agent ?? "Advanced YAML")
-                    }
+                    secondary={triggerSecondaryLabel(trigger)}
                   />
                 </span>
               </DataCell>
@@ -222,6 +218,12 @@ export function TriggersPanel() {
       </div>
     </>
   );
+}
+
+function triggerSecondaryLabel(trigger: BrowserTrigger): string {
+  if (trigger.format === "workflow_v2") return "Workflow v2 YAML";
+  if (trigger.format === "legacy_multistep") return "Legacy YAML";
+  return trigger.draft?.agent ?? "Advanced YAML";
 }
 
 function TriggerEvent({ trigger }: { trigger: BrowserTrigger }) {

@@ -30,7 +30,17 @@ export const ACTIVITY_PROVIDERS = [
 ] as const;
 export type ActivityProvider = (typeof ACTIVITY_PROVIDERS)[number];
 
-export const RUN_STATUSES = ["running", "succeeded", "failed", "timed_out", "rejected"] as const;
+export const RUN_STATUSES = [
+  "queued",
+  "running",
+  "waiting",
+  "paused",
+  "succeeded",
+  "failed",
+  "timed_out",
+  "cancelled",
+  "rejected",
+] as const;
 export type RunStatus = (typeof RUN_STATUSES)[number];
 
 /** Every way a run can end badly. Home's failure count and its link into Activity agree on it. */

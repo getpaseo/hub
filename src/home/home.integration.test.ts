@@ -45,10 +45,14 @@ describe("home overview", () => {
         const day = await home.snapshot(request, "acme", "24h");
         expect(day.range).toBe("24h");
         expect(day.runs).toEqual({
+          queued: 0,
           running: 2,
+          waiting: 0,
+          paused: 0,
           succeeded: 53,
           failed: 4,
           timed_out: 1,
+          cancelled: 0,
           rejected: 0,
         });
         expect(day.busiestTriggers).toEqual([
@@ -73,10 +77,14 @@ describe("home overview", () => {
         // The week also holds the failed run from three days ago.
         const week = await home.snapshot(request, "acme", "7d");
         expect(week.runs).toEqual({
+          queued: 0,
           running: 2,
+          waiting: 0,
+          paused: 0,
           succeeded: 53,
           failed: 5,
           timed_out: 1,
+          cancelled: 0,
           rejected: 0,
         });
         expect(week.busiestTriggers.map(({ runs, failed }) => ({ runs, failed }))).toEqual([

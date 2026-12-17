@@ -315,6 +315,7 @@ export interface ProjectConfigurationRevisionRecord {
   sourceEvidence: unknown;
   rawYaml: string | null;
   normalizedConfiguration: unknown;
+  workflowIr: import("@getpaseo/workflows").WorkflowIR | null;
   validationErrors: unknown;
   contentHash: string;
   createdByUserId: string | null;
@@ -328,7 +329,7 @@ export interface OrganizationTriggerRecord {
   organizationId: string;
   name: string;
   enabled: boolean;
-  format: "single_run" | "legacy_multistep";
+  format: "single_run" | "legacy_multistep" | "workflow_v2";
   /** Temporary workflow-engine adapter; never exposed as a product project. */
   runtimeProjectId: string;
   activeRevisionId: string;
@@ -343,6 +344,7 @@ export interface OrganizationTriggerRevisionRecord {
   version: number;
   yaml: string;
   normalizedConfiguration: unknown;
+  workflowIr: import("@getpaseo/workflows").WorkflowIR | null;
   contentHash: string;
   sourceKind: "manual" | "github" | "project_migration";
   sourceEvidence: unknown;
@@ -734,7 +736,20 @@ interface TriggerRunEvidence {
 
 export interface AcceptedTriggerRunRecord extends TriggerRunEvidence {
   outcome: "accepted";
-  status: "running" | "succeeded" | "failed" | "timed_out";
+  workflowVersion: number;
+  status:
+    | "queued"
+    | "running"
+    | "waiting"
+    | "paused"
+    | "succeeded"
+    | "failed"
+    | "timed_out"
+    | "cancelled";
+  subjectKey: string | null;
+  currentState: string | null;
+  loopCounts: Readonly<Record<string, number>>;
+  stateData: Readonly<Record<string, unknown>>;
   deadlineAt: Date;
   deadlineKind: WorkflowDeadlineKind | null;
   failureReason: string | null;
@@ -775,8 +790,20 @@ export interface WorkflowStepRunRecord {
   id: string;
   triggerRunId: string;
   stepId: string;
+  attempt: number;
   ordinal: number;
-  status: "pending" | "running" | "succeeded" | "skipped" | "failed" | "timed_out";
+  executionId: string | null;
+  outcome: string | null;
+  activeLeases: readonly import("@getpaseo/workflows").ActiveAuthLease[];
+  status:
+    | "pending"
+    | "running"
+    | "waiting"
+    | "succeeded"
+    | "skipped"
+    | "failed"
+    | "timed_out"
+    | "cancelled";
   agentExecutionId: string | null;
   output: unknown;
   failureReason: string | null;
@@ -1099,6 +1126,7 @@ export interface InsertProjectConfigurationRevisionInput {
   sourceEvidence: unknown;
   rawYaml?: string | null;
   normalizedConfiguration: unknown;
+  workflowIr?: import("@getpaseo/workflows").WorkflowIR | null;
   validationErrors?: unknown;
   contentHash: string;
   createdByUserId?: string | null;
@@ -1142,9 +1170,10 @@ export interface SaveOrganizationTriggerInput {
   triggerId?: string;
   name: string;
   enabled: boolean;
-  format: "single_run" | "legacy_multistep";
+  format: "single_run" | "legacy_multistep" | "workflow_v2";
   yaml: string;
   normalizedConfiguration: unknown;
+  workflowIr?: import("@getpaseo/workflows").WorkflowIR | null;
   contentHash: string;
   sourceKind: "manual" | "github";
   sourceEvidence: unknown;
@@ -1217,6 +1246,32 @@ export interface WorkflowDeadlineRecovery {
   executionIds: readonly string[];
 }
 
+export interface OverdueV2WorkflowRun {
+  triggerRunId: string;
+  kind: "whole_run" | "step";
+  stepExecutionId?: string;
+  stepDeadlineKind?: Exclude<WorkflowDeadlineKind, "whole_run">;
+}
+
+/** Hub cleanup action for a failed, timed-out, or cancelled daemon execution. */
+export function hubActionForFailedExecution(
+  execution: Pick<AgentExecutionRecord, "daemonId" | "launchIntent">,
+): "interrupt" | "archive" | null {
+  if (execution.daemonId === null) return null;
+  return execution.launchIntent?.autoArchive === true ? "archive" : "interrupt";
+}
+
+/** Terminal statuses for `trigger_runs` that must not be reverted or claimed as active. */
+export function isTerminalTriggerRunStatus(status: TriggerRunRecord["status"]): boolean {
+  return (
+    status === "succeeded" ||
+    status === "failed" ||
+    status === "timed_out" ||
+    status === "cancelled" ||
+    status === "rejected"
+  );
+}
+
 export interface TerminateMachineFields {
   reason: string;
 }
@@ -1226,6 +1281,10 @@ export interface Database {
   readonly executionAuthority: import("../execution-authority/index.js").ExecutionAuthorityStore;
   readonly webhooks: import("../triggers/webhook/index.js").WebhookStore;
   readonly schedules: import("../triggers/schedule/index.js").ScheduleStore;
+  readonly workflows: import("../workflows/hub-store.js").HubWorkflowStoreContract;
+  workflowStore(
+    scope: import("../workflows/hub-store.js").HubWorkflowStoreScope,
+  ): import("../workflows/hub-store.js").HubWorkflowStoreContract;
   findAgentSessionByKey(
     projectId: string,
     key: string,
@@ -1273,8 +1332,14 @@ export interface Database {
     claimedLease: Date,
     deferral: WorkflowWakeupDaemonDeferral,
   ): Promise<void>;
-  /** Claim an available wakeup, or one waiting for a daemon in `dispatchableDaemonIds`. */
+  /** Claim an available v1 wakeup, or one waiting for a daemon in `dispatchableDaemonIds`. */
   claimWorkflowWakeup(
+    now: Date,
+    leaseMs: number,
+    dispatchableDaemonIds?: readonly string[],
+  ): Promise<WorkflowWakeupRecord | undefined>;
+  /** Claim an available v2 wakeup (`workflow_version = 2`), strictly isolated from v1 runs. */
+  claimV2WorkflowWakeup(
     now: Date,
     leaseMs: number,
     dispatchableDaemonIds?: readonly string[],
@@ -1335,7 +1400,10 @@ export interface Database {
     reactionState: JsonValue | null,
   ): Promise<AcceptedTriggerRunRecord | undefined>;
   recoverWorkflowDeadlines(now: Date): Promise<readonly WorkflowDeadlineRecovery[]>;
+  /** Finds overdue `workflow_version = 2` runs or running step executions strictly isolated from v1. */
+  findOverdueV2WorkflowRuns(now: Date): Promise<readonly OverdueV2WorkflowRun[]>;
   recoverWorkflowWakeups(now: Date): Promise<void>;
+  recoverV2WorkflowWakeups(now: Date): Promise<void>;
   markProviderEventDropped(
     providerEventReceiptId: string,
     reason: ProviderEventDropReasonCode,
