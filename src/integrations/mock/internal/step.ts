@@ -20,7 +20,10 @@ export function createMockStep(): HubIntegrationStepSpec {
       ctx: HubIntegrationContext,
     ): Promise<IntegrationStepExecuteResult> {
       const input = MockStepInputSchema.parse(rawInput);
-      const attempt = resolveAttemptNumber(input.attempt, ctx.attempt);
+      const usesAttemptIndex =
+        (input.outcomes_by_attempt !== undefined && input.outcomes_by_attempt.length > 0) ||
+        (input.outputs_by_attempt !== undefined && input.outputs_by_attempt.length > 0);
+      const attempt = resolveAttemptNumber(input.attempt, ctx.attempt, usesAttemptIndex);
       const outcome = resolveOutcome(input.outcomes_by_attempt, input.outcome, attempt);
       const output = resolveOutput(input.output, input.outputs_by_attempt, attempt);
       return {
@@ -35,10 +38,16 @@ export function createMockStep(): HubIntegrationStepSpec {
 function resolveAttemptNumber(
   inputAttempt: number | undefined,
   ctxAttempt: number | undefined,
+  requireAttempt: boolean,
 ): number {
   const candidate = inputAttempt ?? ctxAttempt;
   if (typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate >= 1) {
     return candidate;
+  }
+  if (requireAttempt) {
+    throw new Error(
+      "mock.step requires step attempt context when outcomes_by_attempt or outputs_by_attempt is configured",
+    );
   }
   return 1;
 }

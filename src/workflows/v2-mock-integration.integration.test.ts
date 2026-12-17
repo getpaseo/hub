@@ -116,7 +116,7 @@ async function createMockIntegrationHarness(options: {
       nowMs += ms;
     },
     triggerStoreA: new OrganizationTriggerStore(database, orgA, validator, {
-      enableTestWorkflowIntegration: options.enableTestWorkflowIntegration,
+      enabledIntegrations: app.hub.enabledIntegrations,
     }),
     async postApi(path: string, secret: string | null, body: unknown) {
       return app.publicApi.handle(
@@ -531,6 +531,55 @@ states:
       if (afterGreen?.outcome === "accepted") {
         assert.equal(afterGreen.currentState, "cooldown");
       }
+
+      // Verify concurrent runs with different subject keys keep independent attempt counts.
+      const runB1 = await fx.database.persistManualEvent({
+        organizationId: fx.orgA,
+        projectId: trigger.runtimeProjectId,
+        deliveryId: "mock-concurrent-1",
+        source: "manual.run",
+        payload: { trigger: "simulated-factory", input: { pr: "901" } },
+        receivedAt: fx.getNow(),
+      });
+      const runB2 = await fx.database.persistManualEvent({
+        organizationId: fx.orgA,
+        projectId: trigger.runtimeProjectId,
+        deliveryId: "mock-concurrent-2",
+        source: "manual.run",
+        payload: { trigger: "simulated-factory", input: { pr: "902" } },
+        receivedAt: fx.getNow(),
+      });
+      assert.equal(runB1.status, "accepted");
+      assert.equal(runB2.status, "accepted");
+      await Promise.all([handler(runB1.event), handler(runB2.event)]);
+      await v2Engine.processAvailable();
+
+      const [r1] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+        runB1.event.providerEventReceiptId,
+      );
+      const [r2] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+        runB2.event.providerEventReceiptId,
+      );
+      assert.ok(r1 !== undefined && r2 !== undefined);
+      // Advance only r1 to fix#2 while r2 stays at wait_ci#1.
+      await v2Engine.ingestSignal(
+        {
+          id: "sig-901-red",
+          type: "mock.signal",
+          payload: { waitKey: "ci:pr-901", outcome: "red" },
+          occurredAt: fx.getNow(),
+        },
+        { organizationId: fx.orgA },
+      );
+      await v2Engine.processAvailable();
+      const r1Fix2 = (await fx.database.listWorkflowStepRunsForTriggerRun(r1.id)).find(
+        (s) => s.stepId === "fix" && s.attempt === 2,
+      );
+      const r2Fix1 = (await fx.database.listWorkflowStepRunsForTriggerRun(r2.id)).find(
+        (s) => s.stepId === "fix" && s.attempt === 1,
+      );
+      assert.equal(r1Fix2?.outcome, "ready");
+      assert.equal(r2Fix1?.outcome, "draft");
     } finally {
       await fx.close();
     }

@@ -89,6 +89,11 @@ describe("mock workflow integration", () => {
       outcome: "green",
       output: { shared: true, step: "fix", sha: "sha-2" },
     });
+
+    await assert.rejects(
+      () => mockStep.execute({ outcomes_by_attempt: ["red", "green"] }, createTestContext()),
+      /requires step attempt context/u,
+    );
   });
 
   it("suspends mock.wait without coalescing and completes on matching signal or timeout", async () => {

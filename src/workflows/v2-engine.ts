@@ -909,8 +909,9 @@ export class WorkflowV2Engine {
       if (entry.wait.kind !== "integration") continue;
       const stepSpec = this.findIntegrationStep(entry.wait.integrationId, entry.wait.stepName);
       if (stepSpec?.onTimeout === undefined) continue;
-      await this.expireIntegrationWaitWithHook(database, entry, stepSpec);
-      handledCustomTimeout = true;
+      if (await this.expireIntegrationWaitWithHook(database, entry, stepSpec)) {
+        handledCustomTimeout = true;
+      }
     }
 
     const remainingDue = handledCustomTimeout
@@ -949,15 +950,31 @@ export class WorkflowV2Engine {
     database: Database,
     entry: SuspendedWaitRecord,
     stepSpec: HubIntegrationStepSpec,
-  ): Promise<void> {
-    if (entry.wait.kind !== "integration" || stepSpec.onTimeout === undefined) return;
+  ): Promise<boolean> {
+    if (entry.wait.kind !== "integration" || stepSpec.onTimeout === undefined) return false;
     const run = await database.findTriggerRunById(entry.runId);
-    if (run === undefined || run.outcome !== "accepted" || run.workflowVersion !== 2) return;
+    if (run === undefined || run.outcome !== "accepted" || run.workflowVersion !== 2) {
+      this.logger.warn(
+        { component: "workflows", triggerRunId: entry.runId, stepId: entry.stepId },
+        "skipped integration wait onTimeout hook because run is missing or not workflow_v2",
+      );
+      return false;
+    }
     const revision = await database.findProjectConfigurationRevision(
       run.projectId,
       run.configurationRevisionId,
     );
-    if (revision?.workflowIr === null || revision?.workflowIr === undefined) return;
+    if (revision?.workflowIr === null || revision?.workflowIr === undefined) {
+      this.logger.warn(
+        {
+          component: "workflows",
+          triggerRunId: run.id,
+          revisionId: run.configurationRevisionId,
+        },
+        "skipped integration wait onTimeout hook because revision workflowIr is missing",
+      );
+      return false;
+    }
 
     const scopedStore = database.workflowStore({
       organizationId: run.organizationId,
@@ -1009,6 +1026,7 @@ export class WorkflowV2Engine {
       occurredAt: this.now(),
     });
     await this.settleLocalOutcomes(database, outcomes);
+    return true;
   }
 
   private async settleWakeupOutcomes(
@@ -1205,6 +1223,18 @@ export class WorkflowV2Engine {
         const attempt = await store.beginStepAttempt(input);
         currentStepAttempt = attempt.attempt;
         return attempt;
+      },
+      suspendStepAttempt: async (attemptId, wait) => {
+        currentStepAttempt = undefined;
+        return store.suspendStepAttempt(attemptId, wait);
+      },
+      completeStepAttempt: async (input) => {
+        currentStepAttempt = undefined;
+        return store.completeStepAttempt(input);
+      },
+      transitionRun: async (input) => {
+        currentStepAttempt = undefined;
+        return store.transitionRun(input);
       },
     });
     const integrations = (integrationsOverride ?? this.integrations).map((integration) =>

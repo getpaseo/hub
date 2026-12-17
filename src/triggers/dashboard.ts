@@ -17,7 +17,7 @@ export class TriggerDashboard {
     private readonly auth: AuthServer,
     private readonly agentValidator: DaemonAgentConfigurationValidator,
     private readonly publicBaseUrl?: string,
-    private readonly options: { readonly enableTestWorkflowIntegration?: boolean } = {},
+    private readonly options: { readonly enabledIntegrations?: ReadonlySet<string> } = {},
   ) {}
 
   async snapshot(request: Request, organizationSlug: string) {

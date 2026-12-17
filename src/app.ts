@@ -54,10 +54,10 @@ import { createPublicApi, type PublicApi, type PublicApiComposition } from "./pu
 import { createPublicOperations } from "./public-operations/index.js";
 import { createDatabasePublicOperationRepository } from "./public-operations/database-adapter.js";
 import type { HubWorkflowIntegration } from "./workflows/integration-contract.js";
+import { GITHUB_WORKFLOW_INTEGRATION_ID } from "./integrations/github/index.js";
 import {
   createMockWaitSignalEvent,
   createMockWorkflowIntegration,
-  MOCK_WORKFLOW_INTEGRATION_ID,
 } from "./integrations/mock/index.js";
 import type { EntitlementsService } from "./entitlements/service.js";
 import type { ExecutionAuthority } from "./execution-authority/index.js";
@@ -92,6 +92,8 @@ export interface HubRuntime {
   connectionForDaemon(daemonId: string): import("./daemons/index.js").DaemonConnection | undefined;
   /** The daemons' own answer about an agent configuration; null without a database. */
   agentValidator: DaemonAgentConfigurationValidator | null;
+  /** Integration IDs enabled for version: 2 workflows in this Hub application. */
+  enabledIntegrations: ReadonlySet<string>;
   resourceCounts(): {
     executionSubscriptions: number;
   };
@@ -230,10 +232,13 @@ export function createHubApplication(options: HubRuntimeOptions): HubApplication
       : (intent: Parameters<DaemonModule["lifecycle"]["handoffLaunchMachineIntent"]>[0]) =>
           daemonModule.lifecycle.handoffLaunchMachineIntent(intent);
   const enableTestWorkflowIntegration = options.enableTestWorkflowIntegration === true;
-  const workflowIntegrations = resolveAppWorkflowIntegrations(
-    options.workflowIntegrations,
-    enableTestWorkflowIntegration,
-  );
+  const workflowIntegrations = enableTestWorkflowIntegration
+    ? [...(options.workflowIntegrations ?? []), createMockWorkflowIntegration()]
+    : options.workflowIntegrations;
+  const enabledIntegrations = new Set<string>([
+    GITHUB_WORKFLOW_INTEGRATION_ID,
+    ...(workflowIntegrations ?? []).map((integration) => integration.id),
+  ]);
   const dispatcherOptions = buildAppDispatcherOptions(
     options,
     daemonConnections,
@@ -258,6 +263,7 @@ export function createHubApplication(options: HubRuntimeOptions): HubApplication
     daemonModule,
     connectionForDaemon,
     agentValidator,
+    enabledIntegrations,
     resourceCounts: () => ({
       executionSubscriptions: daemonModule?.lifecycle.activeExecutionObservationCount() ?? 0,
     }),
@@ -302,7 +308,7 @@ export function createHubApplication(options: HubRuntimeOptions): HubApplication
     manualSource,
     storeForProject,
     agentValidator,
-    enableTestWorkflowIntegration,
+    enabledIntegrations,
   );
   const publicApi = createPublicApi(
     options.publicApi,
@@ -398,7 +404,7 @@ function createAppPublicOperations(
   manualSource: ReturnType<typeof createManualTriggerSource> | undefined,
   configurationForProject: (projectId: string) => ProjectConfigurationStore,
   daemonAgentValidator: DaemonAgentConfigurationValidator | null,
-  enableTestWorkflowIntegration: boolean,
+  enabledIntegrations: ReadonlySet<string>,
 ) {
   if (options.database === null || manualSource === undefined || daemonAgentValidator === null) {
     return null;
@@ -409,7 +415,7 @@ function createAppPublicOperations(
     {
       triggerForOrganization: (organizationId) => {
         const store = new OrganizationTriggerStore(database, organizationId, daemonAgentValidator, {
-          enableTestWorkflowIntegration,
+          enabledIntegrations,
         });
         return {
           rotateWebhookSecret: (triggerId) => database.webhooks.rotate(organizationId, triggerId),
@@ -568,18 +574,6 @@ function createAppDaemonModule(
 
 function appScheduleSource(database: Database | null): TriggerSource | undefined {
   return database === null ? undefined : createScheduleSource(database.schedules);
-}
-
-function resolveAppWorkflowIntegrations(
-  configured: readonly HubWorkflowIntegration[] | undefined,
-  enableTestWorkflowIntegration: boolean,
-): readonly HubWorkflowIntegration[] | undefined {
-  if (!enableTestWorkflowIntegration) return configured;
-  if (configured === undefined) return [createMockWorkflowIntegration()];
-  if (configured.some((integration) => integration.id === MOCK_WORKFLOW_INTEGRATION_ID)) {
-    return configured;
-  }
-  return [...configured, createMockWorkflowIntegration()];
 }
 
 function buildAppDispatcherOptions(

@@ -309,6 +309,32 @@ describe("public API interface", () => {
     assert.equal(wrongMethod.status, 405);
     assert.equal(wrongMethod.headers.get("allow"), "POST");
 
+    const unauthenticated = await createPublicApi(
+      { status: "enabled", authenticator: authenticator("unauthorized") },
+      successfulOperations(),
+      {
+        enqueueMockSignal: async () => ({ matchedRuns: 0 }),
+      },
+    ).handle(
+      request("/api/v1/workflows/mock-signals", {
+        body: JSON.stringify({ waitKey: "ci:pr-1", outcome: "green" }),
+      }),
+    );
+    assert.equal(unauthenticated.status, 401);
+
+    const forbidden = await createPublicApi(
+      { status: "enabled", authenticator: authenticator("forbidden") },
+      successfulOperations(),
+      {
+        enqueueMockSignal: async () => ({ matchedRuns: 0 }),
+      },
+    ).handle(
+      request("/api/v1/workflows/mock-signals", {
+        body: JSON.stringify({ waitKey: "ci:pr-1", outcome: "green" }),
+      }),
+    );
+    assert.equal(forbidden.status, 403);
+
     const invalidBody = await enabledApi.handle(
       request("/api/v1/workflows/mock-signals", {
         body: JSON.stringify({ waitKey: "", outcome: "green" }),

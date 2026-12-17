@@ -64,7 +64,7 @@ export class OrganizationTriggerStore {
      * asks that daemon before anything is stored.
      */
     private readonly agentValidator: DaemonAgentConfigurationValidator,
-    private readonly options: { readonly enableTestWorkflowIntegration?: boolean } = {},
+    private readonly options: { readonly enabledIntegrations?: ReadonlySet<string> } = {},
   ) {}
 
   list(): Promise<OrganizationTriggerRecord[]> {
@@ -143,7 +143,9 @@ export class OrganizationTriggerStore {
     if (isWorkflowV2Yaml(yaml)) {
       const workflow = compileWorkflowV2Document(yaml, {
         enforceAbsoluteCwd: options.previousYaml !== yaml,
-        enableTestWorkflowIntegration: this.options.enableTestWorkflowIntegration === true,
+        ...(this.options.enabledIntegrations === undefined
+          ? {}
+          : { enabledIntegrations: this.options.enabledIntegrations }),
       });
       const resolved = await resolveWorkflowV2ConfigurationForOrganization(
         this.database,
@@ -159,11 +161,7 @@ export class OrganizationTriggerStore {
       }
       if (
         options.previousYaml === undefined ||
-        v2RuntimeChanged(
-          options.previousYaml,
-          workflow,
-          this.options.enableTestWorkflowIntegration === true,
-        )
+        v2RuntimeChanged(options.previousYaml, workflow, this.options.enabledIntegrations)
       ) {
         await this.validateV2AgainstDaemons(workflow, resolved.configuration);
       }
@@ -333,12 +331,12 @@ function runtimeChanged(previousYaml: string, compiled: CompiledTriggerDocument)
 function v2RuntimeChanged(
   previousYaml: string,
   compiled: CompiledWorkflowV2Document,
-  enableTestWorkflowIntegration: boolean,
+  enabledIntegrations: ReadonlySet<string> | undefined,
 ): boolean {
   try {
     const previous = compileWorkflowV2Document(previousYaml, {
       enforceAbsoluteCwd: false,
-      enableTestWorkflowIntegration,
+      ...(enabledIntegrations === undefined ? {} : { enabledIntegrations }),
     });
     return (
       workflowV2RuntimeSignature(previous.workflowIr) !==

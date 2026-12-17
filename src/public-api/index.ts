@@ -85,11 +85,12 @@ export function createPublicApi(
   if (composition.status === "enabled" && operations === null) {
     throw new Error("enabled public API requires application operations");
   }
+  const enqueueMockSignal = options?.enqueueMockSignal;
   return {
     handle(request) {
       const url = new URL(request.url);
       const requestId = request.headers.get("x-request-id")?.trim() || randomUUID();
-      if (url.pathname === MOCK_SIGNALS_PATH && options?.enqueueMockSignal !== undefined) {
+      if (url.pathname === MOCK_SIGNALS_PATH && enqueueMockSignal !== undefined) {
         if (request.method.toUpperCase() !== "POST") {
           const response = problem(
             requestId,
@@ -107,7 +108,7 @@ export function createPublicApi(
           composition,
           operations,
           (authenticator) =>
-            executeMockSignal(request, requestId, authenticator, options.enqueueMockSignal!),
+            executeMockSignal(request, requestId, authenticator, enqueueMockSignal),
         );
       }
       const pathRoutes = publicOperationManifest.filter((route) => route.path === url.pathname);
