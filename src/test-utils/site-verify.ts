@@ -9,6 +9,8 @@ export interface SiteVerify {
   url: string;
   /** Every verification asked of this server, in order. */
   calls: Verification[];
+  /** Forgets the calls so far, so the next test reads only its own. */
+  reset(): void;
   close(): Promise<void>;
 }
 
@@ -40,6 +42,9 @@ export async function startSiteVerify({
   return {
     url: `http://127.0.0.1:${address.port}/siteverify`,
     calls,
+    reset: () => {
+      calls.length = 0;
+    },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { afterAll, afterEach, beforeAll, describe, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, it } from "vitest";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { isAPIError } from "better-auth/api";
 import { z } from "zod";
@@ -28,6 +28,8 @@ describe("Turnstile on email sign-up", () => {
     });
   }, 120_000);
 
+  beforeEach(() => siteVerify.reset());
+
   afterEach(() => fixture.closeAll());
 
   afterAll(async () => {
@@ -54,7 +56,6 @@ describe("Turnstile on email sign-up", () => {
 
   it("admits a raw sign-up whose token Cloudflare accepts, and sends it the secret and token", async () => {
     const { auth, url } = await startAuth(true);
-    siteVerify.calls.length = 0;
     const response = await rawSignUp(auth, {
       email: "accepted@example.test",
       captchaToken: ACCEPTED_TOKEN,
@@ -127,7 +128,6 @@ describe("Turnstile on email sign-up", () => {
 
   it("changes nothing when Turnstile is not configured", async () => {
     const { auth } = await startAuth(false);
-    siteVerify.calls.length = 0;
     assert.equal((await rawSignUp(auth, { email: "plain@example.test" })).status, 200);
     await auth.signUpEmail(
       { name: "Plain", email: "plain-browser@example.test", password: "long-password-123" },

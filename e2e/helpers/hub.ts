@@ -111,7 +111,7 @@ export interface BuiltApplicationOptions {
   billing?: boolean;
 }
 
-/** Cloudflare's script, reduced to a widget with a button for each verdict the visitor can earn. */
+/** Cloudflare's script, reduced to a widget with a checkbox for each verdict the visitor can earn. */
 const FAKE_TURNSTILE_SCRIPT = `
 window.turnstile = {
   count: 0,
@@ -120,11 +120,11 @@ window.turnstile = {
     const id = "fake-" + this.count++;
     this.hosts[id] = host;
     for (const [label, token] of [["Pass the check", "e2e-human"], ["Fail the check", "e2e-refused"]]) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = label;
-      button.addEventListener("click", () => options.callback(token));
-      host.appendChild(button);
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.setAttribute("aria-label", label);
+      box.addEventListener("change", () => options.callback(token));
+      host.appendChild(box);
     }
     return id;
   },
@@ -775,12 +775,8 @@ export class PaseoHub {
       const verification = page.getByRole("group", { name: "Human verification" });
       await expect(verification).toHaveCount(0);
 
-      await page.getByRole("button", { name: "Create an account" }).click();
-      const form = page.getByRole("form", { name: "Create account" });
+      const form = await new HubUser(application, context, page).openSignUp(account);
       await expect(verification).toBeVisible();
-      await form.getByLabel("Name").fill(account.name);
-      await form.getByLabel("Email").fill(account.email);
-      await form.getByLabel("Password").fill(account.password);
 
       // a submit before the check is passed waits for it
       await form.getByRole("button", { name: "Create account" }).click();
@@ -790,13 +786,13 @@ export class PaseoHub {
       expect(await accountCount()).toBe(0);
 
       // a token Cloudflare refuses is reported, and the check starts over
-      await verification.getByRole("button", { name: "Fail the check" }).click();
+      await verification.getByRole("checkbox", { name: "Fail the check" }).click();
       await form.getByRole("button", { name: "Create account" }).click();
       await expect(page.getByRole("alert")).toHaveText(
         "Hub couldn't verify that you're human. Complete the check and submit again",
       );
       expect(await accountCount()).toBe(0);
-      await expect(verification.getByRole("button", { name: "Pass the check" })).toHaveCount(1);
+      await expect(verification.getByRole("checkbox", { name: "Pass the check" })).toHaveCount(1);
 
       // the refused token is not sent again
       await form.getByRole("button", { name: "Create account" }).click();
@@ -805,7 +801,7 @@ export class PaseoHub {
       );
 
       // a passed check creates the account
-      await verification.getByRole("button", { name: "Pass the check" }).click();
+      await verification.getByRole("checkbox", { name: "Pass the check" }).click();
       await form.getByRole("button", { name: "Create account" }).click();
       await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
       expect(await accountCount()).toBe(1);
@@ -3554,8 +3550,14 @@ class HubUser {
   }
 
   private async submitSignUp(account: Account): Promise<void> {
+    const form = await this.openSignUp(account);
+    await form.getByRole("button", { name: "Create account" }).click();
+  }
+
+  /** Opens the sign-up form from sign-in and fills it in, leaving the submit to the caller. */
+  async openSignUp(account: Account): Promise<Locator> {
     await this.switchToSignUp();
-    await this.fillSignUpForm(account);
+    return this.fillSignUpForm(account);
   }
 
   /**
@@ -3578,12 +3580,12 @@ class HubUser {
     await form.getByRole("button", { name: "Create account" }).click();
   }
 
-  private async fillSignUpForm(account: Account): Promise<void> {
+  private async fillSignUpForm(account: Account): Promise<Locator> {
     const form = this.page.getByRole("form", { name: "Create account" });
     await form.getByLabel("Name").fill(account.name);
     await form.getByLabel("Email").fill(account.email);
     await form.getByLabel("Password").fill(account.password);
-    await form.getByRole("button", { name: "Create account" }).click();
+    return form;
   }
 
   async proveAuthenticationPendingLocksMode(account: Account): Promise<void> {
