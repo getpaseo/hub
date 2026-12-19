@@ -273,7 +273,7 @@ function RunBody({ run }: { run: ActivityRunDetailView }) {
                       }
                     : {})}
                 >
-                  <TwoLine primary={stepName(step)} {...secondaryLine(step)} />
+                  <TwoLine primary={stepName(step)} secondary={stepSecondary(step)} />
                 </RecordRow>
               ))}
             </RecordList>
@@ -298,11 +298,6 @@ function RunBody({ run }: { run: ActivityRunDetailView }) {
       </Section>
     </>
   );
-}
-
-function secondaryLine(step: ActivityStepView): { secondary?: string } {
-  const secondary = stepSecondary(step);
-  return secondary === undefined ? {} : { secondary };
 }
 
 function stepName(step: ActivityStepView): string {

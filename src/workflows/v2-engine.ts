@@ -325,7 +325,7 @@ export class WorkflowV2Engine {
     );
     return {
       providerEventReceiptId: event.providerEventReceiptId,
-      ...(ignored ? { ignoredForActiveSubject: true as const } : {}),
+      ...(ignored ? { ignored: true as const } : {}),
     };
   }
 

@@ -412,16 +412,8 @@ describe("Workflows v2 mock integration (PGlite)", () => {
       assert.ok(detail !== undefined);
       assert.equal(detail.steps.length, 7);
       assert.deepEqual(
-        detail.steps.map((step) => `${step.stepId}:${String(step.outcome)}`),
-        [
-          "triage:ok",
-          "fix:draft",
-          "wait_ci:red",
-          "fix:ready",
-          "wait_ci:green",
-          "cooldown:done",
-          "merge:merged",
-        ],
+        detail.steps.map(({ stepId, outcome }) => ({ stepId, outcome })),
+        allSteps.map(({ stepId, outcome }) => ({ stepId, outcome })),
       );
     } finally {
       await fx.close();
@@ -444,8 +436,15 @@ describe("Workflows v2 mock integration (PGlite)", () => {
           input: { pr: "321" },
         });
 
-      assert.equal((await dispatch("first")).status, 200);
+      const first = await dispatch("first");
+      assert.equal(first.status, 200);
+      const { triggerRunId } = DispatchedManualRunSchema.parse(await first.json());
       await fx.app.hub.processWorkflowOutbox();
+
+      // Replaying the accepted delivery answers with its own run, not an ignored dispatch.
+      const replay = await dispatch("first");
+      assert.equal(replay.status, 200, await replay.clone().text());
+      assert.equal(DispatchedManualRunSchema.parse(await replay.json()).triggerRunId, triggerRunId);
 
       const ignored = await dispatch("second");
       assert.equal(ignored.status, 409, await ignored.clone().text());

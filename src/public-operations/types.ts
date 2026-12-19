@@ -2,6 +2,7 @@ import type { ApiKeyScope } from "../auth/api-key-contract.js";
 import type { HubBundleFile } from "../config/bundle.js";
 import type { TriggerRunRecord } from "../db/types.js";
 import type { DeploymentProjectResolution } from "../project-deployments/index.js";
+import type { TriggerDispatchOutcome } from "../triggers/index.js";
 
 export interface PublicAuthorization {
   kind: "apiKey" | "cliCredential";
@@ -275,5 +276,5 @@ export interface PublicOperationCapabilities {
     deliveryId: string;
     receivedAt: Date;
     payload: unknown;
-  }): Promise<{ providerEventReceiptId: string; ignoredForActiveSubject?: true } | void>;
+  }): Promise<TriggerDispatchOutcome | void>;
 }

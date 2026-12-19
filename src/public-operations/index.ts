@@ -285,7 +285,7 @@ async function dispatchManualRun(
   if (providerEventReceiptId === undefined) return { status: "dispatch_conflict" };
   const run = await repository.findManualRun(providerEventReceiptId, input.trigger);
   if (run === undefined) {
-    return outcome?.ignoredForActiveSubject === true
+    return outcome?.ignored === true
       ? { status: "subject_run_active" }
       : { status: "dispatch_conflict" };
   }

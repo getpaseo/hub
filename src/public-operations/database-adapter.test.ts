@@ -74,7 +74,7 @@ describe("public manual-run dispatch without a run", () => {
     scopes: ["runs:dispatch" as const],
   };
 
-  async function dispatchWith(outcome: { ignoredForActiveSubject?: true }) {
+  async function dispatchWith(outcome: { ignored?: true }) {
     const database = createMemoryDatabase({ organizationIds: ["org"] });
     await enrollTestDaemon(database, "org");
     await new OrganizationTriggerStore(database, "org", acceptingAgentValidator()).save({
@@ -101,7 +101,7 @@ describe("public manual-run dispatch without a run", () => {
   });
 
   it("says the dispatch was ignored when the subject already has an active run", async () => {
-    assert.deepEqual(await dispatchWith({ ignoredForActiveSubject: true }), {
+    assert.deepEqual(await dispatchWith({ ignored: true }), {
       status: "subject_run_active",
     });
   });
