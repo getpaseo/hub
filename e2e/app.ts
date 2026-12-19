@@ -289,12 +289,9 @@ function applicationEnvironment(input: ApplicationEnvironmentInput): NodeJS.Proc
           PASEO_AUTH_GITHUB_CLIENT_SECRET: "e2e-github-secret",
         }
       : {}),
-    ...(input.turnstile === true
-      ? {
-          PASEO_HUB_TURNSTILE_SITE_KEY: "e2e-turnstile-site-key",
-          PASEO_HUB_TURNSTILE_SECRET_KEY: "e2e-turnstile-secret",
-        }
-      : {}),
+    // Set either way, so keys exported in the runner's shell never reach a journey that did not ask.
+    PASEO_HUB_TURNSTILE_SITE_KEY: input.turnstile === true ? "e2e-turnstile-site-key" : "",
+    PASEO_HUB_TURNSTILE_SECRET_KEY: input.turnstile === true ? "e2e-turnstile-secret" : "",
     ...(input.bootstrap === undefined
       ? {}
       : {

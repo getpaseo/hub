@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { createServer, type Server } from "node:http";
 import { afterAll, afterEach, beforeAll, describe, it } from "vitest";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { isAPIError } from "better-auth/api";
 import { z } from "zod";
+import { startSiteVerify, type SiteVerify } from "../test-utils/site-verify.js";
 import {
   authServerFixture,
   rawSignUp,
@@ -15,49 +15,17 @@ import { RecordingAccountMailer } from "../test-utils/recording-account-mailer.j
 const ORIGIN = "http://localhost:3000";
 const ACCEPTED_TOKEN = "accepted-token";
 
-interface Verification {
-  secret: string;
-  response: string;
-}
-
-/** Stands in for Cloudflare's siteverify: accepts one token, rejects every other, records calls. */
-async function startSiteVerify(): Promise<{
-  url: string;
-  calls: Verification[];
-  close: () => Promise<void>;
-}> {
-  const calls: Verification[] = [];
-  const server: Server = createServer((request, response) => {
-    const chunks: Buffer[] = [];
-    request.on("data", (chunk: Buffer) => chunks.push(chunk));
-    request.on("end", () => {
-      const call = z
-        .object({ secret: z.string(), response: z.string() })
-        .parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-      calls.push(call);
-      response.setHeader("content-type", "application/json");
-      response.end(JSON.stringify({ success: call.response === ACCEPTED_TOKEN }));
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  if (address === null || typeof address === "string") throw new Error("stub has no port");
-  const { port } = address;
-  return {
-    url: `http://127.0.0.1:${port}/siteverify`,
-    calls,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  };
-}
-
 describe("Turnstile on email sign-up", () => {
   let postgres: StartedPostgreSqlContainer;
-  let siteVerify: Awaited<ReturnType<typeof startSiteVerify>>;
+  let siteVerify: SiteVerify;
   const fixture = authServerFixture(() => postgres);
 
   beforeAll(async () => {
     postgres = await new PostgreSqlContainer("postgres:17-alpine").start();
-    siteVerify = await startSiteVerify();
+    siteVerify = await startSiteVerify({
+      secret: "turnstile-secret",
+      accepts: (token) => token === ACCEPTED_TOKEN,
+    });
   }, 120_000);
 
   afterEach(() => fixture.closeAll());
