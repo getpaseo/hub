@@ -6,6 +6,7 @@ import {
   startProductionRuntime as startHubProductionRuntime,
   stopProductionRuntime,
 } from "./index.js";
+import { guardServerFunctionRequest } from "./http/server-function-guard.js";
 import { hasApplication, startApplication } from "./server/runtime.js";
 export { startApplication } from "./server/runtime.js";
 
@@ -22,8 +23,10 @@ export function handleDaemonUpgrade(request: IncomingMessage, socket: Duplex, he
 export { stopProductionRuntime };
 
 const fetch = async (request: Request) => {
+  const guarded = await guardServerFunctionRequest(request);
+  if (guarded instanceof Response) return guarded;
   if (!hasApplication()) await startProductionRuntime();
-  return startFetch(request);
+  return startFetch(guarded);
 };
 
 export default { fetch };

@@ -72,6 +72,7 @@
     "@tanstack/react-query": "^5.101.4",
     "@tanstack/react-router": "1.170.18",
     "@tanstack/react-start": "1.168.28",
+    "@tanstack/router-core": "1.171.15",
     "ajv": "^8.20.0",
     "better-auth": "1.6.23",
     "class-variance-authority": "0.7.1",
@@ -94,6 +95,7 @@
     "react": "19.2.7",
     "react-dom": "19.2.7",
     "rrule-temporal": "2.2.4",
+    "seroval": "1.8.9",
     "stripe": "^18.5.0",
     "tailwind-merge": "3.4.0",
     "ws": "^8.21.3",
@@ -129,6 +131,8 @@
     "vitest": "^3.2.4"
   },
   "overrides": {
-    "@types/chai": "5.0.1"
+    "@types/chai": "5.0.1",
+    "seroval": "$seroval",
+    "seroval-plugins": "1.8.1"
   }
 }

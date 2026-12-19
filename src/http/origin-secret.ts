@@ -12,7 +12,9 @@ const HEALTH_PATH = "/health";
  * adds a shared secret. With no secret configured every request is admitted, so deployments that
  * do not use a proxy behave exactly as before.
  */
-export function createOriginGate(secret: string | undefined): (request: IncomingMessage) => boolean {
+export function createOriginGate(
+  secret: string | undefined,
+): (request: IncomingMessage) => boolean {
   if (secret === undefined || secret.length === 0) return () => true;
   const expected = digest(secret);
   return (request) => {
