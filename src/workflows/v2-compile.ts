@@ -9,6 +9,10 @@ import {
   GITHUB_WORKFLOW_INTEGRATION_ID,
   validateGitHubIntegrationStep,
 } from "../integrations/github/index.js";
+import {
+  MOCK_WORKFLOW_INTEGRATION_ID,
+  validateMockIntegrationStep,
+} from "../integrations/mock/index.js";
 import type { TriggerAgentConfig } from "../triggers/index.js";
 import {
   TriggerDocumentError,
@@ -86,9 +90,14 @@ export function isWorkflowV2Yaml(yaml: string): boolean {
  * `@getpaseo/workflows` `WorkflowIR` plus the daemon environments and event bindings
  * Hub needs to validate and route it.
  */
+const DEFAULT_ENABLED_INTEGRATIONS: ReadonlySet<string> = new Set([GITHUB_WORKFLOW_INTEGRATION_ID]);
+
 export function compileWorkflowV2Document(
   yaml: string,
-  options: { readonly enforceAbsoluteCwd?: boolean } = {},
+  options: {
+    readonly enforceAbsoluteCwd?: boolean;
+    readonly enabledIntegrations?: ReadonlySet<string>;
+  } = {},
 ): CompiledWorkflowV2Document {
   const raw = parseRawV2Mapping(yaml);
   validateV2Envelope(raw);
@@ -102,7 +111,11 @@ export function compileWorkflowV2Document(
     issues.push({ path: ["on"], message: "at least one event is required" });
   }
   collectV2EventBindingIssues(workflowIr.on, issues);
-  const integrationSteps = collectV2IntegrationStepBindingsAndIssues(workflowIr, issues);
+  const integrationSteps = collectV2IntegrationStepBindingsAndIssues(
+    workflowIr,
+    issues,
+    options.enabledIntegrations ?? DEFAULT_ENABLED_INTEGRATIONS,
+  );
   if (issues.length > 0) {
     throw new TriggerDocumentError(issues);
   }
@@ -396,12 +409,13 @@ function parseErrorPath(path: string): readonly (string | number)[] {
 function collectV2IntegrationStepBindingsAndIssues(
   workflowIr: WorkflowIR,
   issues: TriggerDocumentIssue[],
+  enabledIntegrations: ReadonlySet<string>,
 ): CompiledWorkflowV2IntegrationStepBinding[] {
   const bindings: CompiledWorkflowV2IntegrationStepBinding[] = [];
 
   for (const [stateId, step] of Object.entries(workflowIr.states)) {
     if (step.kind !== "integration") continue;
-    const binding = validateV2IntegrationStep(stateId, step, issues);
+    const binding = validateV2IntegrationStep(stateId, step, issues, enabledIntegrations);
     if (binding !== undefined) {
       bindings.push(binding);
     }
@@ -414,11 +428,34 @@ function validateV2IntegrationStep(
   stateId: string,
   step: IntegrationStepIR,
   issues: TriggerDocumentIssue[],
+  enabledIntegrations: ReadonlySet<string>,
 ): CompiledWorkflowV2IntegrationStepBinding | undefined {
+  if (
+    step.integration === MOCK_WORKFLOW_INTEGRATION_ID &&
+    enabledIntegrations.has(MOCK_WORKFLOW_INTEGRATION_ID)
+  ) {
+    const mockIssues = validateMockIntegrationStep(stateId, step);
+    for (const issue of mockIssues) {
+      issues.push({ path: issue.path, message: issue.message });
+    }
+    if (mockIssues.length > 0) {
+      return undefined;
+    }
+    return {
+      stateId,
+      integration: step.integration,
+      step: step.step,
+      connectionPath: ["states", stateId, "input"],
+    };
+  }
+
   if (step.integration !== GITHUB_WORKFLOW_INTEGRATION_ID) {
+    const supported = enabledIntegrations.has(MOCK_WORKFLOW_INTEGRATION_ID)
+      ? "github.wait_ci, github.merge_pr, mock.step, mock.wait"
+      : "github.wait_ci, github.merge_pr";
     issues.push({
       path: ["states", stateId, "kind"],
-      message: `unsupported integration step "${step.integration}.${step.step}" (supported: github.wait_ci, github.merge_pr)`,
+      message: `unsupported integration step "${step.integration}.${step.step}" (supported: ${supported})`,
     });
     return undefined;
   }

@@ -29,7 +29,7 @@ import type { EntitlementsService } from "../entitlements/service.js";
 import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { reportFailure } from "../failures/index.js";
 import { GITHUB_WORKFLOW_INTEGRATION_ID } from "../integrations/github/index.js";
-import type { HubWorkflowIntegration } from "./integration-contract.js";
+import type { HubIntegrationStepSpec, HubWorkflowIntegration } from "./integration-contract.js";
 import { logger as defaultLogger } from "../logger.js";
 import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import { classifyGitHubEvent } from "../triggers/github/classification.js";
@@ -45,6 +45,7 @@ import { V2GitHubTriggerFilterSchema } from "./v2-compile.js";
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_WORKER_INTERVAL_MS = 250;
 const OFFLINE_DAEMON_RETRY_MS = 30_000;
+const INTERNAL_WAIT_TIMEOUT_EVENT = "__paseo_internal_wait_timeout__";
 
 interface LocalDispatchOutcomes {
   readonly deferred: Map<string, { request: AgentStepRequest; daemonId: string }>;
@@ -874,7 +875,7 @@ export class WorkflowV2Engine {
     const existing = await scopedStore.loadRun(run.id);
     if (existing === undefined || existing.status !== "running") return;
     let handedOff = false;
-    const startStore: WorkflowStore = {
+    const startStore = delegateWorkflowStore(scopedStore, {
       acceptRun: async (input) => {
         if (!handedOff && input.workflowId === existing.workflowId) {
           handedOff = true;
@@ -882,26 +883,7 @@ export class WorkflowV2Engine {
         }
         return scopedStore.acceptRun(input);
       },
-      loadRun: (id) => scopedStore.loadRun(id),
-      listRuns: (filter) => scopedStore.listRuns(filter),
-      dequeueNextRun: (wfId, subj, at) => scopedStore.dequeueNextRun(wfId, subj, at),
-      beginStepAttempt: (input) => scopedStore.beginStepAttempt(input),
-      setAttemptLeases: (id, leases) => scopedStore.setAttemptLeases(id, leases),
-      setAttemptExecutionId: (id, execId) => scopedStore.setAttemptExecutionId(id, execId),
-      suspendStepAttempt: (id, wait) => scopedStore.suspendStepAttempt(id, wait),
-      completeStepAttempt: (input) => scopedStore.completeStepAttempt(input),
-      transitionRun: (input) => scopedStore.transitionRun(input),
-      listSuspendedWaits: (kind, opts) => scopedStore.listSuspendedWaits(kind, opts),
-      findExpiredWaits: (at) => scopedStore.findExpiredWaits(at),
-      publishWorkflowOutput: (input) => scopedStore.publishWorkflowOutput(input),
-      findWorkflowOutput: (wfId, key) => scopedStore.findWorkflowOutput(wfId, key),
-      openGate: (input) => scopedStore.openGate(input),
-      getGate: (gateId) => scopedStore.getGate(gateId),
-      listOpenGates: (filter) => scopedStore.listOpenGates(filter),
-      resolveGate: (gateId, resolution) => scopedStore.resolveGate(gateId, resolution),
-      expireGate: (gateId) => scopedStore.expireGate(gateId),
-      cancelRunGates: (id) => scopedStore.cancelRunGates(id),
-    };
+    });
     const scopedEngine = this.createScopedEngine(
       database,
       startStore,
@@ -922,9 +904,24 @@ export class WorkflowV2Engine {
     const due = await database.workflows.findExpiredWaits(this.now());
     if (due.length === 0) return;
 
+    let handledCustomTimeout = false;
+    for (const entry of due) {
+      if (entry.wait.kind !== "integration") continue;
+      const stepSpec = this.findIntegrationStep(entry.wait.integrationId, entry.wait.stepName);
+      if (stepSpec?.onTimeout === undefined) continue;
+      if (await this.expireIntegrationWaitWithHook(database, entry, stepSpec)) {
+        handledCustomTimeout = true;
+      }
+    }
+
+    const remainingDue = handledCustomTimeout
+      ? await database.workflows.findExpiredWaits(this.now())
+      : due;
+    if (remainingDue.length === 0) return;
+
     const grouped = await this.groupRunsByScope(
       database,
-      due.map((entry) => entry.runId),
+      remainingDue.map((entry) => entry.runId),
     );
     for (const group of grouped.values()) {
       const outcomes = createLocalDispatchOutcomes();
@@ -940,6 +937,96 @@ export class WorkflowV2Engine {
       await scopedEngine.tick();
       await this.settleLocalOutcomes(database, outcomes);
     }
+  }
+
+  private findIntegrationStep(
+    integrationId: string,
+    stepName: string,
+  ): HubIntegrationStepSpec | undefined {
+    return this.integrations.find((item) => item.id === integrationId)?.steps?.[stepName];
+  }
+
+  private async expireIntegrationWaitWithHook(
+    database: Database,
+    entry: SuspendedWaitRecord,
+    stepSpec: HubIntegrationStepSpec,
+  ): Promise<boolean> {
+    if (entry.wait.kind !== "integration" || stepSpec.onTimeout === undefined) return false;
+    const run = await database.findTriggerRunById(entry.runId);
+    if (run === undefined || run.outcome !== "accepted" || run.workflowVersion !== 2) {
+      this.logger.warn(
+        { component: "workflows", triggerRunId: entry.runId, stepId: entry.stepId },
+        "skipped integration wait onTimeout hook because run is missing or not workflow_v2",
+      );
+      return false;
+    }
+    const revision = await database.findProjectConfigurationRevision(
+      run.projectId,
+      run.configurationRevisionId,
+    );
+    if (revision?.workflowIr === null || revision?.workflowIr === undefined) {
+      this.logger.warn(
+        {
+          component: "workflows",
+          triggerRunId: run.id,
+          revisionId: run.configurationRevisionId,
+        },
+        "skipped integration wait onTimeout hook because revision workflowIr is missing",
+      );
+      return false;
+    }
+
+    const scopedStore = database.workflowStore({
+      organizationId: run.organizationId,
+      projectId: run.projectId,
+      configurationRevisionId: run.configurationRevisionId,
+    });
+    const runOnlyStore = createSingleRunWaitStore(scopedStore, run.id);
+    const outcomes = createLocalDispatchOutcomes();
+    const runner = this.createAgentRunner(database, outcomes);
+    const targetIntegrationId = entry.wait.integrationId;
+    const targetStepName = entry.wait.stepName;
+    const onTimeout = stepSpec.onTimeout;
+
+    const timeoutIntegrations: HubWorkflowIntegration[] = this.integrations.map((integration) => {
+      if (integration.id !== targetIntegrationId || integration.steps === undefined) {
+        return integration;
+      }
+      const existingStep = integration.steps[targetStepName];
+      if (existingStep === undefined) return integration;
+      return {
+        ...integration,
+        steps: {
+          ...integration.steps,
+          [targetStepName]: {
+            ...existingStep,
+            onEvent: async (event, input, ctx) => {
+              if (event.type === INTERNAL_WAIT_TIMEOUT_EVENT) {
+                return onTimeout(input, ctx);
+              }
+              return existingStep.onEvent?.(event, input, ctx) ?? { status: "still_waiting" };
+            },
+          },
+        },
+      };
+    });
+
+    const scopedEngine = this.createScopedEngine(
+      database,
+      runOnlyStore,
+      [{ ...revision.workflowIr, enabled: false }],
+      runner,
+      run.organizationId,
+      timeoutIntegrations,
+    );
+    await scopedEngine.ingest({
+      id: `timeout:${entry.attemptId}`,
+      type: INTERNAL_WAIT_TIMEOUT_EVENT,
+      payload: {},
+      occurredAt: this.now(),
+    });
+    await this.settleLocalOutcomes(database, outcomes);
+    return true;
   }
 
   private async settleWakeupOutcomes(
@@ -1128,12 +1215,41 @@ export class WorkflowV2Engine {
     workflows: readonly WorkflowIR[],
     runner: HubAgentRunner,
     organizationId: string,
+    integrationsOverride?: readonly HubWorkflowIntegration[],
   ): WorkflowEngine {
+    let currentStepAttempt: number | undefined;
+    const attemptAwareStore = delegateWorkflowStore(store, {
+      beginStepAttempt: async (input) => {
+        const attempt = await store.beginStepAttempt(input);
+        currentStepAttempt = attempt.attempt;
+        return attempt;
+      },
+      suspendStepAttempt: async (attemptId, wait) => {
+        currentStepAttempt = undefined;
+        return store.suspendStepAttempt(attemptId, wait);
+      },
+      completeStepAttempt: async (input) => {
+        currentStepAttempt = undefined;
+        return store.completeStepAttempt(input);
+      },
+      transitionRun: async (input) => {
+        currentStepAttempt = undefined;
+        return store.transitionRun(input);
+      },
+    });
+    const integrations = (integrationsOverride ?? this.integrations).map((integration) =>
+      wrapIntegrationWithAttempt(integration, () => {
+        const attempt = currentStepAttempt;
+        currentStepAttempt = undefined;
+        return attempt;
+      }),
+    );
+
     return createWorkflowEngine({
-      store,
+      store: attemptAwareStore,
       runner,
       gates: this.gateSink,
-      integrations: this.integrations,
+      integrations,
       clock: { now: () => this.now() },
       scopeId: organizationId,
       connections: createOrgIntegrationConnections(database, organizationId),
@@ -1423,33 +1539,64 @@ function matchingWaitSignature(
   return matchedAttempts.length === 0 ? undefined : matchedAttempts.join(",");
 }
 
+function delegateWorkflowStore(
+  store: WorkflowStore,
+  overrides: Partial<WorkflowStore>,
+): WorkflowStore {
+  return {
+    acceptRun: (input) => store.acceptRun(input),
+    loadRun: (id) => store.loadRun(id),
+    listRuns: (filter) => store.listRuns(filter),
+    dequeueNextRun: (wfId, subj, at) => store.dequeueNextRun(wfId, subj, at),
+    beginStepAttempt: (input) => store.beginStepAttempt(input),
+    setAttemptLeases: (id, leases) => store.setAttemptLeases(id, leases),
+    setAttemptExecutionId: (id, execId) => store.setAttemptExecutionId(id, execId),
+    suspendStepAttempt: (id, wait) => store.suspendStepAttempt(id, wait),
+    completeStepAttempt: (input) => store.completeStepAttempt(input),
+    transitionRun: (input) => store.transitionRun(input),
+    listSuspendedWaits: (kind, opts) => store.listSuspendedWaits(kind, opts),
+    findExpiredWaits: (at) => store.findExpiredWaits(at),
+    publishWorkflowOutput: (input) => store.publishWorkflowOutput(input),
+    findWorkflowOutput: (wfId, key) => store.findWorkflowOutput(wfId, key),
+    openGate: (input) => store.openGate(input),
+    getGate: (gateId) => store.getGate(gateId),
+    listOpenGates: (filter) => store.listOpenGates(filter),
+    resolveGate: (gateId, resolution) => store.resolveGate(gateId, resolution),
+    expireGate: (gateId) => store.expireGate(gateId),
+    cancelRunGates: (id) => store.cancelRunGates(id),
+    ...overrides,
+  };
+}
+
 function createSingleRunWaitStore(
   scopedStore: HubWorkflowStoreContract,
   runId: string,
 ): WorkflowStore {
-  return {
-    acceptRun: (input) => scopedStore.acceptRun(input),
-    loadRun: (id) => scopedStore.loadRun(id),
-    listRuns: (filter) => scopedStore.listRuns(filter),
-    dequeueNextRun: (wfId, subj, at) => scopedStore.dequeueNextRun(wfId, subj, at),
-    beginStepAttempt: (input) => scopedStore.beginStepAttempt(input),
-    setAttemptLeases: (id, leases) => scopedStore.setAttemptLeases(id, leases),
-    setAttemptExecutionId: (id, execId) => scopedStore.setAttemptExecutionId(id, execId),
-    suspendStepAttempt: (id, wait) => scopedStore.suspendStepAttempt(id, wait),
-    completeStepAttempt: (input) => scopedStore.completeStepAttempt(input),
-    transitionRun: (input) => scopedStore.transitionRun(input),
+  return delegateWorkflowStore(scopedStore, {
     listSuspendedWaits: async (kind, opts) => {
       const waits = await scopedStore.listSuspendedWaits(kind, opts);
       return waits.filter((entry) => entry.runId === runId);
     },
-    findExpiredWaits: (at) => scopedStore.findExpiredWaits(at),
-    publishWorkflowOutput: (input) => scopedStore.publishWorkflowOutput(input),
-    findWorkflowOutput: (wfId, key) => scopedStore.findWorkflowOutput(wfId, key),
-    openGate: (input) => scopedStore.openGate(input),
-    getGate: (gateId) => scopedStore.getGate(gateId),
-    listOpenGates: (filter) => scopedStore.listOpenGates(filter),
-    resolveGate: (gateId, resolution) => scopedStore.resolveGate(gateId, resolution),
-    expireGate: (gateId) => scopedStore.expireGate(gateId),
-    cancelRunGates: (id) => scopedStore.cancelRunGates(id),
+  });
+}
+
+function wrapIntegrationWithAttempt(
+  integration: HubWorkflowIntegration,
+  consumeAttempt: () => number | undefined,
+): HubWorkflowIntegration {
+  if (integration.steps === undefined) return integration;
+  const wrappedSteps: Record<string, HubIntegrationStepSpec> = {};
+  for (const [stepName, spec] of Object.entries(integration.steps)) {
+    wrappedSteps[stepName] = {
+      ...spec,
+      execute: (input, ctx) => {
+        const attempt = consumeAttempt();
+        return spec.execute(input, attempt === undefined ? ctx : { ...ctx, attempt });
+      },
+    };
+  }
+  return {
+    ...integration,
+    steps: wrappedSteps,
   };
 }

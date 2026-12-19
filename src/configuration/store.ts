@@ -320,6 +320,14 @@ export async function validateHubBundleForOrganization(
 export function parseProjectConfiguration(
   revision: ProjectConfigurationRevisionRecord,
 ): CompiledProjectConfiguration {
+  // Agentless version: 2 workflows persist { environments: [], triggers: [] }; allow that shape
+  // only on workflow_v2 revisions so v1 compiled configuration validation stays strict.
+  if (
+    revision.workflowIr !== null &&
+    isEmptyWorkflowV2Configuration(revision.normalizedConfiguration)
+  ) {
+    return { environments: [], triggers: [] };
+  }
   const configuration = parseCompiledHubConfig(revision.normalizedConfiguration);
   // Migrate the newly introduced default at the authored-document boundary. Existing
   // execution launch intents remain untouched and finish with their original contract.
@@ -362,6 +370,17 @@ function triggerDocument(revision: ProjectConfigurationRevisionRecord) {
   const legacy = z.object({ legacy_multistep: z.object({}) }).safeParse(load(revision.rawYaml));
   if (legacy.success) return undefined;
   return parseTriggerDocument(revision.rawYaml);
+}
+
+const EmptyWorkflowV2ConfigurationSchema = z
+  .object({
+    environments: z.array(z.never()).length(0),
+    triggers: z.array(z.never()).length(0),
+  })
+  .strict();
+
+function isEmptyWorkflowV2Configuration(value: unknown): boolean {
+  return EmptyWorkflowV2ConfigurationSchema.safeParse(value).success;
 }
 
 function toProjectConfiguration(configuration: CompiledHubConfig): CompiledProjectConfiguration {

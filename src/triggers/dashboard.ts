@@ -17,6 +17,7 @@ export class TriggerDashboard {
     private readonly auth: AuthServer,
     private readonly agentValidator: DaemonAgentConfigurationValidator,
     private readonly publicBaseUrl?: string,
+    private readonly options: { readonly enabledIntegrations?: ReadonlySet<string> } = {},
   ) {}
 
   async snapshot(request: Request, organizationSlug: string) {
@@ -27,6 +28,7 @@ export class TriggerDashboard {
       this.database,
       tenant.organization.id,
       this.agentValidator,
+      this.options,
     );
     const [triggers, daemons, connections, webhooks, lastRuns] = await Promise.all([
       store.list(),
@@ -117,6 +119,7 @@ export class TriggerDashboard {
       this.database,
       tenant.organization.id,
       this.agentValidator,
+      this.options,
     ).save({
       ...(input.triggerId === undefined ? {} : { triggerId: input.triggerId }),
       yaml: input.yaml,

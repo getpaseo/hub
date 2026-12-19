@@ -278,6 +278,79 @@ describe("public API interface", () => {
     assert.equal(serialized.includes("constraint"), false);
     assert.equal(serialized.includes("insert into"), false);
   });
+
+  it("mounts POST /api/v1/workflows/mock-signals only when enabled and enforces auth and validation", async () => {
+    const disabledApi = createPublicApi(
+      { status: "enabled", authenticator: authenticator() },
+      successfulOperations(),
+    );
+    const notMounted = await disabledApi.handle(
+      request("/api/v1/workflows/mock-signals", {
+        body: JSON.stringify({ waitKey: "ci:pr-1", outcome: "green" }),
+      }),
+    );
+    assert.equal(notMounted.status, 404);
+
+    let capturedOrg: string | undefined;
+    const enabledApi = createPublicApi(
+      { status: "enabled", authenticator: authenticator() },
+      successfulOperations(),
+      {
+        enqueueMockSignal: async (organizationId) => {
+          capturedOrg = organizationId;
+          return { matchedRuns: 2 };
+        },
+      },
+    );
+
+    const wrongMethod = await enabledApi.handle(
+      new Request("https://hub.test/api/v1/workflows/mock-signals", { method: "GET" }),
+    );
+    assert.equal(wrongMethod.status, 405);
+    assert.equal(wrongMethod.headers.get("allow"), "POST");
+
+    const unauthenticated = await createPublicApi(
+      { status: "enabled", authenticator: authenticator("unauthorized") },
+      successfulOperations(),
+      {
+        enqueueMockSignal: async () => ({ matchedRuns: 0 }),
+      },
+    ).handle(
+      request("/api/v1/workflows/mock-signals", {
+        body: JSON.stringify({ waitKey: "ci:pr-1", outcome: "green" }),
+      }),
+    );
+    assert.equal(unauthenticated.status, 401);
+
+    const forbidden = await createPublicApi(
+      { status: "enabled", authenticator: authenticator("forbidden") },
+      successfulOperations(),
+      {
+        enqueueMockSignal: async () => ({ matchedRuns: 0 }),
+      },
+    ).handle(
+      request("/api/v1/workflows/mock-signals", {
+        body: JSON.stringify({ waitKey: "ci:pr-1", outcome: "green" }),
+      }),
+    );
+    assert.equal(forbidden.status, 403);
+
+    const invalidBody = await enabledApi.handle(
+      request("/api/v1/workflows/mock-signals", {
+        body: JSON.stringify({ waitKey: "", outcome: "green" }),
+      }),
+    );
+    assert.equal(invalidBody.status, 400);
+
+    const ok = await enabledApi.handle(
+      request("/api/v1/workflows/mock-signals", {
+        body: JSON.stringify({ waitKey: "ci:pr-1", outcome: "green", output: { pass: true } }),
+      }),
+    );
+    assert.equal(ok.status, 200);
+    assert.equal(capturedOrg, "organization-1");
+    assert.deepEqual(await ok.json(), { ok: true, matchedRuns: 2 });
+  });
 });
 
 describe("generated public OpenAPI", () => {

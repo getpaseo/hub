@@ -46,6 +46,7 @@ export interface RuntimeConfig {
   bind: string;
   trustedClientIpHeader?: string;
   authPolicy: InstanceAuthPolicy;
+  enableTestWorkflowIntegration?: boolean;
 }
 
 export type { ResolveHubConfig, ResolvedHubConfig };

@@ -46,6 +46,7 @@ export interface ApplicationCompositionOptions {
   publicBaseUrl?: string;
   completionTokenSecret?: string;
   testTriggerRoutes?: boolean;
+  enableTestWorkflowIntegration?: boolean;
   daemonConnections?: DaemonConnections;
   close(): Promise<void>;
 }
@@ -100,6 +101,7 @@ async function createOwnedApplicationRuntime(
     providerFactories: registrations.flatMap((registration) => registration.triggerProviders),
     ...(executionAuthority === undefined ? {} : { executionAuthority }),
     workflowIntegrations,
+    enableTestWorkflowIntegration: Boolean(options.enableTestWorkflowIntegration),
     attachmentResolvers: Object.fromEntries(
       registrations.flatMap((registration) =>
         registration.attachment === undefined
@@ -358,6 +360,7 @@ function triggerDashboardFor(
         options.auth,
         hub.agentValidator,
         options.publicBaseUrl,
+        { enabledIntegrations: hub.enabledIntegrations },
       );
 }
 
