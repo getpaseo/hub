@@ -105,6 +105,12 @@ to an existing account with the same email only when the provider has verified t
 the account has verified it in Hub. Hub accepts Google's verification only for Gmail and Workspace
 addresses.
 
+Cloudflare Turnstile on email sign-up is optional. Set `PASEO_HUB_TURNSTILE_SITE_KEY` and
+`PASEO_HUB_TURNSTILE_SECRET_KEY` to show the widget on the create-account form and to require its token
+on `POST /api/auth/sign-up/email`, sent in the `x-captcha-response` header. Hub refuses to start with
+only one of the two. Sign-in, password reset, provider sign-in, the CLI and daemon enrollment never ask
+for a token.
+
 Then start Hub and PostgreSQL:
 
 ```sh

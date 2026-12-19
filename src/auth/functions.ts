@@ -11,8 +11,8 @@ import {
   organizationRoleSchema,
 } from "./organization-contract.js";
 import { PASSWORD_MIN_LENGTH } from "./instance-policy.js";
-import { isDisposableEmailError } from "./disposable-email-error.js";
 import { API_KEY_SCOPES, apiKeyScopeSchema } from "./api-key-contract.js";
+import { signUpFailure, signUpHeaders } from "./sign-up-server.js";
 import { parseEntitlementDenial, type EntitlementDenialPayload } from "../entitlements/denial.js";
 
 const credentialsSchema = z.object({
@@ -23,6 +23,8 @@ const signInSchema = credentialsSchema.extend({ invitation: z.string().min(1).op
 const signUpSchema = credentialsSchema.extend({
   name: z.string().trim().min(1),
   invitation: z.string().min(1).optional(),
+  /** The Turnstile widget's token, present when this Hub asks for one. */
+  captchaToken: z.string().min(1).optional(),
 });
 const emailSchema = z.object({
   email: z.string().email(),
@@ -137,23 +139,12 @@ export const signUp = createServerFn({ method: "POST" })
       if (application.signUpEmail === undefined) throw new Error("auth unavailable");
       const state = await application.signUpEmail(
         { name: data.name, email: data.email, password: data.password },
-        getRequest().headers,
+        signUpHeaders(getRequest().headers, data.captchaToken),
         data.invitation,
       );
       return respondOk({ state });
     } catch (error) {
-      if (isDisposableEmailError(error)) {
-        return respondWithFailure(
-          error,
-          accountContext("auth.sign_up"),
-          { fallback: error.message },
-          { kind: "validation" },
-        );
-      }
-      return respondWithFailure(error, accountContext("auth.sign_up"), {
-        fallback:
-          "Hub couldn't create the account. Check the invitation and registration settings, then submit again.",
-      });
+      return signUpFailure(error);
     }
   });
 
