@@ -79,6 +79,7 @@
     "cmdk": "^1.1.1",
     "codemirror": "^6.0.2",
     "discord.js": "^14.26.4",
+    "disposable-email-domains-js": "2.9.0",
     "dotenv": "^16.4.7",
     "drizzle-orm": "0.45.2",
     "fs-native-extensions": "^1.5.5",

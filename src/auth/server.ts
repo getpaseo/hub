@@ -19,6 +19,7 @@ import {
   PASSWORD_MIN_LENGTH,
   type InstanceAuthPolicy,
 } from "./instance-policy.js";
+import { DisposableEmailError } from "./disposable-email-error.js";
 import { RegistrationAdmission, RegistrationAdmissionError } from "./registration-admission.js";
 import type {
   OrganizationResourceReader,
@@ -215,7 +216,7 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
           // other account Better Auth creates comes from a provider, and is admitted here.
           before: async (user, context) => {
             if (context?.path === "/sign-up/email") return;
-            const admitted = await registration.admits(
+            const admitted = await registration.admitsProviderSignup(
               user.email,
               invitationInReturnPath(await socialReturnPath(context), options.baseURL),
             );
@@ -300,6 +301,12 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
           .catch((error: unknown) => {
             if (error instanceof RegistrationAdmissionError) {
               return Response.json({ error: "registration_closed" }, { status: 403 });
+            }
+            if (error instanceof DisposableEmailError) {
+              return Response.json(
+                { error: "disposable_email", message: error.message },
+                { status: 400 },
+              );
             }
             throw error;
           });

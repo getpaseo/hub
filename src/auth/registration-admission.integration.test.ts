@@ -9,6 +9,7 @@ import {
   testDatabaseRuntime,
 } from "../db/test-utils/runtime.js";
 import { createAuthServer, type AuthServer } from "./server.js";
+import { DisposableEmailError } from "./disposable-email-error.js";
 import { composeEntitlements } from "./entitlements.js";
 import { readSocialSignIn, type SocialSignIn } from "./social-sign-in.js";
 import { z } from "zod";
@@ -104,6 +105,52 @@ describe("registration policy boundary", () => {
       { name: "Open", email: "function-open@example.test", password: "long-password-123" },
       originHeaders(),
     );
+    await auth.close();
+  }, 120_000);
+
+  it("refuses raw and server-function signup from a disposable email domain in open mode", async () => {
+    const { auth, url } = await startAuth("open");
+    const raw = await rawSignUp(auth, "foo@euploading.com");
+    assert.equal(raw.status, 400);
+    assert.deepEqual(await raw.json(), {
+      error: "disposable_email",
+      message: "Disposable email addresses are not allowed",
+    });
+    await assert.rejects(
+      auth.signUpEmail!(
+        { name: "Function", email: "foo@euploading.com", password: "long-password-123" },
+        originHeaders(),
+      ),
+      DisposableEmailError,
+    );
+    assert.equal(await userExists(url, "foo@euploading.com"), false);
+
+    assert.equal((await rawSignUp(auth, "foo@proton.me")).status, 200);
+    assert.equal((await rawSignUp(auth, "foo@example.com")).status, 200);
+    assert.equal(await userExists(url, "foo@proton.me"), true);
+    assert.equal(await userExists(url, "foo@example.com"), true);
+    await auth.close();
+  }, 120_000);
+
+  it("admits a disposable email domain only through a live invitation for that address", async () => {
+    const { auth, url } = await startAuth("open");
+    const invitation = await seedInvitation(url, "invited@mailinator.com", "pending");
+    const bogus = await rawSignUp(auth, "invited@mailinator.com", "not-an-invitation");
+    assert.equal(bogus.status, 400);
+    const wrongAddress = await rawSignUp(auth, "other@mailinator.com", invitation);
+    assert.equal(wrongAddress.status, 400);
+    assert.equal(await userExists(url, "invited@mailinator.com"), false);
+    assert.equal(await userExists(url, "other@mailinator.com"), false);
+
+    assert.equal((await rawSignUp(auth, "invited@mailinator.com", invitation)).status, 200);
+    const secondInvitation = await seedInvitation(url, "function@mailinator.com", "pending");
+    await auth.signUpEmail!(
+      { name: "Function", email: "function@mailinator.com", password: "long-password-123" },
+      originHeaders(),
+      secondInvitation,
+    );
+    assert.equal(await userExists(url, "invited@mailinator.com"), true);
+    assert.equal(await userExists(url, "function@mailinator.com"), true);
     await auth.close();
   }, 120_000);
 
@@ -465,6 +512,13 @@ async function seedInvitation(
   );
   await client.close();
   return id;
+}
+
+async function userExists(url: string, email: string): Promise<boolean> {
+  const client = await createPostgresQueryRuntime(url);
+  const result = await client.query(`select 1 from "user" where email = $1`, [email]);
+  await client.close();
+  return result.rowCount === 1;
 }
 
 async function userCount(url: string): Promise<number> {

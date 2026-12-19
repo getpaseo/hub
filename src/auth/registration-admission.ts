@@ -4,6 +4,8 @@ import { z } from "zod";
 import type { InstanceAuthPolicy } from "./instance-policy.js";
 import { normalizeEmail } from "./instance-policy.js";
 import { reportFailure } from "../failures/index.js";
+import { isDisposableEmail } from "./disposable-email.js";
+import { DisposableEmailError } from "./disposable-email-error.js";
 
 const signupEmailBody = z.object({ email: z.string().email() }).passthrough();
 const INVITATION_LOCK_PREFIX = "paseo:invitation:";
@@ -61,7 +63,13 @@ export class RegistrationAdmission {
     invitationId: string | undefined,
     action: () => Promise<T>,
   ): Promise<T> {
-    if (this.policy.registrationMode === "open") return action();
+    if (this.policy.registrationMode === "open") {
+      // A live invitation is an operator choosing this address, so it outranks the domain.
+      if (isDisposableEmail(email) && !(await this.holdsInvitation(email, invitationId))) {
+        throw new DisposableEmailError();
+      }
+      return action();
+    }
     if (invitationId === undefined) throw new RegistrationAdmissionError();
     const lockKey = invitationLockName(invitationId);
     return this.locks.withLock(lockKey, async () => {
@@ -77,15 +85,22 @@ export class RegistrationAdmission {
     });
   }
 
-  /** Whether this Hub lets `email` have a new account, carrying `invitationId` if any. */
-  async admits(email: string, invitationId: string | undefined): Promise<boolean> {
+  /**
+   * Whether this Hub lets a provider (OAuth) sign-in create an account for `email`, carrying
+   * `invitationId` if any. Email sign-up goes through `withAdmission`, which also refuses
+   * disposable domains; provider identities are not held to that rule.
+   */
+  async admitsProviderSignup(email: string, invitationId: string | undefined): Promise<boolean> {
     if (this.policy.registrationMode === "open") return true;
-    if (invitationId === undefined) return false;
-    return this.isAdmitted(email, invitationId);
+    return this.holdsInvitation(email, invitationId);
   }
 
   async lockInvitation(client: TransactionHandle, invitationId: string): Promise<void> {
     await this.locks.withTxLock(client, invitationLockName(invitationId));
+  }
+
+  private async holdsInvitation(email: string, invitationId: string | undefined): Promise<boolean> {
+    return invitationId !== undefined && (await this.isAdmitted(email, invitationId));
   }
 
   private async isAdmitted(email: string, invitationId: string): Promise<boolean> {
