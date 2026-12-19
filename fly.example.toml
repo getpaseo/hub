@@ -10,6 +10,10 @@ NODE_ENV = 'production'
 PORT = '3000'
 PASEO_HUB_APP_URL = 'https://your-paseo-hub.fly.dev'
 PASEO_HUB_TRUSTED_CLIENT_IP_HEADER = 'fly-client-ip'
+# Behind Cloudflare, you can set the app secret PASEO_HUB_ORIGIN_SECRET and add the same value as an
+# `x-paseo-origin-secret` request header in a Cloudflare Transform Rule. Hub then answers 403 to
+# requests without it (except /health). To use Cloudflare's client address, set
+# PASEO_HUB_TRUSTED_CLIENT_IP_HEADER to 'cf-connecting-ip' together with the origin secret.
 PASEO_REGISTRATION_MODE = 'invite_only'
 PASEO_ORGANIZATION_CREATION = 'disabled'
 # Hub generates and durably stores its authentication secret on first start.

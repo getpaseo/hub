@@ -6,6 +6,7 @@ import {
   type FetchHandler,
   type FetchRequestOptions,
 } from "./node-server.js";
+import { createOriginGate } from "./origin-secret.js";
 
 /** How long shutdown waits for in-flight requests before stopping the runtime under them. */
 const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
@@ -16,6 +17,11 @@ export interface HubServerOptions extends FetchRequestOptions {
   /** Stops the application runtime: daemon sockets, sources, and the database. */
   stopRuntime: () => Promise<void>;
   drainTimeoutMs?: number;
+  /**
+   * When set, every request and WebSocket upgrade must carry it in `x-paseo-origin-secret`, so
+   * Hub can only be reached through the proxy that adds it. Unset or empty admits everything.
+   */
+  originSecret?: string;
 }
 
 export interface HubServer {
@@ -38,9 +44,11 @@ export function createHubServer(options: HubServerOptions): HubServer {
     upgrade,
     stopRuntime,
     drainTimeoutMs = DEFAULT_DRAIN_TIMEOUT_MS,
+    originSecret,
     ...requestOptions
   } = options;
   const forward = createFetchRequestListener(fetch, requestOptions);
+  const admitsOrigin = createOriginGate(originSecret);
   const inFlight = new Set<ServerResponse>();
   const upgraded = new Set<Duplex>();
   let closing: Promise<void> | undefined;
@@ -48,6 +56,11 @@ export function createHubServer(options: HubServerOptions): HubServer {
   // Once shutdown starts nothing reaches the runtime again: its entry points start a runtime when
   // none is running, which would reopen the database mid-shutdown.
   const server = createServer((request, response) => {
+    if (!admitsOrigin(request)) {
+      response.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+      response.end("Forbidden");
+      return;
+    }
     if (closing !== undefined) {
       refuse(response);
       return;
@@ -57,6 +70,10 @@ export function createHubServer(options: HubServerOptions): HubServer {
     forward(request, response);
   });
   server.on("upgrade", (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+    if (!admitsOrigin(request)) {
+      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
     if (closing !== undefined) {
       socket.destroy();
       return;

@@ -2123,6 +2123,7 @@ class PgDatabase implements Database {
       if (requestedSlug !== undefined && isDaemonSlugConflict(error)) {
         return { status: "slug_conflict" as const, slug: requestedSlug };
       }
+      if (isDaemonIdConflict(error)) return { status: "daemon_id_conflict" as const };
       throw toDatabaseError(error);
     }
   }
@@ -4829,13 +4830,18 @@ function stringArray(value: unknown): string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : [];
 }
 
+function isDaemonIdConflict(error: unknown): boolean {
+  return isUniqueViolation(error, "daemons_pkey");
+}
+
 function isDaemonSlugConflict(error: unknown): boolean {
+  return isUniqueViolation(error, "daemons_organization_slug_unique");
+}
+
+function isUniqueViolation(error: unknown, constraint: string): boolean {
   if (typeof error !== "object" || error === null) return false;
   const postgresError = error as { code?: unknown; constraint?: unknown };
-  return (
-    postgresError.code === "23505" &&
-    postgresError.constraint === "daemons_organization_slug_unique"
-  );
+  return postgresError.code === "23505" && postgresError.constraint === constraint;
 }
 
 async function insertAgentExecutionOnClient(

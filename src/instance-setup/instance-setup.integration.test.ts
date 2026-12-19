@@ -211,6 +211,55 @@ describe("interactive instance setup", () => {
     await instance.close();
   }, 120_000);
 
+  it("refuses a closed instance before provisioning, hashing, or queueing behind the setup locks", async () => {
+    const instance = await pristineInstance(postgres, "claim_closed_fast_path");
+    await instance.runtime.query(
+      `insert into "user" (id, name, email, email_verified)
+       values ('existing', 'Existing', 'existing@example.test', true)`,
+    );
+    const holder = await connectTo(instance.url);
+    let holding = () => {};
+    const holdsLock = new Promise<void>((resolve) => {
+      holding = resolve;
+    });
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // Whoever holds the setup row blocks any claim that reaches the locks.
+    const holderTransaction = holder.runtime.transaction(async (client) => {
+      await client.query(`insert into instance_bootstrap (id) values ('default')`);
+      holding();
+      await released;
+      return client.rollback(undefined);
+    });
+    let provisioningRequests = 0;
+    const setup = new InstanceSetup({
+      database: instance.runtime,
+      policy,
+      provisioningEntitlements: () => {
+        provisioningRequests += 1;
+        return Promise.resolve(UNLIMITED_PROVISIONING);
+      },
+    });
+
+    // Only a claim that wrongly queues behind the lock needs this: it frees the holder so cleanup
+    // runs, and the provisioning count then shows the claim got past the early refusal.
+    const safetyRelease = setTimeout(release, 5_000);
+
+    try {
+      await holdsLock;
+      assert.deepEqual(await setup.claim(operator), { status: "unavailable" });
+      assert.equal(provisioningRequests, 0);
+    } finally {
+      clearTimeout(safetyRelease);
+      release();
+      await holderTransaction;
+      await holder.close();
+      await instance.close();
+    }
+  }, 120_000);
+
   it("is closed by environment bootstrap", async () => {
     const instance = await pristineInstance(postgres, "claim_after_bootstrap");
     const bootstrapped = new InstanceSetup({

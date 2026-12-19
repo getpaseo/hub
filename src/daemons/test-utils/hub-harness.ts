@@ -437,6 +437,25 @@ export class HubHarness {
     };
   }
 
+  /** A second ceremony claiming a daemon id that is already enrolled, then a fresh daemon on the same token. */
+  async enrollAlreadyEnrolledDaemonId(): Promise<{
+    duplicate: { status: number; body: unknown };
+    freshDaemonWithSameTokenStatus: number;
+  }> {
+    const enrolled = await this.issueEnrollment();
+    const retried = await this.issueEnrollment();
+    if (!("token" in enrolled) || !("token" in retried)) {
+      throw new Error("Enrollment token was not issued");
+    }
+    const daemon = TestDaemon.create(this.origin);
+    await daemon.enroll(enrolled.token);
+    const duplicate = await daemon.enrollmentAttempt(retried.token);
+    const freshDaemonWithSameTokenStatus = await TestDaemon.create(this.origin).enrollmentStatus(
+      retried.token,
+    );
+    return { duplicate, freshDaemonWithSameTokenStatus };
+  }
+
   async replaceDaemon(options: { acceptSpawns?: boolean } = {}): Promise<void> {
     const daemon = this.requireDaemon();
     const previousConnectedAt = (await this.daemon(daemon.daemonId)).connectedAt;
@@ -2265,6 +2284,9 @@ class TestDaemon {
     return enrollment;
   }
   async enrollmentStatus(token: string): Promise<number> {
+    return (await this.enrollmentAttempt(token)).status;
+  }
+  async enrollmentAttempt(token: string): Promise<{ status: number; body: unknown }> {
     const response = await fetch(`${this.origin}/api/daemons/enroll`, {
       method: "POST",
       headers: {
@@ -2279,7 +2301,7 @@ class TestDaemon {
         credentialVerifier: createHash("sha256").update(this.credential).digest("base64url"),
       }),
     });
-    return response.status;
+    return { status: response.status, body: await response.json().catch(() => undefined) };
   }
 
   async enrollLegacy(token: string): Promise<z.infer<typeof LegacyEnrollmentSchema>> {
