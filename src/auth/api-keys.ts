@@ -8,6 +8,7 @@ import type {
 import type { Locks } from "../db/runtime/locks/index.js";
 import { z } from "zod";
 import { apiKeyScopesSchema, type ApiKeyScope } from "./api-key-contract.js";
+import { expireUnusedEnrollmentTokens } from "./enrollment-token-expiry.js";
 import { withApiKeySerialization } from "../db/api-key-serialization.js";
 
 const API_KEY_PREFIX = "paseo_pk_";
@@ -174,12 +175,10 @@ async function revokeWithClient(
     [id, organizationId],
   );
   if (result.rowCount !== 1) return false;
-  await client.query(
-    `update daemon_enrollment_tokens
-     set expires_at = least(expires_at, now())
-     where issued_by_api_key_id = $1 and organization_id = $2 and consumed_at is null`,
-    [id, organizationId],
-  );
+  await expireUnusedEnrollmentTokens(client, organizationId, {
+    kind: "apiKey",
+    credentialIds: [id],
+  });
   return true;
 }
 

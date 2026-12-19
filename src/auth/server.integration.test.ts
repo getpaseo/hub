@@ -21,11 +21,15 @@ import {
 import { createAuthServer, type AuthServer } from "./server.js";
 import { composeEntitlements, type ComposedEntitlements } from "./entitlements.js";
 import { OrganizationCliCredentials, cliCredentialParts } from "./cli-credentials.js";
+import type { OperationAuthorization } from "./api-keys.js";
 import { createGitHubRegistration } from "../providers/github/index.js";
 import type { ProviderConnectionRegistration } from "../providers/registration.js";
 import { FakeGitHub, fakeGitHubConnectionClient } from "../test-utils/fake-github.js";
 import { API_KEY_SCOPES } from "./api-key-contract.js";
 import type { InvitationEmail, InvitationMailer } from "../invitations/index.js";
+import { enrollDaemon } from "../daemons/registration.js";
+import { createPublicOperations } from "../public-operations/index.js";
+import { createDatabasePublicOperationRepository } from "../public-operations/database-adapter.js";
 
 type ActiveState = ActiveAccountState;
 
@@ -188,6 +192,30 @@ describe("account and organization boundary", () => {
         }
         await hub.assertCliCredential(credential, "unauthorized");
       }
+    });
+  }
+
+  for (const transition of ["revoke", "remove", "demote"] as const) {
+    it(`expires a CLI credential's unused enrollment tokens when its credential is revoked by ${transition}`, async () => {
+      const hub = await startAccounts(postgres);
+      const team = await hub.createThreePersonTeam();
+      const organizationId = (await team.owner.requireActiveState()).organization.id;
+      const credential = await hub.cliCredential(team.admin.email, organizationId);
+      const unused = await hub.issueEnrollmentToken(credential);
+      const survivor = await hub.issueEnrollmentToken(
+        await hub.cliCredential(team.owner.email, organizationId),
+      );
+
+      if (transition === "revoke") {
+        await hub.revokeCliCredential(credential);
+      } else if (transition === "remove") {
+        assert.equal(await team.owner.removeMember(team.admin.memberId), 200);
+      } else {
+        assert.equal(await team.owner.changeRole(team.admin.memberId, "member"), 200);
+      }
+
+      assert.equal(await hub.enrollStatus(unused), 401);
+      assert.equal(await hub.enrollStatus(survivor), 200);
     });
   }
 
@@ -647,6 +675,63 @@ class PaseoAccounts {
       [randomUUID(), organizationId, parts.prefix, parts.verifier, email],
     );
     return token;
+  }
+
+  /** Authorizes the bearer as the CLI does, so issuance runs as the principal production resolves. */
+  private async authorizedCliAccess(credential: string): Promise<OperationAuthorization> {
+    const result = await new OrganizationCliCredentials(
+      testDatabaseRuntime(this.database),
+    ).authorize(
+      new Request("http://localhost:3000/api/v1/daemons/enrollment-tokens", {
+        method: "POST",
+        headers: { authorization: `Bearer ${credential}` },
+      }),
+      "daemons:enroll",
+    );
+    assert.equal(result.status, "authorized");
+    assert.equal(result.access.kind, "cliCredential");
+    return result.access;
+  }
+
+  async issueEnrollmentToken(credential: string): Promise<string> {
+    const operations = createPublicOperations(
+      createDatabasePublicOperationRepository(this.database),
+      {
+        configurationForProject: () => {
+          throw new Error("unused");
+        },
+        validateBundleForOrganization: () => Promise.reject(new Error("unused")),
+        dispatchManualEvent: () => Promise.reject(new Error("unused")),
+      },
+    );
+    const issued = await operations.issueEnrollmentToken(
+      await this.authorizedCliAccess(credential),
+    );
+    assert.equal(issued.status, "issued");
+    return issued.token;
+  }
+
+  async enrollStatus(bearer: string): Promise<number> {
+    const response = await enrollDaemon(
+      new Request("http://localhost:3000/api/daemons/enroll", {
+        method: "POST",
+        headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          daemonId: randomUUID(),
+          idempotencyKey: randomUUID(),
+          serverId: randomUUID(),
+          credentialVerifier: randomUUID(),
+        }),
+      }),
+      this.database,
+    );
+    return response.status;
+  }
+
+  async revokeCliCredential(credential: string): Promise<void> {
+    const access = await this.authorizedCliAccess(credential);
+    const credentials = new OrganizationCliCredentials(testDatabaseRuntime(this.database));
+    assert.equal(await credentials.revoke(access.organizationId, access.credentialId), true);
   }
 
   async assertCliCredential(token: string, status: "authorized" | "unauthorized"): Promise<void> {
