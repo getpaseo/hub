@@ -1,3 +1,4 @@
+import { readPairedEnvironment } from "./paired-environment.js";
 import type { GithubOptions, GoogleOptions, GoogleProfile } from "better-auth/social-providers";
 
 export const SOCIAL_PROVIDERS = ["google", "github"] as const;
@@ -49,13 +50,9 @@ function readClient(
   environment: Record<string, string | undefined>,
   prefix: string,
 ): { clientId: string; clientSecret: string } | undefined {
-  const idName = `${prefix}_CLIENT_ID`;
-  const secretName = `${prefix}_CLIENT_SECRET`;
-  const clientId = environment[idName]?.trim() ?? "";
-  const clientSecret = environment[secretName]?.trim() ?? "";
-  if (clientId.length === 0 && clientSecret.length === 0) return undefined;
-  if (clientId.length === 0 || clientSecret.length === 0) {
-    throw new Error(`${idName} and ${secretName} must be supplied together`);
-  }
-  return { clientId, clientSecret };
+  const pair = readPairedEnvironment(environment, {
+    first: `${prefix}_CLIENT_ID`,
+    second: `${prefix}_CLIENT_SECRET`,
+  });
+  return pair === undefined ? undefined : { clientId: pair.first, clientSecret: pair.second };
 }

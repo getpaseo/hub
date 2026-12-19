@@ -32,6 +32,7 @@ import {
   FixtureStripeCatalogSource,
   type FixtureBillingProduct,
 } from "./browser-billing.js";
+import { startBrowserTurnstile } from "./browser-turnstile.js";
 import { BrowserAccountSetupFaults } from "./browser-account-setup.js";
 import {
   BrowserProviderApplicationVerifier,
@@ -173,6 +174,7 @@ async function main(): Promise<void> {
   const authSecret = requiredEnvironment("PASEO_HUB_AUTH_SECRET");
   const accountSetupFaults = new BrowserAccountSetupFaults();
   const accountEmails = new BrowserAccountEmails();
+  const turnstile = await startBrowserTurnstile(process.env);
   const auth = browserAuthEnabled()
     ? accountSetupFaults.install(
         createAuthServer({
@@ -183,6 +185,7 @@ async function main(): Promise<void> {
           secret: authSecret,
           policy: readInstanceAuthPolicy(process.env),
           socialSignIn: readSocialSignIn(process.env),
+          ...turnstile.authOptions,
           accountMailer: accountEmails,
           ...billingAuthOptions(billing),
         }),
@@ -307,6 +310,7 @@ async function main(): Promise<void> {
     completionTokenSecret: requiredEnvironment("PASEO_HUB_AUTH_SECRET"),
     async close() {
       await auth?.close();
+      await turnstile.close();
       await entitlements.close();
       await slackSocket.close();
       await database.close();

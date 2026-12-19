@@ -2,6 +2,8 @@ import type { FormEvent } from "react";
 
 import { AuthForm } from "../components/app/auth-form.js";
 import { FormField } from "../components/app/form-field.js";
+import { TurnstileWidget } from "./turnstile-widget.js";
+import type { TurnstileCheck } from "./use-sign-up-check.js";
 
 export function LoginForm({
   mode,
@@ -10,6 +12,7 @@ export function LoginForm({
   onSwitchMode,
   emailValue,
   emailReadOnly = false,
+  turnstile,
 }: {
   mode: "signIn" | "signUp";
   busy: boolean;
@@ -21,6 +24,8 @@ export function LoginForm({
   onSwitchMode?: () => void;
   emailValue?: string;
   emailReadOnly?: boolean;
+  /** Present only where this Hub asks sign-up for a Turnstile check; sign-in never shows one. */
+  turnstile?: TurnstileCheck;
 }) {
   const prefix = mode === "signIn" ? "sign-in" : "sign-up";
   const action = mode === "signIn" ? "Sign in" : "Create account";
@@ -78,6 +83,13 @@ export function LoginForm({
         minLength={12}
         required
       />
+      {turnstile !== undefined && (
+        <TurnstileWidget
+          key={turnstile.attempt}
+          siteKey={turnstile.siteKey}
+          onToken={turnstile.onToken}
+        />
+      )}
     </AuthForm>
   );
 }

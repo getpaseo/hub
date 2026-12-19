@@ -240,6 +240,7 @@ interface ApplicationEnvironmentInput {
   providerApplications?: boolean;
   environmentApps?: readonly ("github" | "slack" | "discord" | "linear")[];
   socialSignIn?: BuiltApplicationOptions["socialSignIn"];
+  turnstile?: BuiltApplicationOptions["turnstile"];
   machineKeyFile: string;
   databaseProfile?: BuiltApplicationOptions["databaseProfile"];
   bootstrap?: BuiltApplicationOptions["bootstrap"];
@@ -288,6 +289,9 @@ function applicationEnvironment(input: ApplicationEnvironmentInput): NodeJS.Proc
           PASEO_AUTH_GITHUB_CLIENT_SECRET: "e2e-github-secret",
         }
       : {}),
+    // Set either way, so keys exported in the runner's shell never reach a journey that did not ask.
+    PASEO_HUB_TURNSTILE_SITE_KEY: input.turnstile === true ? "e2e-turnstile-site-key" : "",
+    PASEO_HUB_TURNSTILE_SECRET_KEY: input.turnstile === true ? "e2e-turnstile-secret" : "",
     ...(input.bootstrap === undefined
       ? {}
       : {

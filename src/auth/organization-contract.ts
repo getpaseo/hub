@@ -54,6 +54,7 @@ export const accountStateSchema = z.discriminatedUnion("status", [
     status: z.literal("signedOut"),
     registration: z.enum(REGISTRATION_MODES),
     socialProviders: z.array(z.enum(SOCIAL_PROVIDERS)),
+    turnstileSiteKey: z.string().optional(),
     invitation: invitationSchema.optional(),
     invitationUnavailable: z.literal(true).optional(),
   }),

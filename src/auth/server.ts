@@ -42,6 +42,7 @@ import { TRUSTED_REQUEST_ORIGIN_HEADER } from "../http/request-origin.js";
 import type { InvitationMailer } from "../invitations/index.js";
 import type { AccountMailer } from "./account-emails.js";
 import { configuredSocialProviders, type SocialSignIn } from "./social-sign-in.js";
+import { SignUpCaptcha, type Turnstile } from "./turnstile.js";
 
 export interface AuthServer {
   handle(request: Request): Promise<Response>;
@@ -103,6 +104,8 @@ export interface AuthServerOptions {
   accountMailer?: AccountMailer;
   /** Identity providers people may sign in with. Absent providers expose no route. */
   socialSignIn?: SocialSignIn;
+  /** Cloudflare Turnstile on email sign-up. Absent, sign-up asks for no token. */
+  turnstile?: Turnstile;
 }
 
 const sessionSchema = z.object({
@@ -156,6 +159,10 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
   const socialCallbackPaths = new Set(
     socialProviders.map((provider) => `/api/auth/callback/${provider}`),
   );
+  const signUpCaptcha =
+    options.turnstile === undefined
+      ? undefined
+      : new SignUpCaptcha(options.turnstile, options.baseURL);
   const authSchema = {
     user: schema.users,
     session: schema.sessions,
@@ -244,7 +251,11 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
         },
       },
     },
-    plugins: [paseoOrganizationPlugin(), tanstackStartCookies()],
+    plugins: [
+      paseoOrganizationPlugin(),
+      ...(signUpCaptcha === undefined ? [] : [signUpCaptcha.plugin]),
+      tanstackStartCookies(),
+    ],
   });
   const sessions = {
     async read(headers: Headers): Promise<AccountSession | undefined> {
@@ -269,6 +280,7 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
     baseURL: options.baseURL,
     policy,
     socialProviders,
+    ...(options.turnstile === undefined ? {} : { turnstileSiteKey: options.turnstile.siteKey }),
     apiKeys,
     cliCredentials,
     entitlements: options.entitlements,
@@ -358,6 +370,8 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
     },
     async signUpEmail(data, headers, invitationId) {
       requireBrowserOrigin(headers, headersBrowserOrigin(headers, browserOrigin));
+      // Before admission takes the invitation lock: Cloudflare's answer is a network call.
+      await signUpCaptcha?.verify(headers);
       await registration.withAdmission(data.email, invitationId, async () => {
         await auth.api.signUpEmail({
           body: { ...data, callbackURL: accountCallback(options.baseURL, invitationId) },

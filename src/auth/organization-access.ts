@@ -95,6 +95,8 @@ interface OrganizationAccessOptions {
   policy: InstanceAuthPolicy;
   /** The identity providers a signed-out visitor may continue with. */
   socialProviders: SocialProvider[];
+  /** The Turnstile site key a signed-out visitor's sign-up form must show a widget for. */
+  turnstileSiteKey?: string;
   /** Decides whether a signed-out visitor sees the first-run welcome or ordinary sign-in. */
   instanceSetup: InstanceSetup;
   appOnboarding: InstanceAppOnboarding;
@@ -251,6 +253,9 @@ export class OrganizationAccess {
         status: "signedOut",
         registration: this.options.policy.registrationMode,
         socialProviders: this.options.socialProviders,
+        ...(this.options.turnstileSiteKey === undefined
+          ? {}
+          : { turnstileSiteKey: this.options.turnstileSiteKey }),
         ...(invitation === undefined ? {} : { invitation: invitationSummary(invitation, true) }),
         ...(invitationId !== null && invitation === undefined
           ? { invitationUnavailable: true }

@@ -22,6 +22,7 @@ import {
   signUp,
 } from "./functions.js";
 import { LoginForm } from "./login-form.js";
+import { useSignUpCheck } from "./use-sign-up-check.js";
 import type { AccountState } from "./organization-contract.js";
 import type { Result } from "../contract/respond.js";
 import { ACCOUNT_MUTATION_KEY, useAccountMutationError } from "./account-mutation.js";
@@ -89,6 +90,10 @@ export function AccountEntry({ account }: { account: AccountState & { status: "s
       await queryClient.invalidateQueries({ queryKey: ["account"] });
     },
   });
+  const signUpCheck = useSignUpCheck({
+    siteKey: account.turnstileSiteKey,
+    active: mode === "signUp",
+  });
   const socialSignIn = useMutation({ mutationFn: beginSocialSignIn });
   const { reset: resetSocialSignIn } = socialSignIn;
   useEffect(() => onBackFromProvider(resetSocialSignIn), [resetSocialSignIn]);
@@ -121,6 +126,8 @@ export function AccountEntry({ account }: { account: AccountState & { status: "s
       const data = new FormData(event.currentTarget);
       const email = formValue(data, "email");
       const password = formValue(data, "password");
+      const signUpFields = signUpCheck.submit();
+      if (signUpFields === undefined) return;
       if (mode === "signIn") {
         signInMutation.mutate({
           data: {
@@ -135,17 +142,18 @@ export function AccountEntry({ account }: { account: AccountState & { status: "s
             name: formValue(data, "name"),
             email,
             password,
+            ...signUpFields,
             ...(account.invitation === undefined ? {} : { invitation: account.invitation.id }),
           },
         });
       }
     },
-    [account.invitation, mode, resetSocialSignIn, signInMutation, signUpMutation],
+    [account.invitation, mode, resetSocialSignIn, signInMutation, signUpCheck, signUpMutation],
   );
   const mutation = mode === "signIn" ? signInMutation : signUpMutation;
   const message = socialSignIn.isError
     ? "Hub couldn't start that sign-in. Check your connection and try again"
-    : (formFailure(mode, mutation) ?? (mutation.isIdle ? returnedFailure : undefined));
+    : (signUpCheck.prompt ?? formFailure(mode, mutation, returnedFailure));
   const { title, description } = accountEntryPresentation(account, mode, invitationSignup);
 
   if (forgotPassword) return <ForgotPasswordEntry onBack={showSignIn} />;
@@ -181,6 +189,7 @@ export function AccountEntry({ account }: { account: AccountState & { status: "s
             ? {}
             : { emailValue: account.invitation.email })}
           {...(invitationContext ? { emailReadOnly: true } : {})}
+          {...signUpCheck.formProps}
         />
         <SignedOutFooter
           registration={account.registration}
@@ -194,10 +203,13 @@ export function AccountEntry({ account }: { account: AccountState & { status: "s
   );
 }
 
+/** What the last attempt failed with, or the failure a provider sign-in returned the page with. */
 function formFailure(
   mode: "signIn" | "signUp",
-  mutation: { isError: boolean; data: AuthenticationResult | undefined },
+  mutation: { isError: boolean; isIdle: boolean; data: AuthenticationResult | undefined },
+  returnedFailure: string | undefined,
 ): string | undefined {
+  if (mutation.isIdle) return returnedFailure;
   if (!mutation.isError && mutation.data?.status !== "error") return undefined;
   return failureMessage(
     mutation.data,
