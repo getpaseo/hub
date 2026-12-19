@@ -371,7 +371,6 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
     async signUpEmail(data, headers, invitationId) {
       requireBrowserOrigin(headers, headersBrowserOrigin(headers, browserOrigin));
       // Before admission takes the invitation lock: Cloudflare's answer is a network call.
-      await auth.$context;
       await signUpCaptcha?.verify(headers);
       await registration.withAdmission(data.email, invitationId, async () => {
         await auth.api.signUpEmail({

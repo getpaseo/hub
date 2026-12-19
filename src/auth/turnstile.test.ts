@@ -35,6 +35,8 @@ describe("Turnstile configuration", () => {
   });
 });
 
+const context = { operation: "auth.sign_up", component: "auth" } as const;
+
 describe("browser sign-up with Turnstile", () => {
   it("carries the widget token to Better Auth as the captcha header", () => {
     const headers = signUpHeaders(new Headers({ origin: "http://localhost:3000" }), "token-1");
@@ -53,7 +55,7 @@ describe("browser sign-up with Turnstile", () => {
       message: "Captcha verification failed",
       code: CAPTCHA_REJECTED_CODE,
     });
-    assert.deepEqual(signUpFailure(rejection), {
+    assert.deepEqual(signUpFailure(rejection, context), {
       status: "error",
       error: {
         message: "Hub couldn't verify that you're human. Complete the check and submit again",
@@ -68,8 +70,8 @@ describe("browser sign-up with Turnstile", () => {
     });
     assert.equal(crossChunk instanceof APIError, false);
     assert.equal(
-      signUpFailure(crossChunk).status === "error" &&
-        signUpFailure(crossChunk).error.message.startsWith("Hub couldn't verify"),
+      signUpFailure(crossChunk, context).status === "error" &&
+        signUpFailure(crossChunk, context).error.message.startsWith("Hub couldn't verify"),
       true,
     );
   });

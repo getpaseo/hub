@@ -93,7 +93,6 @@ export function AccountEntry({ account }: { account: AccountState & { status: "s
   const signUpCheck = useSignUpCheck({
     siteKey: account.turnstileSiteKey,
     active: mode === "signUp",
-    attempt: signUpMutation.submittedAt,
   });
   const socialSignIn = useMutation({ mutationFn: beginSocialSignIn });
   const { reset: resetSocialSignIn } = socialSignIn;
@@ -127,7 +126,8 @@ export function AccountEntry({ account }: { account: AccountState & { status: "s
       const data = new FormData(event.currentTarget);
       const email = formValue(data, "email");
       const password = formValue(data, "password");
-      if (!signUpCheck.admits()) return;
+      const signUpFields = signUpCheck.submit();
+      if (signUpFields === undefined) return;
       if (mode === "signIn") {
         signInMutation.mutate({
           data: {
@@ -142,7 +142,7 @@ export function AccountEntry({ account }: { account: AccountState & { status: "s
             name: formValue(data, "name"),
             email,
             password,
-            ...signUpCheck.signUpFields,
+            ...signUpFields,
             ...(account.invitation === undefined ? {} : { invitation: account.invitation.id }),
           },
         });

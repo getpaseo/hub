@@ -1,6 +1,7 @@
 import type { AuthContext } from "better-auth";
 import { APIError } from "better-auth/api";
 import { captcha } from "better-auth/plugins";
+import { readPairedEnvironment } from "./paired-environment.js";
 
 /**
  * Cloudflare Turnstile on email sign-up, and nowhere else. Sign-in, password reset, provider
@@ -30,13 +31,11 @@ const SECRET_KEY_VARIABLE = "PASEO_HUB_TURNSTILE_SECRET_KEY";
 export function readTurnstile(
   environment: Record<string, string | undefined>,
 ): Turnstile | undefined {
-  const siteKey = environment[SITE_KEY_VARIABLE]?.trim() ?? "";
-  const secretKey = environment[SECRET_KEY_VARIABLE]?.trim() ?? "";
-  if (siteKey.length === 0 && secretKey.length === 0) return undefined;
-  if (siteKey.length === 0 || secretKey.length === 0) {
-    throw new Error(`${SITE_KEY_VARIABLE} and ${SECRET_KEY_VARIABLE} must be supplied together`);
-  }
-  return { siteKey, secretKey };
+  const keys = readPairedEnvironment(environment, {
+    first: SITE_KEY_VARIABLE,
+    second: SECRET_KEY_VARIABLE,
+  });
+  return keys === undefined ? undefined : { siteKey: keys.first, secretKey: keys.second };
 }
 
 /**
@@ -46,7 +45,7 @@ export function readTurnstile(
  */
 export class SignUpCaptcha {
   readonly plugin;
-  private context: AuthContext | undefined;
+  private readonly context: Promise<AuthContext>;
 
   constructor(
     turnstile: Turnstile,
@@ -60,23 +59,26 @@ export class SignUpCaptcha {
         ? {}
         : { siteVerifyURLOverride: turnstile.siteVerifyUrl }),
     });
-    // Better Auth hands each plugin its context while it initialises; verifying needs it.
+    // Better Auth hands each plugin its context while it initialises, and the check needs it.
+    let provideContext: (context: AuthContext) => void = () => undefined;
+    this.context = new Promise<AuthContext>((resolve) => {
+      provideContext = resolve;
+    });
     this.plugin = {
       ...checker,
       init: (context: AuthContext) => {
-        this.context = context;
+        provideContext(context);
       },
     };
   }
 
   /** Throws unless the caller's captcha header carries a token Cloudflare accepts. */
   async verify(headers: Headers): Promise<void> {
-    if (this.context === undefined) throw new Error("captcha verified before auth initialised");
     const request = new Request(new URL(`/api/auth${SIGN_UP_PATH}`, this.baseURL), {
       method: "POST",
       headers,
     });
-    const verdict = await this.plugin.onRequest(request, this.context);
+    const verdict = await this.plugin.onRequest(request, await this.context);
     if (verdict === undefined || !("response" in verdict)) return;
     throw new APIError("FORBIDDEN", {
       message: "captcha verification failed",

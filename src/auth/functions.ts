@@ -144,7 +144,7 @@ export const signUp = createServerFn({ method: "POST" })
       );
       return respondOk({ state });
     } catch (error) {
-      return signUpFailure(error);
+      return signUpFailure(error, accountContext("auth.sign_up"));
     }
   });
 

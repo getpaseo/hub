@@ -1,25 +1,23 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, it } from "vitest";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { createPostgresQueryRuntime } from "../db/test-utils/runtime.js";
-import {
-  createDatabase,
-  testDatabaseLocks,
-  testDatabaseRuntime,
-} from "../db/test-utils/runtime.js";
-import { createAuthServer, type AuthServer } from "./server.js";
 import { DisposableEmailError } from "./disposable-email-error.js";
-import { composeEntitlements } from "./entitlements.js";
+import type { AuthServer } from "./server.js";
+import { authServerFixture, userCount } from "../test-utils/auth-server.js";
 import { readSocialSignIn, type SocialSignIn } from "./social-sign-in.js";
 import { z } from "zod";
 
 describe("registration policy boundary", () => {
   let postgres: StartedPostgreSqlContainer;
+  const fixture = authServerFixture(() => postgres);
 
   beforeAll(async () => {
     postgres = await new PostgreSqlContainer("postgres:17-alpine").start();
   }, 120_000);
+
+  afterEach(() => fixture.closeAll());
 
   afterAll(async () => {
     await postgres.stop();
@@ -282,33 +280,14 @@ describe("registration policy boundary", () => {
     await githubOnly.auth.close();
   }, 120_000);
 
-  async function startAuth(
+  function startAuth(
     registrationMode: "open" | "invite_only" | "disabled",
     providers?: SocialSignIn,
   ) {
-    const url = await isolatedDatabaseUrl(postgres.getConnectionUri(), registrationMode);
-    const database = await createDatabase(url);
-    const entitlements = composeEntitlements(database, testDatabaseRuntime(database));
-    const auth = createAuthServer({
-      database: testDatabaseRuntime(database),
-      locks: testDatabaseLocks(database),
-      entitlements: entitlements.service,
-      secret: "registration-policy-secret-at-least-32-characters",
-      baseURL: "http://localhost:3000",
-      policy: { registrationMode, organizationCreation: "disabled", bootstrap: undefined },
+    return fixture.start({
+      registrationMode,
       ...(providers === undefined ? {} : { socialSignIn: providers }),
     });
-    return {
-      auth: {
-        ...auth,
-        close: async () => {
-          await auth.close();
-          await entitlements.close();
-          await database.close();
-        },
-      },
-      url,
-    };
   }
 });
 
@@ -519,28 +498,6 @@ async function userExists(url: string, email: string): Promise<boolean> {
   const result = await client.query(`select 1 from "user" where email = $1`, [email]);
   await client.close();
   return result.rowCount === 1;
-}
-
-async function userCount(url: string): Promise<number> {
-  const client = await createPostgresQueryRuntime(url);
-
-  const result = await client.query<{ count: number }>(
-    `select count(*)::integer as count from "user"`,
-  );
-  await client.close();
-  return result.rows[0]!.count;
-}
-
-async function isolatedDatabaseUrl(baseUrl: string, name: string): Promise<string> {
-  const base = new URL(baseUrl);
-  base.pathname = "/postgres";
-  const admin = await createPostgresQueryRuntime(base.toString());
-
-  const databaseName = `${name}_${randomUUID().slice(0, 8)}`;
-  await admin.query(`create database "${databaseName}"`);
-  await admin.close();
-  base.pathname = `/${databaseName}`;
-  return base.toString();
 }
 
 function originHeaders(): Headers {

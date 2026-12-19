@@ -1,19 +1,12 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { afterAll, beforeAll, describe, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, it } from "vitest";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { isAPIError } from "better-auth/api";
 import { z } from "zod";
 import type { AccountMailer } from "./account-emails.js";
-import {
-  createDatabase,
-  createPostgresQueryRuntime,
-  testDatabaseLocks,
-  testDatabaseRuntime,
-} from "../db/test-utils/runtime.js";
-import { composeEntitlements } from "./entitlements.js";
-import { createAuthServer, type AuthServer } from "./server.js";
+import type { AuthServer } from "./server.js";
+import { authServerFixture, userCount } from "../test-utils/auth-server.js";
 
 const ORIGIN = "http://localhost:3000";
 const ACCEPTED_TOKEN = "accepted-token";
@@ -56,11 +49,14 @@ async function startSiteVerify(): Promise<{
 describe("Turnstile on email sign-up", () => {
   let postgres: StartedPostgreSqlContainer;
   let siteVerify: Awaited<ReturnType<typeof startSiteVerify>>;
+  const fixture = authServerFixture(() => postgres);
 
   beforeAll(async () => {
     postgres = await new PostgreSqlContainer("postgres:17-alpine").start();
     siteVerify = await startSiteVerify();
   }, 120_000);
+
+  afterEach(() => fixture.closeAll());
 
   afterAll(async () => {
     await siteVerify.close();
@@ -72,7 +68,6 @@ describe("Turnstile on email sign-up", () => {
     const response = await rawSignUp(auth, "missing@example.test");
     assert.equal(response.status, 400);
     assert.equal(await userCount(url), 0);
-    await auth.close();
   }, 120_000);
 
   it("rejects a raw sign-up whose token Cloudflare refuses", async () => {
@@ -80,7 +75,6 @@ describe("Turnstile on email sign-up", () => {
     const response = await rawSignUp(auth, "refused@example.test", "refused-token");
     assert.equal(response.status, 403);
     assert.equal(await userCount(url), 0);
-    await auth.close();
   }, 120_000);
 
   it("admits a raw sign-up whose token Cloudflare accepts, and sends it the secret and token", async () => {
@@ -90,7 +84,6 @@ describe("Turnstile on email sign-up", () => {
     assert.equal(response.status, 200);
     assert.equal(await userCount(url), 1);
     assert.deepEqual(siteVerify.calls, [{ secret: "turnstile-secret", response: ACCEPTED_TOKEN }]);
-    await auth.close();
   }, 120_000);
 
   it("holds the browser sign-up to the same check", async () => {
@@ -108,7 +101,6 @@ describe("Turnstile on email sign-up", () => {
     assert.equal(await userCount(url), 0);
     assert.equal(await auth.signUpEmail!(person, browserHeaders(ACCEPTED_TOKEN)), "complete");
     assert.equal(await userCount(url), 1);
-    await auth.close();
   }, 120_000);
 
   it("leaves sign-in without a token", async () => {
@@ -126,7 +118,6 @@ describe("Turnstile on email sign-up", () => {
       { email: "member@example.test", password: "long-password-123" },
       browserHeaders(),
     );
-    await auth.close();
   }, 120_000);
 
   it("leaves password reset without a token", async () => {
@@ -135,7 +126,6 @@ describe("Turnstile on email sign-up", () => {
     assert.equal((await rawSignUp(auth, "forgetful@example.test", ACCEPTED_TOKEN)).status, 200);
     await auth.requestPasswordReset!("forgetful@example.test", browserHeaders());
     assert.equal(mailer.passwordResets, 1);
-    await auth.close();
   }, 120_000);
 
   it("tells the sign-in card which site key to show, and nothing secret", async () => {
@@ -144,7 +134,6 @@ describe("Turnstile on email sign-up", () => {
     const state = await accountState(auth);
     assert.equal(state["turnstileSiteKey"], "turnstile-site-key");
     assert.equal(JSON.stringify(state).includes("turnstile-secret"), false);
-    await auth.close();
   }, 120_000);
 
   it("changes nothing when Turnstile is not configured", async () => {
@@ -157,20 +146,10 @@ describe("Turnstile on email sign-up", () => {
     );
     assert.equal("turnstileSiteKey" in (await accountState(auth)), false);
     assert.deepEqual(siteVerify.calls, []);
-    await auth.close();
   }, 120_000);
 
-  async function startAuth(turnstile: boolean, accountMailer?: AccountMailer) {
-    const url = await isolatedDatabaseUrl(postgres.getConnectionUri());
-    const database = await createDatabase(url);
-    const entitlements = composeEntitlements(database, testDatabaseRuntime(database));
-    const auth = createAuthServer({
-      database: testDatabaseRuntime(database),
-      locks: testDatabaseLocks(database),
-      entitlements: entitlements.service,
-      secret: "turnstile-secret-at-least-32-characters-long",
-      baseURL: ORIGIN,
-      policy: { registrationMode: "open", organizationCreation: "disabled", bootstrap: undefined },
+  function startAuth(turnstile: boolean, accountMailer?: AccountMailer) {
+    return fixture.start({
       ...(accountMailer === undefined ? {} : { accountMailer }),
       ...(turnstile
         ? {
@@ -182,17 +161,6 @@ describe("Turnstile on email sign-up", () => {
           }
         : {}),
     });
-    return {
-      auth: {
-        ...auth,
-        close: async () => {
-          await auth.close();
-          await entitlements.close();
-          await database.close();
-        },
-      },
-      url,
-    };
   }
 });
 
@@ -236,24 +204,4 @@ function browserHeaders(token?: string): Headers {
 async function accountState(auth: AuthServer): Promise<Record<string, unknown>> {
   const response = await auth.browserAccount!(new Request(`${ORIGIN}/api/auth/paseo/state`));
   return z.record(z.string(), z.unknown()).parse(await response.json());
-}
-
-async function userCount(url: string): Promise<number> {
-  const client = await createPostgresQueryRuntime(url);
-  const result = await client.query<{ count: number }>(
-    `select count(*)::integer as count from "user"`,
-  );
-  await client.close();
-  return result.rows[0]!.count;
-}
-
-async function isolatedDatabaseUrl(baseUrl: string): Promise<string> {
-  const base = new URL(baseUrl);
-  base.pathname = "/postgres";
-  const admin = await createPostgresQueryRuntime(base.toString());
-  const databaseName = `turnstile_${randomUUID().slice(0, 8)}`;
-  await admin.query(`create database "${databaseName}"`);
-  await admin.close();
-  base.pathname = `/${databaseName}`;
-  return base.toString();
 }

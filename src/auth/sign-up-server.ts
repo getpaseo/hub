@@ -1,6 +1,6 @@
 import { isDisposableEmailError } from "./disposable-email-error.js";
 import { isAPIError } from "better-auth/api";
-import { respondWithFailure } from "../failures/index.js";
+import { respondWithFailure, type FailureContext } from "../failures/index.js";
 import type { Err } from "../contract/respond.js";
 import { CAPTCHA_REJECTED_CODE, CAPTCHA_RESPONSE_HEADER } from "./turnstile.js";
 
@@ -15,8 +15,7 @@ export function signUpHeaders(requestHeaders: Headers, captchaToken: string | un
   return headers;
 }
 
-export function signUpFailure(error: unknown): Err {
-  const context = { operation: "auth.sign_up", component: "auth" } as const;
+export function signUpFailure(error: unknown, context: FailureContext): Err {
   if (isAPIError(error) && error.body?.code === CAPTCHA_REJECTED_CODE) {
     return respondWithFailure(
       error,
