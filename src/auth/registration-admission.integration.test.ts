@@ -9,7 +9,7 @@ import {
   testDatabaseRuntime,
 } from "../db/test-utils/runtime.js";
 import { createAuthServer, type AuthServer } from "./server.js";
-import { DisposableEmailError } from "./registration-admission.js";
+import { DisposableEmailError } from "./disposable-email-error.js";
 import { composeEntitlements } from "./entitlements.js";
 import { readSocialSignIn, type SocialSignIn } from "./social-sign-in.js";
 import { z } from "zod";

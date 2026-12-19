@@ -5,6 +5,7 @@ import type { InstanceAuthPolicy } from "./instance-policy.js";
 import { normalizeEmail } from "./instance-policy.js";
 import { reportFailure } from "../failures/index.js";
 import { isDisposableEmail } from "./disposable-email.js";
+import { DisposableEmailError } from "./disposable-email-error.js";
 
 const signupEmailBody = z.object({ email: z.string().email() }).passthrough();
 const INVITATION_LOCK_PREFIX = "paseo:invitation:";
@@ -119,20 +120,4 @@ export class RegistrationAdmissionError extends Error {
     super("registration is not available");
     this.name = "RegistrationAdmissionError";
   }
-}
-
-export class DisposableEmailError extends Error {
-  constructor() {
-    super("Disposable email addresses are not allowed");
-    this.name = "DisposableEmailError";
-  }
-}
-
-/**
- * Server functions are bundled apart from the composition root that throws this error, so
- * `instanceof` can fail across that boundary. Match the stable `name` instead, as the operator and
- * billing server functions do.
- */
-export function isDisposableEmailError(error: unknown): error is Error {
-  return error instanceof Error && error.name === "DisposableEmailError";
 }

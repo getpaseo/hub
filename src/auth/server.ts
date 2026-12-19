@@ -19,11 +19,8 @@ import {
   PASSWORD_MIN_LENGTH,
   type InstanceAuthPolicy,
 } from "./instance-policy.js";
-import {
-  DisposableEmailError,
-  RegistrationAdmission,
-  RegistrationAdmissionError,
-} from "./registration-admission.js";
+import { DisposableEmailError } from "./disposable-email-error.js";
+import { RegistrationAdmission, RegistrationAdmissionError } from "./registration-admission.js";
 import type {
   OrganizationResourceReader,
   OrganizationResources,
