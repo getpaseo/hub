@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, it } from "vitest
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { isAPIError } from "better-auth/api";
 import { z } from "zod";
+import { DisposableEmailError } from "./disposable-email-error.js";
 import { startSiteVerify, type SiteVerify } from "../test-utils/site-verify.js";
 import {
   authServerFixture,
@@ -80,6 +81,24 @@ describe("Turnstile on email sign-up", () => {
     assert.equal(await userCount(url), 0);
     assert.equal(await auth.signUpEmail(person, browserHeaders(ACCEPTED_TOKEN)), "complete");
     assert.equal(await userCount(url), 1);
+  }, 120_000);
+
+  it("still refuses a disposable address that comes with a good token", async () => {
+    const { auth, url } = await startAuth(true);
+    const raw = await rawSignUp(auth, {
+      email: "foo@euploading.com",
+      captchaToken: ACCEPTED_TOKEN,
+    });
+    assert.equal(raw.status, 400);
+    assert.equal(z.object({ error: z.string() }).parse(await raw.json()).error, "disposable_email");
+    await assert.rejects(
+      auth.signUpEmail(
+        { name: "Browser", email: "foo@euploading.com", password: "long-password-123" },
+        browserHeaders(ACCEPTED_TOKEN),
+      ),
+      DisposableEmailError,
+    );
+    assert.equal(await userCount(url), 0);
   }, 120_000);
 
   it("leaves sign-in without a token", async () => {

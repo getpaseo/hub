@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { APIError } from "better-auth/api";
 import { describe, it } from "vitest";
 import { CAPTCHA_REJECTED_CODE, readTurnstile } from "./turnstile.js";
+import { DisposableEmailError } from "./disposable-email-error.js";
 import { signUpFailure, signUpHeaders } from "./sign-up-server.js";
 
 describe("Turnstile configuration", () => {
@@ -60,6 +61,13 @@ describe("browser sign-up with Turnstile", () => {
       error: {
         message: "Hub couldn't verify that you're human. Complete the check and submit again",
       },
+    });
+  });
+
+  it("still reports a disposable address as its own failure", () => {
+    assert.deepEqual(signUpFailure(new DisposableEmailError(), context), {
+      status: "error",
+      error: { message: "Disposable email addresses are not allowed" },
     });
   });
 

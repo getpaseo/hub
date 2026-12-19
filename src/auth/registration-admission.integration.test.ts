@@ -119,14 +119,14 @@ describe("registration policy boundary", () => {
 
   it("refuses raw and server-function signup from a disposable email domain in open mode", async () => {
     const { auth, url } = await startAuth("open");
-    const raw = await rawSignUp(auth, "foo@euploading.com");
+    const raw = await rawSignUp(auth, { email: "foo@euploading.com" });
     assert.equal(raw.status, 400);
     assert.deepEqual(await raw.json(), {
       error: "disposable_email",
       message: "Disposable email addresses are not allowed",
     });
     await assert.rejects(
-      auth.signUpEmail!(
+      auth.signUpEmail(
         { name: "Function", email: "foo@euploading.com", password: "long-password-123" },
         originHeaders(),
       ),
@@ -134,33 +134,40 @@ describe("registration policy boundary", () => {
     );
     assert.equal(await userExists(url, "foo@euploading.com"), false);
 
-    assert.equal((await rawSignUp(auth, "foo@proton.me")).status, 200);
-    assert.equal((await rawSignUp(auth, "foo@example.com")).status, 200);
+    assert.equal((await rawSignUp(auth, { email: "foo@proton.me" })).status, 200);
+    assert.equal((await rawSignUp(auth, { email: "foo@example.com" })).status, 200);
     assert.equal(await userExists(url, "foo@proton.me"), true);
     assert.equal(await userExists(url, "foo@example.com"), true);
-    await auth.close();
   }, 120_000);
 
   it("admits a disposable email domain only through a live invitation for that address", async () => {
     const { auth, url } = await startAuth("open");
     const invitation = await seedInvitation(url, "invited@mailinator.com", "pending");
-    const bogus = await rawSignUp(auth, "invited@mailinator.com", "not-an-invitation");
+    const bogus = await rawSignUp(auth, {
+      email: "invited@mailinator.com",
+      invitation: "not-an-invitation",
+    });
     assert.equal(bogus.status, 400);
-    const wrongAddress = await rawSignUp(auth, "other@mailinator.com", invitation);
+    const wrongAddress = await rawSignUp(auth, {
+      email: "other@mailinator.com",
+      invitation: invitation,
+    });
     assert.equal(wrongAddress.status, 400);
     assert.equal(await userExists(url, "invited@mailinator.com"), false);
     assert.equal(await userExists(url, "other@mailinator.com"), false);
 
-    assert.equal((await rawSignUp(auth, "invited@mailinator.com", invitation)).status, 200);
+    assert.equal(
+      (await rawSignUp(auth, { email: "invited@mailinator.com", invitation: invitation })).status,
+      200,
+    );
     const secondInvitation = await seedInvitation(url, "function@mailinator.com", "pending");
-    await auth.signUpEmail!(
+    await auth.signUpEmail(
       { name: "Function", email: "function@mailinator.com", password: "long-password-123" },
       originHeaders(),
       secondInvitation,
     );
     assert.equal(await userExists(url, "invited@mailinator.com"), true);
     assert.equal(await userExists(url, "function@mailinator.com"), true);
-    await auth.close();
   }, 120_000);
 
   it("admits Google sign-up in open mode and links an existing account only once its email is verified", async () => {
