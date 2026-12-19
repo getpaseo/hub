@@ -119,11 +119,18 @@ window.turnstile = {
   render(host, options) {
     const id = "fake-" + this.count++;
     this.hosts[id] = host;
+    const boxes = [];
+    // Like Cloudflare's, a widget that has issued a token is spent: it offers no second one until
+    // the page renders a fresh widget.
     for (const [label, token] of [["Pass the check", "e2e-human"], ["Fail the check", "e2e-refused"]]) {
       const box = document.createElement("input");
       box.type = "checkbox";
       box.setAttribute("aria-label", label);
-      box.addEventListener("change", () => options.callback(token));
+      box.addEventListener("change", () => {
+        for (const other of boxes) other.disabled = true;
+        options.callback(token);
+      });
+      boxes.push(box);
       host.appendChild(box);
     }
     return id;
