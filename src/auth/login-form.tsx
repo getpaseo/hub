@@ -83,7 +83,7 @@ export function LoginForm({
         minLength={12}
         required
       />
-      {mode === "signUp" && turnstile !== undefined && (
+      {turnstile !== undefined && (
         <TurnstileWidget
           key={turnstile.attempt}
           siteKey={turnstile.siteKey}

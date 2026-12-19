@@ -57,7 +57,8 @@ export function useSignUpCheck({
   active: boolean;
 }) {
   const [state, setState] = useState(INITIAL_SIGN_UP_CHECK);
-  const required = active && siteKey !== undefined;
+  const heldTo = active ? siteKey : undefined;
+  const required = heldTo !== undefined;
   const submit = useCallback(() => {
     const submission = submitSignUp(state, required);
     setState(submission.state);
@@ -68,11 +69,13 @@ export function useSignUpCheck({
   }, []);
   const formProps = useMemo<{ turnstile?: TurnstileCheck }>(
     () =>
-      siteKey === undefined ? {} : { turnstile: { siteKey, attempt: state.attempt, onToken } },
-    [siteKey, state.attempt, onToken],
+      heldTo === undefined
+        ? {}
+        : { turnstile: { siteKey: heldTo, attempt: state.attempt, onToken } },
+    [heldTo, state.attempt, onToken],
   );
   return {
-    /** Spread onto the sign-up form: it shows the check only where this Hub asks for one. */
+    /** Spread onto the form: it carries the check only while a sign-up is held to one. */
     formProps,
     /** Takes the token for a submit: the sign-up request's fields, or `undefined` to hold it back. */
     submit,
