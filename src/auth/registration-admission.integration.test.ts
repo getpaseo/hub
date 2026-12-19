@@ -5,7 +5,7 @@ import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testconta
 import { createPostgresQueryRuntime } from "../db/test-utils/runtime.js";
 import { DisposableEmailError } from "./disposable-email-error.js";
 import type { AuthServer } from "./server.js";
-import { authServerFixture, userCount } from "../test-utils/auth-server.js";
+import { authServerFixture, rawSignUp, userCount } from "../test-utils/auth-server.js";
 import { readSocialSignIn, type SocialSignIn } from "./social-sign-in.js";
 import { z } from "zod";
 
@@ -25,17 +25,16 @@ describe("registration policy boundary", () => {
 
   it("closes both raw and server-function signup when registration is disabled", async () => {
     const { auth, url } = await startAuth("disabled");
-    const raw = await rawSignUp(auth, "closed@example.test");
+    const raw = await rawSignUp(auth, { email: "closed@example.test" });
     assert.equal(raw.status, 403);
     assert.deepEqual(await raw.json(), { error: "registration_closed" });
     await assert.rejects(
-      auth.signUpEmail!(
+      auth.signUpEmail(
         { name: "Closed", email: "closed-function@example.test", password: "long-password-123" },
         originHeaders(),
       ),
     );
     assert.equal(await userCount(url), 0);
-    await auth.close();
   }, 120_000);
 
   it("rejects form-encoded raw signup before Better Auth in closed modes", async () => {
@@ -43,67 +42,79 @@ describe("registration policy boundary", () => {
     const disabledForm = await rawFormSignUp(disabled.auth, "form-disabled@example.test");
     assert.equal(disabledForm.status, 400);
     assert.equal(await userCount(disabled.url), 0);
-    await disabled.auth.close();
 
     const inviteOnly = await startAuth("invite_only");
     const inviteForm = await rawFormSignUp(inviteOnly.auth, "form-invite@example.test");
     assert.equal(inviteForm.status, 400);
     assert.equal(await userCount(inviteOnly.url), 0);
-    await inviteOnly.auth.close();
   }, 120_000);
 
   it("requires the invitation capability and admits both entry points only for a live email match", async () => {
     const { auth, url } = await startAuth("invite_only");
     const invitation = await seedInvitation(url, "invited@example.test", "pending");
-    assert.equal((await rawSignUp(auth, "uninvited@example.test", invitation)).status, 403);
-    assert.equal((await rawSignUp(auth, "invited@example.test", "wrong-id")).status, 403);
-    const admitted = await rawSignUp(auth, "invited@example.test", invitation);
+    assert.equal(
+      (await rawSignUp(auth, { email: "uninvited@example.test", invitation })).status,
+      403,
+    );
+    assert.equal(
+      (await rawSignUp(auth, { email: "invited@example.test", invitation: "wrong-id" })).status,
+      403,
+    );
+    const admitted = await rawSignUp(auth, { email: "invited@example.test", invitation });
     assert.equal(admitted.status, 200);
     const secondInvitation = await seedInvitation(url, "function@example.test", "pending");
-    await auth.signUpEmail!(
+    await auth.signUpEmail(
       { name: "Function", email: "function@example.test", password: "long-password-123" },
       originHeaders(),
       secondInvitation,
     );
     assert.equal(await userCount(url), 4);
-    await auth.close();
   }, 120_000);
 
   it("rejects expired, canceled, and reused invitation credentials", async () => {
     const { auth, url } = await startAuth("invite_only");
     const expired = await seedInvitation(url, "expired@example.test", "pending", true);
     const canceled = await seedInvitation(url, "canceled@example.test", "canceled");
-    assert.equal((await rawSignUp(auth, "expired@example.test", expired)).status, 403);
-    assert.equal((await rawSignUp(auth, "canceled@example.test", canceled)).status, 403);
+    assert.equal(
+      (await rawSignUp(auth, { email: "expired@example.test", invitation: expired })).status,
+      403,
+    );
+    assert.equal(
+      (await rawSignUp(auth, { email: "canceled@example.test", invitation: canceled })).status,
+      403,
+    );
     const reused = await seedInvitation(url, "reused@example.test", "pending");
-    assert.equal((await rawSignUp(auth, "reused@example.test", reused)).status, 200);
-    assert.equal((await rawSignUp(auth, "reused@example.test", reused)).status, 403);
-    await auth.close();
+    assert.equal(
+      (await rawSignUp(auth, { email: "reused@example.test", invitation: reused })).status,
+      200,
+    );
+    assert.equal(
+      (await rawSignUp(auth, { email: "reused@example.test", invitation: reused })).status,
+      403,
+    );
   }, 120_000);
 
   it("serializes concurrent signups for one invitation at the public boundary", async () => {
     const { auth, url } = await startAuth("invite_only");
     const invitation = await seedInvitation(url, "racing@example.test", "pending");
     const responses = await Promise.all([
-      rawSignUp(auth, "racing@example.test", invitation),
-      rawSignUp(auth, "racing@example.test", invitation),
+      rawSignUp(auth, { email: "racing@example.test", invitation }),
+      rawSignUp(auth, { email: "racing@example.test", invitation }),
     ]);
     assert.deepEqual(
       responses.map(({ status }) => status).sort((left, right) => left - right),
       [200, 403],
     );
     assert.equal(await userCount(url), 2);
-    await auth.close();
   }, 120_000);
 
   it("admits raw and server-function signup in open mode", async () => {
     const { auth } = await startAuth("open");
-    assert.equal((await rawSignUp(auth, "raw-open@example.test")).status, 200);
-    await auth.signUpEmail!(
+    assert.equal((await rawSignUp(auth, { email: "raw-open@example.test" })).status, 200);
+    await auth.signUpEmail(
       { name: "Open", email: "function-open@example.test", password: "long-password-123" },
       originHeaders(),
     );
-    await auth.close();
   }, 120_000);
 
   it("refuses raw and server-function signup from a disposable email domain in open mode", async () => {
@@ -158,7 +169,7 @@ describe("registration policy boundary", () => {
     assert.equal((await googleSignIn(auth, "new-google@example.test")).status, 200);
     assert.equal(await userCount(url), 1);
 
-    assert.equal((await rawSignUp(auth, "password@example.test")).status, 200);
+    assert.equal((await rawSignUp(auth, { email: "password@example.test" })).status, 200);
     const unverified = await googleSignIn(auth, "password@example.test");
     assert.equal(unverified.status, 401);
     assert.equal(await failureMessage(unverified), "account not linked");
@@ -172,7 +183,6 @@ describe("registration policy boundary", () => {
       "google",
     ]);
     assert.equal(await userCount(url), 2);
-    await auth.close();
   }, 120_000);
 
   it("refuses new social accounts when registration is disabled and still signs existing people in", async () => {
@@ -185,7 +195,6 @@ describe("registration policy boundary", () => {
     await seedUser(url, "existing@example.test");
     assert.equal((await googleSignIn(auth, "existing@example.test")).status, 200);
     assert.deepEqual(await accountProviders(url, "existing@example.test"), ["google"]);
-    await auth.close();
   }, 120_000);
 
   it("admits a social sign-up on an invite-only Hub only through a live invitation for that email", async () => {
@@ -205,7 +214,6 @@ describe("registration policy boundary", () => {
       200,
     );
     assert.equal(await userCount(url), 2);
-    await auth.close();
   }, 120_000);
 
   it("sends a social sign-in back to the same-origin page it started from", async () => {
@@ -242,7 +250,6 @@ describe("registration policy boundary", () => {
     ]) {
       assert.equal((await socialSignIn(auth, "github", elsewhere)).status, 400, elsewhere);
     }
-    await auth.close();
   }, 120_000);
 
   it("sends a provider failure after the token exchange to the sign-in card", async () => {
@@ -257,7 +264,6 @@ describe("registration policy boundary", () => {
     );
     assert.equal(returned.status, 302);
     assert.equal(returned.headers.get("location"), "/?error=internal_server_error");
-    await auth.close();
   }, 120_000);
 
   it("keeps social routes closed for providers this Hub has not configured", async () => {
@@ -269,7 +275,6 @@ describe("registration policy boundary", () => {
       );
       assert.equal(callback.status, 404);
     }
-    await closed.auth.close();
 
     const githubOnly = await startAuth("open", { github: SOCIAL_SIGN_IN.github! });
     assert.equal((await socialSignIn(githubOnly.auth, "google", "/")).status, 404);
@@ -277,7 +282,6 @@ describe("registration policy boundary", () => {
       new Request("http://localhost:3000/api/auth/callback/google?state=x&code=y"),
     );
     assert.equal(googleCallback.status, 404);
-    await githubOnly.auth.close();
   }, 120_000);
 
   function startAuth(
@@ -290,18 +294,6 @@ describe("registration policy boundary", () => {
     });
   }
 });
-
-async function rawSignUp(auth: AuthServer, email: string, invitation?: string): Promise<Response> {
-  const url = new URL("http://localhost:3000/api/auth/sign-up/email");
-  if (invitation !== undefined) url.searchParams.set("invitation", invitation);
-  return auth.handle(
-    new Request(url, {
-      method: "POST",
-      headers: { origin: "http://localhost:3000", "content-type": "application/json" },
-      body: JSON.stringify({ name: "Policy User", email, password: "long-password-123" }),
-    }),
-  );
-}
 
 /**
  * Google and GitHub with the clients Hub reads from its environment. Google signs in through its

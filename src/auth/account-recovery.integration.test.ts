@@ -7,7 +7,7 @@ import { embeddedDatabaseRuntime } from "../db/runtime/index.js";
 import { createDatabase } from "../db/pg.js";
 import { composeEntitlements } from "./entitlements.js";
 import { createAuthServer } from "./server.js";
-import type { AccountMailer } from "./account-emails.js";
+import { RecordingAccountMailer } from "../test-utils/recording-account-mailer.js";
 import { z } from "zod";
 import type { AuthServer } from "./server.js";
 import { isAPIError } from "better-auth/api";
@@ -150,21 +150,6 @@ describe("verified account recovery boundary", () => {
     120_000,
   );
 });
-
-class RecordingAccountMailer implements AccountMailer {
-  readonly verifications: { url: string }[] = [];
-  readonly passwordResets: { url: string }[] = [];
-
-  sendVerificationEmail(email: { url: string }): Promise<void> {
-    this.verifications.push({ url: email.url });
-    return Promise.resolve();
-  }
-
-  sendPasswordReset(email: { url: string }): Promise<void> {
-    this.passwordResets.push({ url: email.url });
-    return Promise.resolve();
-  }
-}
 
 async function post(
   auth: AuthServer,

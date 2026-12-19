@@ -36,21 +36,67 @@ export function authServerFixture(postgres: () => StartedPostgreSqlContainer) {
         policy: { registrationMode, organizationCreation: "disabled", bootstrap: undefined },
         ...options,
       });
-      let closed = false;
-      const close = async () => {
-        if (closed) return;
-        closed = true;
+      closers.push(async () => {
         await auth.close();
         await entitlements.close();
         await database.close();
-      };
-      closers.push(close);
-      return { auth: { ...auth, close }, url };
+      });
+      return { auth: requireBrowserEntryPoints(auth), url };
     },
     async closeAll() {
       await Promise.all(closers.splice(0).map((close) => close()));
     },
   };
+}
+
+/** What the browser's server functions call; a Hub that serves a browser always has them. */
+export type BrowserAuthServer = AuthServer &
+  Required<
+    Pick<
+      AuthServer,
+      "browserAccount" | "signInEmail" | "signUpEmail" | "requestPasswordReset" | "resetPassword"
+    >
+  >;
+
+function hasBrowserEntryPoints(auth: AuthServer): auth is BrowserAuthServer {
+  return (
+    auth.browserAccount !== undefined &&
+    auth.signInEmail !== undefined &&
+    auth.signUpEmail !== undefined &&
+    auth.requestPasswordReset !== undefined &&
+    auth.resetPassword !== undefined
+  );
+}
+
+function requireBrowserEntryPoints(auth: AuthServer): BrowserAuthServer {
+  if (!hasBrowserEntryPoints(auth)) {
+    throw new Error("the auth server under test has no browser entry points");
+  }
+  return auth;
+}
+
+/** The raw HTTP sign-up. A token travels as Better Auth's captcha header, an invitation in the query. */
+export function rawSignUp(
+  auth: AuthServer,
+  {
+    email,
+    invitation,
+    captchaToken,
+  }: { email: string; invitation?: string; captchaToken?: string },
+): Promise<Response> {
+  const url = new URL("http://localhost:3000/api/auth/sign-up/email");
+  if (invitation !== undefined) url.searchParams.set("invitation", invitation);
+  return auth.handle(
+    new Request(url, {
+      method: "POST",
+      headers: {
+        origin: "http://localhost:3000",
+        "content-type": "application/json",
+        ...(captchaToken === undefined ? {} : { "x-captcha-response": captchaToken }),
+      },
+      body: JSON.stringify({ name: "Policy User", email, password: "long-password-123" }),
+    }),
+  );
 }
 
 export async function userCount(url: string): Promise<number> {

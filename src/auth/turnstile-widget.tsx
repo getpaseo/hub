@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-import { loadTurnstile } from "./turnstile-script.js";
+import { loadTurnstile, type TurnstileApi } from "./turnstile-script.js";
 
 /**
  * Cloudflare's check, inside the sign-up form. It reports a token once the visitor passes, and
@@ -19,13 +19,13 @@ export function TurnstileWidget({
   const [unavailable, setUnavailable] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    let widgetId: string | undefined;
+    let rendered: { turnstile: TurnstileApi; widgetId: string } | undefined;
     const mount = async () => {
       try {
         const turnstile = await loadTurnstile();
         const host = container.current;
         if (cancelled || host === null) return;
-        widgetId = turnstile.render(host, {
+        const widgetId = turnstile.render(host, {
           sitekey: siteKey,
           theme: "dark",
           size: "flexible",
@@ -34,9 +34,10 @@ export function TurnstileWidget({
           "expired-callback": () => onToken(undefined),
           "error-callback": () => {
             onToken(undefined);
-            if (widgetId !== undefined) turnstile.reset(widgetId);
+            turnstile.reset(widgetId);
           },
         });
+        rendered = { turnstile, widgetId };
       } catch {
         if (!cancelled) setUnavailable(true);
       }
@@ -45,7 +46,7 @@ export function TurnstileWidget({
     return () => {
       cancelled = true;
       onToken(undefined);
-      if (widgetId !== undefined) window.turnstile?.remove(widgetId);
+      rendered?.turnstile.remove(rendered.widgetId);
     };
   }, [siteKey, onToken]);
   return (

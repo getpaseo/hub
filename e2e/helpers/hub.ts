@@ -95,6 +95,8 @@ export interface BuiltApplicationOptions {
   environmentApps?: readonly ("github" | "slack" | "discord" | "linear")[];
   /** Configures Google and GitHub sign-in with fixture OAuth clients. Default: neither. */
   socialSignIn?: boolean;
+  /** Asks sign-up for Cloudflare Turnstile, verified by a stand-in siteverify inside the app. */
+  turnstile?: boolean;
   /** Run the built app with direct local TLS for provider journeys that require real HTTPS. */
   https?: boolean;
   /** Terminate HTTPS at a trusted proxy and intentionally omit PASEO_HUB_APP_URL. */
@@ -108,6 +110,31 @@ export interface BuiltApplicationOptions {
    * plan). Default: unconfigured. */
   billing?: boolean;
 }
+
+/** Cloudflare's script, reduced to a widget with a button for each verdict the visitor can earn. */
+const FAKE_TURNSTILE_SCRIPT = `
+window.turnstile = {
+  count: 0,
+  hosts: {},
+  render(host, options) {
+    const id = "fake-" + this.count++;
+    this.hosts[id] = host;
+    for (const [label, token] of [["Pass the check", "e2e-human"], ["Fail the check", "e2e-refused"]]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.addEventListener("click", () => options.callback(token));
+      host.appendChild(button);
+    }
+    return id;
+  },
+  reset() {},
+  remove(id) {
+    this.hosts[id].replaceChildren();
+    delete this.hosts[id];
+  },
+};
+`;
 
 async function expectSocialSignInOptions(page: Page): Promise<void> {
   await expect(page.getByRole("button", { name: /^Continue with / })).toHaveText([
@@ -716,6 +743,77 @@ export class PaseoHub {
       await expect(page).toHaveURL(`${deepLink}&error=access_denied`);
       await expect(page.getByRole("alert")).toHaveText("Sign-in was canceled");
       await expectSocialSignInOptions(page);
+    } finally {
+      await context.close();
+    }
+  }
+
+  /**
+   * The sign-up form with Cloudflare's widget in it. Cloudflare's script is replaced by a widget
+   * the test controls; the application checks its tokens against a stand-in siteverify that
+   * accepts only `e2e-human`.
+   */
+  async proveSignUpTurnstileJourney(account: Account): Promise<void> {
+    const application = await this.startApplication({
+      databaseProfile: "fresh",
+      registrationMode: "open",
+      turnstile: true,
+    });
+    const context = await this.browser.newContext();
+    const page = await context.newPage();
+    await page.route("https://challenges.cloudflare.com/turnstile/v0/api.js**", (route) =>
+      route.fulfill({ contentType: "text/javascript", body: FAKE_TURNSTILE_SCRIPT }),
+    );
+    const accountCount = async () =>
+      (
+        await application.query(`select count(*)::integer as count from "user" where email = $1`, [
+          account.email.toLowerCase(),
+        ])
+      )[0]?.["count"];
+    try {
+      await page.goto(application.origin);
+      const verification = page.getByRole("group", { name: "Human verification" });
+      await expect(verification).toHaveCount(0);
+
+      await page.getByRole("button", { name: "Create an account" }).click();
+      const form = page.getByRole("form", { name: "Create account" });
+      await expect(verification).toBeVisible();
+      await form.getByLabel("Name").fill(account.name);
+      await form.getByLabel("Email").fill(account.email);
+      await form.getByLabel("Password").fill(account.password);
+
+      // a submit before the check is passed waits for it
+      await form.getByRole("button", { name: "Create account" }).click();
+      await expect(page.getByRole("alert")).toHaveText(
+        "Complete the verification to create your account",
+      );
+      expect(await accountCount()).toBe(0);
+
+      // a token Cloudflare refuses is reported, and the check starts over
+      await verification.getByRole("button", { name: "Fail the check" }).click();
+      await form.getByRole("button", { name: "Create account" }).click();
+      await expect(page.getByRole("alert")).toHaveText(
+        "Hub couldn't verify that you're human. Complete the check and submit again",
+      );
+      expect(await accountCount()).toBe(0);
+      await expect(verification.getByRole("button", { name: "Pass the check" })).toHaveCount(1);
+
+      // the refused token is not sent again
+      await form.getByRole("button", { name: "Create account" }).click();
+      await expect(page.getByRole("alert")).toHaveText(
+        "Complete the verification to create your account",
+      );
+
+      // a passed check creates the account
+      await verification.getByRole("button", { name: "Pass the check" }).click();
+      await form.getByRole("button", { name: "Create account" }).click();
+      await expect(page.getByRole("heading", { name: "Check your email" })).toBeVisible();
+      expect(await accountCount()).toBe(1);
+
+      // sign-in never shows the check
+      await page.getByRole("button", { name: "Back to sign in" }).click();
+      await expect(page.getByRole("form", { name: "Sign in" })).toBeVisible();
+      await expect(verification).toHaveCount(0);
     } finally {
       await context.close();
     }

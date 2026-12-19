@@ -240,6 +240,7 @@ interface ApplicationEnvironmentInput {
   providerApplications?: boolean;
   environmentApps?: readonly ("github" | "slack" | "discord" | "linear")[];
   socialSignIn?: BuiltApplicationOptions["socialSignIn"];
+  turnstile?: BuiltApplicationOptions["turnstile"];
   machineKeyFile: string;
   databaseProfile?: BuiltApplicationOptions["databaseProfile"];
   bootstrap?: BuiltApplicationOptions["bootstrap"];
@@ -286,6 +287,12 @@ function applicationEnvironment(input: ApplicationEnvironmentInput): NodeJS.Proc
           PASEO_AUTH_GOOGLE_CLIENT_SECRET: "e2e-google-secret",
           PASEO_AUTH_GITHUB_CLIENT_ID: "e2e-github-client",
           PASEO_AUTH_GITHUB_CLIENT_SECRET: "e2e-github-secret",
+        }
+      : {}),
+    ...(input.turnstile === true
+      ? {
+          PASEO_HUB_TURNSTILE_SITE_KEY: "e2e-turnstile-site-key",
+          PASEO_HUB_TURNSTILE_SECRET_KEY: "e2e-turnstile-secret",
         }
       : {}),
     ...(input.bootstrap === undefined
