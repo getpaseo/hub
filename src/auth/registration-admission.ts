@@ -91,8 +91,7 @@ export class RegistrationAdmission {
    */
   async admitsProviderSignup(email: string, invitationId: string | undefined): Promise<boolean> {
     if (this.policy.registrationMode === "open") return true;
-    if (invitationId === undefined) return false;
-    return this.isAdmitted(email, invitationId);
+    return this.holdsInvitation(email, invitationId);
   }
 
   async lockInvitation(client: TransactionHandle, invitationId: string): Promise<void> {
