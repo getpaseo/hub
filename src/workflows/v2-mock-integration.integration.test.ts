@@ -16,7 +16,7 @@ import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
 import { EntitlementsService } from "../entitlements/service.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import { createMockWorkflowIntegration } from "../integrations/mock/index.js";
-import { DispatchedManualRunSchema } from "../public-api/contracts.js";
+import { DispatchedManualRunSchema, ProblemSchema } from "../public-api/contracts.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
 import { OrganizationTriggerStore } from "../triggers/store.js";
 
@@ -129,6 +129,23 @@ async function createMockIntegrationHarness(options: {
           body: JSON.stringify(body),
         }),
       );
+    },
+    /** Installs the simulated-factory workflow through the public API. */
+    async installFactory() {
+      const response = await this.postApi("/api/v1/triggers/install", keyA.secret, {
+        yaml: FULL_MOCK_WORKFLOW_YAML,
+      });
+      assert.equal(response.status, 201, await response.clone().text());
+    },
+    /** Dispatches a manual run of the simulated factory for one PR. */
+    dispatchFactory(deliveryKey: string, pr: string) {
+      return this.postApi("/api/v1/manual-runs", keyA.secret, {
+        projectSlug: "ignored",
+        trigger: "simulated-factory",
+        actor: "mo",
+        deliveryKey,
+        input: { pr },
+      });
     },
     async close() {
       await app.hub.stop();
@@ -411,6 +428,37 @@ describe("Workflows v2 mock integration (PGlite)", () => {
       const detail = await fx.database.activity.findRun(fx.orgA, runId, fx.getNow());
       assert.ok(detail !== undefined);
       assert.equal(detail.steps.length, 7);
+      assert.deepEqual(
+        detail.steps.map(({ stepId, outcome }) => ({ stepId, outcome })),
+        allSteps.map(({ stepId, outcome }) => ({ stepId, outcome })),
+      );
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("tells a caller their dispatch was ignored because the subject already has an active run", async () => {
+    const fx = await createMockIntegrationHarness({ enableTestWorkflowIntegration: true });
+    try {
+      await fx.installFactory();
+      const dispatch = (deliveryKey: string) => fx.dispatchFactory(deliveryKey, "321");
+
+      const first = await dispatch("first");
+      assert.equal(first.status, 200);
+      const { triggerRunId } = DispatchedManualRunSchema.parse(await first.json());
+      await fx.app.hub.processWorkflowOutbox();
+
+      // Replaying the accepted delivery answers with its own run, not an ignored dispatch.
+      const replay = await dispatch("first");
+      assert.equal(replay.status, 200, await replay.clone().text());
+      assert.equal(DispatchedManualRunSchema.parse(await replay.json()).triggerRunId, triggerRunId);
+
+      const ignored = await dispatch("second");
+      assert.equal(ignored.status, 409, await ignored.clone().text());
+      const problem = ProblemSchema.parse(await ignored.json());
+      assert.equal(problem.code, "dispatch_conflict");
+      assert.match(problem.detail, /active run already exists for this subject/);
+      assert.doesNotMatch(problem.detail, /retry/i);
     } finally {
       await fx.close();
     }
@@ -419,18 +467,9 @@ describe("Workflows v2 mock integration (PGlite)", () => {
   it("completes mock.wait with timeout_outcome and { timed_out: true } on real timeout", async () => {
     const fx = await createMockIntegrationHarness({ enableTestWorkflowIntegration: true });
     try {
-      const installRes = await fx.postApi("/api/v1/triggers/install", fx.secretA, {
-        yaml: FULL_MOCK_WORKFLOW_YAML,
-      });
-      assert.equal(installRes.status, 201, await installRes.clone().text());
+      await fx.installFactory();
 
-      const manualRes = await fx.postApi("/api/v1/manual-runs", fx.secretA, {
-        projectSlug: "ignored",
-        trigger: "simulated-factory",
-        actor: "mo",
-        deliveryKey: "mock-timeout-1",
-        input: { pr: "456" },
-      });
+      const manualRes = await fx.dispatchFactory("mock-timeout-1", "456");
       assert.equal(manualRes.status, 200);
       const { triggerRunId } = DispatchedManualRunSchema.parse(await manualRes.json());
 

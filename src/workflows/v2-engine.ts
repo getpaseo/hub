@@ -315,7 +315,7 @@ export class WorkflowV2Engine {
       },
       outputContext: { provider: "manual" },
     });
-    await this.acceptAndEnqueueRun(
+    const ignored = await this.acceptAndEnqueueRun(
       database,
       scopedStore,
       workflowIr,
@@ -323,7 +323,10 @@ export class WorkflowV2Engine {
       rawInputs,
       event.providerEventReceiptId,
     );
-    return { providerEventReceiptId: event.providerEventReceiptId };
+    return {
+      providerEventReceiptId: event.providerEventReceiptId,
+      ...(ignored ? { ignored: true as const } : {}),
+    };
   }
 
   private async acceptAndEnqueueRun(
@@ -333,7 +336,7 @@ export class WorkflowV2Engine {
     event: NormalizedIntegrationEvent,
     providedInputs: Readonly<Record<string, WorkflowJsonValue>>,
     providerEventReceiptId: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const inputs = resolveInputsWithDefaults(workflowIr, providedInputs);
     const subjectData = event.subject?.data ?? {};
     const subjectKey = resolveSubjectKey(workflowIr, event, inputs, subjectData);
@@ -351,20 +354,24 @@ export class WorkflowV2Engine {
       now,
     });
 
-    if (accepted.action === "ignored" || accepted.action === "queued") {
-      return;
+    if (accepted.action === "ignored") {
+      return true;
+    }
+    if (accepted.action === "queued") {
+      return false;
     }
     if (accepted.action === "signal") {
       const enqueued = await database.enqueueV2WorkflowSignal(accepted.existingRun.id, event, now);
       if (enqueued) {
         await database.markProviderEventWaitSignal(providerEventReceiptId);
       }
-      return;
+      return false;
     }
     if (accepted.action === "replaced") {
       await this.cleanupSupersededRun(database, accepted.cancelledRun, scopedStore);
     }
     await database.wakeWorkflowRun(accepted.run.id, now);
+    return false;
   }
 
   private async cleanupSupersededRun(

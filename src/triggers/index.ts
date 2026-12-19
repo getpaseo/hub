@@ -19,6 +19,8 @@ export interface ExternalTrigger {
 
 export interface TriggerDispatchOutcome {
   providerEventReceiptId: string;
+  /** The workflow took the event but started no run for it, as `subject.on_conflict: ignore` does. */
+  ignored?: true;
 }
 
 export type TriggerHandler = (

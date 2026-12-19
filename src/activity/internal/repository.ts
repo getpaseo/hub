@@ -289,7 +289,7 @@ export class ActivityRepository implements ActivityStore {
     );
     if (row === undefined) return undefined;
     const steps = await this.runtime.query<StepRow>(
-      `select steps.id, steps.step_id, steps.ordinal, steps.status, steps.failure_reason,
+      `select steps.id, steps.step_id, steps.ordinal, steps.status, steps.failure_reason, steps.outcome,
               steps.started_at, steps.completed_at,
               ${previewColumns("output_printed", "output")},
               executions.id as execution_id, executions.daemon_agent_id,
@@ -679,6 +679,7 @@ interface StepRow extends Record<string, unknown> {
   ordinal: number;
   status: ActivityStep["status"];
   failure_reason: string | null;
+  outcome: string | null;
   started_at: Date | null;
   completed_at: Date | null;
   output_preview: string | null;
@@ -702,6 +703,7 @@ function toStep(row: StepRow): ActivityStep {
     ordinal: row.ordinal,
     status: row.status,
     failureReason: row.failure_reason,
+    outcome: row.outcome,
     startedAt: row.started_at,
     completedAt: row.completed_at,
     output:

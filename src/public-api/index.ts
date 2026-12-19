@@ -660,6 +660,14 @@ function manualRunResponse(requestId: string, result: DispatchManualRunResult): 
         "Run not dispatched",
         "The durable event exists but no matching run is available yet. Retry with the same deliveryKey.",
       );
+    case "subject_run_active":
+      return problem(
+        requestId,
+        409,
+        "dispatch_conflict",
+        "Run not dispatched",
+        "An active run already exists for this subject, so the workflow ignored this dispatch. Dispatch again after that run finishes.",
+      );
     case "infrastructure_unavailable":
       return infrastructureProblem(requestId);
   }
@@ -802,19 +810,22 @@ function isValidationResult(result: PublicOperationResult): result is ValidateCo
   ].includes(result.status);
 }
 
+const MANUAL_RUN_STATUSES = {
+  dispatched: true,
+  project_not_found: true,
+  actor_forbidden: true,
+  daemon_offline: true,
+  expected_configuration_not_current: true,
+  configuration_not_found: true,
+  trigger_not_found: true,
+  invalid_input: true,
+  dispatch_conflict: true,
+  subject_run_active: true,
+  infrastructure_unavailable: true,
+} satisfies Record<DispatchManualRunResult["status"], true>;
+
 function isManualRunResult(result: PublicOperationResult): result is DispatchManualRunResult {
-  return [
-    "dispatched",
-    "project_not_found",
-    "actor_forbidden",
-    "daemon_offline",
-    "expected_configuration_not_current",
-    "configuration_not_found",
-    "trigger_not_found",
-    "invalid_input",
-    "dispatch_conflict",
-    "infrastructure_unavailable",
-  ].includes(result.status);
+  return Object.hasOwn(MANUAL_RUN_STATUSES, result.status);
 }
 
 function isEnrollmentResult(result: PublicOperationResult): result is IssueEnrollmentTokenResult {

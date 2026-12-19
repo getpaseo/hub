@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
+import {
+  ProjectConfigurationStore,
+  validateHubBundleForOrganization,
+} from "../configuration/store.js";
 import { createMemoryDatabase } from "../db/memory.js";
 import { acceptingAgentValidator } from "../test-utils/agent-validator.js";
 import { enrollTestDaemon } from "../test-utils/project-configuration.js";
 import { OrganizationTriggerStore } from "../triggers/store.js";
 import { createDatabasePublicOperationRepository } from "./database-adapter.js";
+import { createPublicOperations } from "./index.js";
 
 describe("public manual-run project resolution", () => {
   it("prefers an organization trigger runtime and retains the legacy project fallback", async () => {
@@ -58,6 +63,47 @@ describe("public manual-run project resolution", () => {
       ),
       { status: "disabled" },
     );
+  });
+});
+
+describe("public manual-run dispatch without a run", () => {
+  const authorization = {
+    kind: "apiKey" as const,
+    credentialId: "key",
+    organizationId: "org",
+    scopes: ["runs:dispatch" as const],
+  };
+
+  async function dispatchWith(outcome: { ignored?: true }) {
+    const database = createMemoryDatabase({ organizationIds: ["org"] });
+    await enrollTestDaemon(database, "org");
+    await new OrganizationTriggerStore(database, "org", acceptingAgentValidator()).save({
+      yaml: triggerYaml(true),
+      userId: null,
+    });
+    const operations = createPublicOperations(createDatabasePublicOperationRepository(database), {
+      configurationForProject: (projectId) => new ProjectConfigurationStore(database, projectId),
+      validateBundleForOrganization: (organizationId, bundle) =>
+        validateHubBundleForOrganization(database, organizationId, bundle),
+      dispatchManualEvent: () => Promise.resolve({ providerEventReceiptId: "no-run", ...outcome }),
+    });
+    return operations.dispatchManualRun(authorization, {
+      projectSlug: "default",
+      trigger: "deploy",
+      actor: "mo",
+      deliveryKey: "key-1",
+      input: {},
+    });
+  }
+
+  it("keeps the retry answer when the receipt has no run yet", async () => {
+    assert.deepEqual(await dispatchWith({}), { status: "dispatch_conflict" });
+  });
+
+  it("says the dispatch was ignored when the subject already has an active run", async () => {
+    assert.deepEqual(await dispatchWith({ ignored: true }), {
+      status: "subject_run_active",
+    });
   });
 });
 

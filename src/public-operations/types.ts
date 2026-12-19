@@ -2,6 +2,7 @@ import type { ApiKeyScope } from "../auth/api-key-contract.js";
 import type { HubBundleFile } from "../config/bundle.js";
 import type { TriggerRunRecord } from "../db/types.js";
 import type { DeploymentProjectResolution } from "../project-deployments/index.js";
+import type { TriggerDispatchOutcome } from "../triggers/index.js";
 
 export interface PublicAuthorization {
   kind: "apiKey" | "cliCredential";
@@ -123,6 +124,7 @@ export type DispatchManualRunResult =
       issues: readonly DomainIssue[];
     }
   | { status: "dispatch_conflict" }
+  | { status: "subject_run_active" }
   | InfrastructureUnavailable;
 
 export type IssueEnrollmentTokenResult =
@@ -274,5 +276,5 @@ export interface PublicOperationCapabilities {
     deliveryId: string;
     receivedAt: Date;
     payload: unknown;
-  }): Promise<{ providerEventReceiptId: string } | void>;
+  }): Promise<TriggerDispatchOutcome | void>;
 }

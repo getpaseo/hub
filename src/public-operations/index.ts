@@ -284,7 +284,11 @@ async function dispatchManualRun(
   const providerEventReceiptId = outcome?.providerEventReceiptId;
   if (providerEventReceiptId === undefined) return { status: "dispatch_conflict" };
   const run = await repository.findManualRun(providerEventReceiptId, input.trigger);
-  if (run === undefined) return { status: "dispatch_conflict" };
+  if (run === undefined) {
+    return outcome?.ignored === true
+      ? { status: "subject_run_active" }
+      : { status: "dispatch_conflict" };
+  }
   if (run.outcome === "rejected") {
     return {
       status: "invalid_input",

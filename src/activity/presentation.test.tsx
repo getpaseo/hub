@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { resourceLabel, runSession, sessionLink, sessionVisibility } from "./presentation.js";
+import {
+  resourceLabel,
+  runSession,
+  sessionLink,
+  sessionVisibility,
+  stepSecondary,
+} from "./presentation.js";
 
 const agent = (daemonAgentId: string | null) => ({ execution: { id: "execution", daemonAgentId } });
 
@@ -61,4 +67,18 @@ describe("sessionVisibility", () => {
       expect(note).toContain("Hub skips archiving if another run is using the agent");
     },
   );
+});
+
+describe("stepSecondary", () => {
+  it("shows the outcome a v2 step reported, and the failure after it", () => {
+    expect(stepSecondary({ outcome: "red", failureReason: null })).toBe("Outcome: red");
+    expect(stepSecondary({ outcome: "red", failureReason: "lint failed" })).toBe(
+      "Outcome: red · lint failed",
+    );
+  });
+
+  it("leaves a v1 step as it was", () => {
+    expect(stepSecondary({ outcome: null, failureReason: null })).toBeUndefined();
+    expect(stepSecondary({ outcome: null, failureReason: "agent crashed" })).toBe("agent crashed");
+  });
 });
