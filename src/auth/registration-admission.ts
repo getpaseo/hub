@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { InstanceAuthPolicy } from "./instance-policy.js";
 import { normalizeEmail } from "./instance-policy.js";
 import { reportFailure } from "../failures/index.js";
+import { isDisposableEmail } from "./disposable-email.js";
 
 const signupEmailBody = z.object({ email: z.string().email() }).passthrough();
 const INVITATION_LOCK_PREFIX = "paseo:invitation:";
@@ -61,7 +62,13 @@ export class RegistrationAdmission {
     invitationId: string | undefined,
     action: () => Promise<T>,
   ): Promise<T> {
-    if (this.policy.registrationMode === "open") return action();
+    if (this.policy.registrationMode === "open") {
+      // A live invitation is an operator choosing this address, so it outranks the domain.
+      if (isDisposableEmail(email) && !(await this.holdsInvitation(email, invitationId))) {
+        throw new DisposableEmailError();
+      }
+      return action();
+    }
     if (invitationId === undefined) throw new RegistrationAdmissionError();
     const lockKey = invitationLockName(invitationId);
     return this.locks.withLock(lockKey, async () => {
@@ -88,6 +95,10 @@ export class RegistrationAdmission {
     await this.locks.withTxLock(client, invitationLockName(invitationId));
   }
 
+  private async holdsInvitation(email: string, invitationId: string | undefined): Promise<boolean> {
+    return invitationId !== undefined && (await this.isAdmitted(email, invitationId));
+  }
+
   private async isAdmitted(email: string, invitationId: string): Promise<boolean> {
     if (this.policy.registrationMode === "disabled") return false;
     const result = await this.pool.query(
@@ -104,5 +115,12 @@ export class RegistrationAdmissionError extends Error {
   constructor() {
     super("registration is not available");
     this.name = "RegistrationAdmissionError";
+  }
+}
+
+export class DisposableEmailError extends Error {
+  constructor() {
+    super("Disposable email addresses are not allowed");
+    this.name = "DisposableEmailError";
   }
 }

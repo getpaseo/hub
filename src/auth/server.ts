@@ -19,7 +19,11 @@ import {
   PASSWORD_MIN_LENGTH,
   type InstanceAuthPolicy,
 } from "./instance-policy.js";
-import { RegistrationAdmission, RegistrationAdmissionError } from "./registration-admission.js";
+import {
+  DisposableEmailError,
+  RegistrationAdmission,
+  RegistrationAdmissionError,
+} from "./registration-admission.js";
 import type {
   OrganizationResourceReader,
   OrganizationResources,
@@ -300,6 +304,12 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
           .catch((error: unknown) => {
             if (error instanceof RegistrationAdmissionError) {
               return Response.json({ error: "registration_closed" }, { status: 403 });
+            }
+            if (error instanceof DisposableEmailError) {
+              return Response.json(
+                { error: "disposable_email", message: error.message },
+                { status: 400 },
+              );
             }
             throw error;
           });

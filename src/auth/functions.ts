@@ -11,6 +11,7 @@ import {
   organizationRoleSchema,
 } from "./organization-contract.js";
 import { PASSWORD_MIN_LENGTH } from "./instance-policy.js";
+import { DisposableEmailError } from "./registration-admission.js";
 import { API_KEY_SCOPES, apiKeyScopeSchema } from "./api-key-contract.js";
 import { parseEntitlementDenial, type EntitlementDenialPayload } from "../entitlements/denial.js";
 
@@ -141,6 +142,14 @@ export const signUp = createServerFn({ method: "POST" })
       );
       return respondOk({ state });
     } catch (error) {
+      if (error instanceof DisposableEmailError) {
+        return respondWithFailure(
+          error,
+          accountContext("auth.sign_up"),
+          { fallback: error.message },
+          { kind: "validation" },
+        );
+      }
       return respondWithFailure(error, accountContext("auth.sign_up"), {
         fallback:
           "Hub couldn't create the account. Check the invitation and registration settings, then submit again.",
