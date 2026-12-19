@@ -130,6 +130,23 @@ async function createMockIntegrationHarness(options: {
         }),
       );
     },
+    /** Installs the simulated-factory workflow through the public API. */
+    async installFactory() {
+      const response = await this.postApi("/api/v1/triggers/install", keyA.secret, {
+        yaml: FULL_MOCK_WORKFLOW_YAML,
+      });
+      assert.equal(response.status, 201, await response.clone().text());
+    },
+    /** Dispatches a manual run of the simulated factory for one PR. */
+    dispatchFactory(deliveryKey: string, pr: string) {
+      return this.postApi("/api/v1/manual-runs", keyA.secret, {
+        projectSlug: "ignored",
+        trigger: "simulated-factory",
+        actor: "mo",
+        deliveryKey,
+        input: { pr },
+      });
+    },
     async close() {
       await app.hub.stop();
       await database.close();
@@ -423,18 +440,8 @@ describe("Workflows v2 mock integration (PGlite)", () => {
   it("tells a caller their dispatch was ignored because the subject already has an active run", async () => {
     const fx = await createMockIntegrationHarness({ enableTestWorkflowIntegration: true });
     try {
-      const installRes = await fx.postApi("/api/v1/triggers/install", fx.secretA, {
-        yaml: FULL_MOCK_WORKFLOW_YAML,
-      });
-      assert.equal(installRes.status, 201, await installRes.clone().text());
-      const dispatch = (deliveryKey: string) =>
-        fx.postApi("/api/v1/manual-runs", fx.secretA, {
-          projectSlug: "ignored",
-          trigger: "simulated-factory",
-          actor: "mo",
-          deliveryKey,
-          input: { pr: "321" },
-        });
+      await fx.installFactory();
+      const dispatch = (deliveryKey: string) => fx.dispatchFactory(deliveryKey, "321");
 
       const first = await dispatch("first");
       assert.equal(first.status, 200);
@@ -460,18 +467,9 @@ describe("Workflows v2 mock integration (PGlite)", () => {
   it("completes mock.wait with timeout_outcome and { timed_out: true } on real timeout", async () => {
     const fx = await createMockIntegrationHarness({ enableTestWorkflowIntegration: true });
     try {
-      const installRes = await fx.postApi("/api/v1/triggers/install", fx.secretA, {
-        yaml: FULL_MOCK_WORKFLOW_YAML,
-      });
-      assert.equal(installRes.status, 201, await installRes.clone().text());
+      await fx.installFactory();
 
-      const manualRes = await fx.postApi("/api/v1/manual-runs", fx.secretA, {
-        projectSlug: "ignored",
-        trigger: "simulated-factory",
-        actor: "mo",
-        deliveryKey: "mock-timeout-1",
-        input: { pr: "456" },
-      });
+      const manualRes = await fx.dispatchFactory("mock-timeout-1", "456");
       assert.equal(manualRes.status, 200);
       const { triggerRunId } = DispatchedManualRunSchema.parse(await manualRes.json());
 
