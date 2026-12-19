@@ -84,8 +84,12 @@ export class RegistrationAdmission {
     });
   }
 
-  /** Whether this Hub lets `email` have a new account, carrying `invitationId` if any. */
-  async admits(email: string, invitationId: string | undefined): Promise<boolean> {
+  /**
+   * Whether this Hub lets a provider (OAuth) sign-in create an account for `email`, carrying
+   * `invitationId` if any. Email sign-up goes through `withAdmission`, which also refuses
+   * disposable domains; provider identities are not held to that rule.
+   */
+  async admitsProviderSignup(email: string, invitationId: string | undefined): Promise<boolean> {
     if (this.policy.registrationMode === "open") return true;
     if (invitationId === undefined) return false;
     return this.isAdmitted(email, invitationId);

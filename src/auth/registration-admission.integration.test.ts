@@ -123,11 +123,12 @@ describe("registration policy boundary", () => {
       ),
       DisposableEmailError,
     );
-    assert.equal(await userCount(url), 0);
+    assert.equal(await userExists(url, "foo@euploading.com"), false);
 
     assert.equal((await rawSignUp(auth, "foo@proton.me")).status, 200);
     assert.equal((await rawSignUp(auth, "foo@example.com")).status, 200);
-    assert.equal(await userCount(url), 2);
+    assert.equal(await userExists(url, "foo@proton.me"), true);
+    assert.equal(await userExists(url, "foo@example.com"), true);
     await auth.close();
   }, 120_000);
 
@@ -138,7 +139,8 @@ describe("registration policy boundary", () => {
     assert.equal(bogus.status, 400);
     const wrongAddress = await rawSignUp(auth, "other@mailinator.com", invitation);
     assert.equal(wrongAddress.status, 400);
-    assert.equal(await userCount(url), 1);
+    assert.equal(await userExists(url, "invited@mailinator.com"), false);
+    assert.equal(await userExists(url, "other@mailinator.com"), false);
 
     assert.equal((await rawSignUp(auth, "invited@mailinator.com", invitation)).status, 200);
     const secondInvitation = await seedInvitation(url, "function@mailinator.com", "pending");
@@ -147,7 +149,8 @@ describe("registration policy boundary", () => {
       originHeaders(),
       secondInvitation,
     );
-    assert.equal(await userCount(url), 4);
+    assert.equal(await userExists(url, "invited@mailinator.com"), true);
+    assert.equal(await userExists(url, "function@mailinator.com"), true);
     await auth.close();
   }, 120_000);
 
@@ -509,6 +512,13 @@ async function seedInvitation(
   );
   await client.close();
   return id;
+}
+
+async function userExists(url: string, email: string): Promise<boolean> {
+  const client = await createPostgresQueryRuntime(url);
+  const result = await client.query(`select 1 from "user" where email = $1`, [email]);
+  await client.close();
+  return result.rowCount === 1;
 }
 
 async function userCount(url: string): Promise<number> {

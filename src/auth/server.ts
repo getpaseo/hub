@@ -219,7 +219,7 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
           // other account Better Auth creates comes from a provider, and is admitted here.
           before: async (user, context) => {
             if (context?.path === "/sign-up/email") return;
-            const admitted = await registration.admits(
+            const admitted = await registration.admitsProviderSignup(
               user.email,
               invitationInReturnPath(await socialReturnPath(context), options.baseURL),
             );
