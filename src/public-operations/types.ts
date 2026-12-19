@@ -123,6 +123,7 @@ export type DispatchManualRunResult =
       issues: readonly DomainIssue[];
     }
   | { status: "dispatch_conflict" }
+  | { status: "subject_run_active" }
   | InfrastructureUnavailable;
 
 export type IssueEnrollmentTokenResult =
@@ -274,5 +275,5 @@ export interface PublicOperationCapabilities {
     deliveryId: string;
     receivedAt: Date;
     payload: unknown;
-  }): Promise<{ providerEventReceiptId: string } | void>;
+  }): Promise<{ providerEventReceiptId: string; ignoredForActiveSubject?: true } | void>;
 }

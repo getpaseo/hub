@@ -214,6 +214,7 @@ describe("activity store", () => {
             {
               stepId: "triage",
               status: "failed",
+              outcome: null,
               output: { text: '{\n    "summary": "partial"\n}', truncated: false },
               execution: {
                 id: EXECUTION,

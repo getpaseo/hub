@@ -160,3 +160,18 @@ export function sessionVisibility(session: {
   }
   return notes.length === 0 ? undefined : notes.join(" ");
 }
+
+/**
+ * The muted line under a step's name: the outcome a version 2 step reported, then why it failed.
+ * A version 1 step has no outcome, so its line is the failure alone.
+ */
+export function stepSecondary(step: {
+  outcome: string | null;
+  failureReason: string | null;
+}): string | undefined {
+  const parts = [
+    step.outcome === null ? null : `Outcome: ${step.outcome}`,
+    step.failureReason,
+  ].filter((part) => part !== null);
+  return parts.length === 0 ? undefined : parts.join(" · ");
+}

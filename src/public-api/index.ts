@@ -660,6 +660,14 @@ function manualRunResponse(requestId: string, result: DispatchManualRunResult): 
         "Run not dispatched",
         "The durable event exists but no matching run is available yet. Retry with the same deliveryKey.",
       );
+    case "subject_run_active":
+      return problem(
+        requestId,
+        409,
+        "dispatch_conflict",
+        "Run not dispatched",
+        "An active run already exists for this subject, so the workflow ignored this dispatch. Dispatch again after that run finishes.",
+      );
     case "infrastructure_unavailable":
       return infrastructureProblem(requestId);
   }
@@ -813,6 +821,7 @@ function isManualRunResult(result: PublicOperationResult): result is DispatchMan
     "trigger_not_found",
     "invalid_input",
     "dispatch_conflict",
+    "subject_run_active",
     "infrastructure_unavailable",
   ].includes(result.status);
 }

@@ -16,7 +16,7 @@ import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
 import { EntitlementsService } from "../entitlements/service.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import { createMockWorkflowIntegration } from "../integrations/mock/index.js";
-import { DispatchedManualRunSchema } from "../public-api/contracts.js";
+import { DispatchedManualRunSchema, ProblemSchema } from "../public-api/contracts.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
 import { OrganizationTriggerStore } from "../triggers/store.js";
 
@@ -411,6 +411,48 @@ describe("Workflows v2 mock integration (PGlite)", () => {
       const detail = await fx.database.activity.findRun(fx.orgA, runId, fx.getNow());
       assert.ok(detail !== undefined);
       assert.equal(detail.steps.length, 7);
+      assert.deepEqual(
+        detail.steps.map((step) => `${step.stepId}:${String(step.outcome)}`),
+        [
+          "triage:ok",
+          "fix:draft",
+          "wait_ci:red",
+          "fix:ready",
+          "wait_ci:green",
+          "cooldown:done",
+          "merge:merged",
+        ],
+      );
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("tells a caller their dispatch was ignored because the subject already has an active run", async () => {
+    const fx = await createMockIntegrationHarness({ enableTestWorkflowIntegration: true });
+    try {
+      const installRes = await fx.postApi("/api/v1/triggers/install", fx.secretA, {
+        yaml: FULL_MOCK_WORKFLOW_YAML,
+      });
+      assert.equal(installRes.status, 201, await installRes.clone().text());
+      const dispatch = (deliveryKey: string) =>
+        fx.postApi("/api/v1/manual-runs", fx.secretA, {
+          projectSlug: "ignored",
+          trigger: "simulated-factory",
+          actor: "mo",
+          deliveryKey,
+          input: { pr: "321" },
+        });
+
+      assert.equal((await dispatch("first")).status, 200);
+      await fx.app.hub.processWorkflowOutbox();
+
+      const ignored = await dispatch("second");
+      assert.equal(ignored.status, 409, await ignored.clone().text());
+      const problem = ProblemSchema.parse(await ignored.json());
+      assert.equal(problem.code, "dispatch_conflict");
+      assert.match(problem.detail, /active run already exists for this subject/);
+      assert.doesNotMatch(problem.detail, /retry/i);
     } finally {
       await fx.close();
     }

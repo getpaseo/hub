@@ -34,6 +34,7 @@ import {
   runStatusTone,
   sessionLink,
   sessionVisibility,
+  stepSecondary,
   stepStatusTone,
   type DropReasonNextStep,
 } from "./presentation.js";
@@ -272,10 +273,7 @@ function RunBody({ run }: { run: ActivityRunDetailView }) {
                       }
                     : {})}
                 >
-                  <TwoLine
-                    primary={stepName(step)}
-                    {...(step.failureReason === null ? {} : { secondary: step.failureReason })}
-                  />
+                  <TwoLine primary={stepName(step)} {...secondaryLine(step)} />
                 </RecordRow>
               ))}
             </RecordList>
@@ -300,6 +298,11 @@ function RunBody({ run }: { run: ActivityRunDetailView }) {
       </Section>
     </>
   );
+}
+
+function secondaryLine(step: ActivityStepView): { secondary?: string } {
+  const secondary = stepSecondary(step);
+  return secondary === undefined ? {} : { secondary };
 }
 
 function stepName(step: ActivityStepView): string {
