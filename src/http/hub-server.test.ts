@@ -51,7 +51,7 @@ afterEach(async () => {
 async function startHubServer(
   runtime: FakeRuntime,
   fetch: (request: Request) => Promise<Response> = async () => new Response("ok"),
-  options: { drainTimeoutMs?: number } = {},
+  options: { drainTimeoutMs?: number; originSecret?: string } = {},
 ) {
   const server = createHubServer({
     fetch,
@@ -249,6 +249,92 @@ describe("hub server shutdown", () => {
 
     assert.deepEqual(await response, { status: 200, body: "finished", connection: "close" });
     assert.equal(runtime.stopped, true);
+  });
+});
+
+describe("origin secret", () => {
+  const secret = "edge-secret-value";
+  const header = "x-paseo-origin-secret";
+
+  async function start(originSecret?: string) {
+    const reached: string[] = [];
+    const started = await startHubServer(
+      new FakeRuntime(),
+      async (request) => {
+        reached.push(new URL(request.url).pathname);
+        return new Response("ok");
+      },
+      originSecret === undefined ? {} : { originSecret },
+    );
+    return { ...started, reached };
+  }
+
+  async function status(origin: string, path: string, headers: Record<string, string> = {}) {
+    const response = await fetch(`${origin}${path}`, { headers });
+    return { status: response.status, body: await response.text() };
+  }
+
+  function upgradeStatus(origin: string, headers: Record<string, string>): Promise<number> {
+    const socket = new WebSocket(`${origin.replace("http", "ws")}/api/daemons/socket`, {
+      headers,
+    });
+    return new Promise((resolve, reject) => {
+      socket.once("open", () => {
+        socket.close();
+        resolve(101);
+      });
+      socket.once("unexpected-response", (_request, response) => {
+        resolve(response.statusCode ?? 0);
+        response.resume();
+      });
+      socket.once("error", reject);
+    });
+  }
+
+  it("changes nothing when no secret is configured", async () => {
+    const { origin, reached } = await start();
+    assert.equal((await status(origin, "/api/projects")).status, 200);
+    assert.equal((await status(origin, "/api/projects", { [header]: "anything" })).status, 200);
+    assert.equal(await upgradeStatus(origin, {}), 101);
+    assert.deepEqual(reached, ["/api/projects", "/api/projects"]);
+  });
+
+  it("treats an empty secret as not configured", async () => {
+    const { origin } = await start("");
+    assert.equal((await status(origin, "/api/projects")).status, 200);
+  });
+
+  it("refuses requests without the secret before they reach the application", async () => {
+    const { origin, reached } = await start(secret);
+    const missing = await status(origin, "/api/projects");
+    const wrong = await status(origin, "/api/projects", { [header]: "edge-secret-valuf" });
+    const shorter = await status(origin, "/api/projects", { [header]: "edge" });
+
+    assert.deepEqual([missing.status, wrong.status, shorter.status], [403, 403, 403]);
+    assert.equal(missing.body, "Forbidden");
+    assert.deepEqual(reached, []);
+  });
+
+  it("admits requests carrying the secret, whatever the header's case", async () => {
+    const { origin, reached } = await start(secret);
+    assert.equal((await status(origin, "/api/projects", { [header]: secret })).status, 200);
+    assert.equal((await status(origin, "/", { "X-Paseo-Origin-Secret": secret })).status, 200);
+    assert.deepEqual(reached, ["/api/projects", "/"]);
+  });
+
+  it("keeps the health check reachable without the secret", async () => {
+    const { origin, reached } = await start(secret);
+    assert.equal((await status(origin, "/health")).status, 200);
+    assert.equal((await status(origin, "/health/")).status, 403);
+    assert.equal((await status(origin, "/healthz")).status, 403);
+    assert.deepEqual(reached, ["/health"]);
+  });
+
+  it("applies the same rule to daemon WebSocket upgrades", async () => {
+    const { origin } = await start(secret);
+    assert.equal(await upgradeStatus(origin, {}), 403);
+    assert.equal(await upgradeStatus(origin, { [header]: "wrong" }), 403);
+    assert.equal(await upgradeStatus(origin, { [header]: secret }), 101);
   });
 });
 
