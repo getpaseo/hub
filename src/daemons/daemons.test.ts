@@ -112,6 +112,15 @@ describe("daemon enrollment and execution", () => {
     );
   });
 
+  it("answers an enrollment for an already enrolled daemon id with a conflict and keeps the token", async () => {
+    const enrollment = await hub.enrollAlreadyEnrolledDaemonId();
+
+    assert.deepEqual(enrollment, {
+      duplicate: { status: 409, body: { error: "daemon_id_conflict" } },
+      freshDaemonWithSameTokenStatus: 200,
+    });
+  });
+
   it("derives unique default daemon slugs from the enrolling hostnames", async () => {
     const first = await hub.enrollDaemon("Studio Mac.local");
     const second = await hub.enrollDaemon("Studio Mac.local");

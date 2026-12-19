@@ -276,6 +276,10 @@ class MemoryDatabase implements Database {
   private readonly enrollmentTokens = new Map<string, EnrollmentTokenRecord>();
   private readonly cliAuthorizations = new Map<string, MemoryCliAuthorization>();
   private readonly daemons = new Map<string, DaemonRecord>();
+  private readonly daemonEnrollments = new Map<
+    string,
+    { idempotencyKey: string; tokenVerifier: string }
+  >();
   private readonly organizationEntitlements = new Map<string, OrganizationEntitlementsRecord>();
   private readonly entitlementChanges: EntitlementChangeRecord[] = [];
   private readonly organizationUsage = new Map<string, OrganizationUsageRecord>();
@@ -2124,10 +2128,19 @@ class MemoryDatabase implements Database {
     };
   }
   async enrollDaemon(input: EnrollDaemonInput) {
-    const replay = Array.from(this.daemons.values()).find((daemon) => daemon.id === input.daemonId);
-    if (replay) return replay;
+    const existing = this.daemons.get(input.daemonId);
+    if (existing !== undefined) {
+      const enrollment = this.daemonEnrollments.get(existing.id);
+      if (
+        enrollment?.idempotencyKey === input.idempotencyKey &&
+        enrollment.tokenVerifier === input.tokenVerifier
+      ) {
+        return existing;
+      }
+    }
     const token = this.enrollmentTokens.get(input.tokenVerifier);
     if (!token || token.consumedAt || token.expiresAt <= input.now) return undefined;
+    if (existing !== undefined) return { status: "daemon_id_conflict" as const };
     const suggestedSlug = input.suggestedSlug ?? `daemon-${input.daemonId.slice(0, 8)}`;
     const suggestedSlugTaken = Array.from(this.daemons.values()).some(
       (daemon) =>
@@ -2168,6 +2181,10 @@ class MemoryDatabase implements Database {
       createdAt: input.now,
     };
     this.daemons.set(daemon.id, daemon);
+    this.daemonEnrollments.set(daemon.id, {
+      idempotencyKey: input.idempotencyKey,
+      tokenVerifier: input.tokenVerifier,
+    });
     return daemon;
   }
   async findDaemonBySlugForOrganization(organizationId: string, slug: string) {
