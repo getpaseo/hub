@@ -79,4 +79,16 @@ describe("database migrations", () => {
     assert.match(migration, /WHERE EXISTS \(SELECT 1 FROM "user"\)/u);
     assert.match(migration, /DELETE FROM "organization_connection_attempts"/u);
   });
+
+  it("drops the not-null constraint on daemon_public_key and clears stored values", () => {
+    const migration = readFileSync(
+      join(here, "../../drizzle/0055_clear_daemon_public_keys.sql"),
+      "utf8",
+    );
+    assert.match(
+      migration,
+      /ALTER TABLE "daemons" ALTER COLUMN "daemon_public_key" DROP NOT NULL/u,
+    );
+    assert.match(migration, /UPDATE "daemons" SET "daemon_public_key" = NULL/u);
+  });
 });

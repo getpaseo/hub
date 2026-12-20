@@ -1,3 +1,4 @@
+import type { IntegrationToolHandlers } from "../integration-tools/index.js";
 import type { ProjectConfigurationStore } from "../configuration/store.js";
 import type { ConnectionResolutionContext, ConnectionResolver } from "../config/connections.js";
 import type { OrganizationConnectionUsage } from "../db/types.js";
@@ -8,6 +9,7 @@ import type {
   AttachmentProvider,
   AttachmentResolver,
 } from "../attachments/capabilities.js";
+import type { GitHubWorkflowApiClient } from "../integrations/github/index.js";
 import type { SlackDeliveryStatus } from "../triggers/slack/source/index.js";
 
 export interface TriggerProviderResources {
@@ -28,6 +30,7 @@ export interface ProviderIntegrationRegistration {
     context?: ConnectionResolutionContext,
   ): Promise<string>;
   githubAuthority?: GitHubAuthorityRegistration;
+  githubWorkflowClient?: GitHubWorkflowApiClient;
 }
 
 export interface GitHubAuthorityRegistration {
@@ -75,6 +78,7 @@ export interface ProviderRegistration {
   triggerProviders: readonly TriggerProviderFactory[];
   sources: readonly TriggerSource[];
   outputs: readonly ProviderOutputRegistration[];
+  integrationTools?: IntegrationToolHandlers;
   requests: readonly ProviderRequestRegistration[];
   attachment?: ProviderAttachmentRegistration;
   slackDelivery?: { status(): SlackDeliveryStatus; retry(): Promise<void> };

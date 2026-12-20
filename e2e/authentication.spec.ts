@@ -38,6 +38,18 @@ test("disabled registration removes the signup path", async ({ hub }) => {
   await hub.proveDisabledRegistrationPresentation();
 });
 
+test("social sign-in returns to the page it started from", async ({ hub }) => {
+  await hub.proveSocialSignInReturnsToItsPage();
+});
+
+test("sign-up asks for the Turnstile check and sends its token once", async ({ hub }) => {
+  await hub.proveSignUpTurnstileJourney({
+    name: "Checked Member",
+    email: "checked-member@example.com",
+    password: "checked-member-password",
+  });
+});
+
 test("disabled organization creation leaves invitation as the path forward", async ({ hub }) => {
   await hub.proveOrganizationCreationDisabled();
 });

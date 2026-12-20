@@ -56,6 +56,22 @@ function legacyCompiledConfiguration(compiled: CompiledHubConfig): unknown {
 }
 
 describe("workflow compiler", () => {
+  it("round-trips the ready-for-review event and its actor allowlist", () => {
+    const authored = configuration();
+    authored.triggers[0]!.on = "github.pull_request_ready_for_review";
+    Reflect.set(authored.triggers[0]!, "filters", {
+      repo: "owner/repo",
+      from_users: ["maintainer"],
+    });
+    const compiled = compileHubConfig(authored);
+    assert.equal(compiled.triggers[0]?.on, "github.pull_request_ready_for_review");
+    assert.deepEqual(compiled.triggers[0]?.filters, {
+      repo: "owner/repo",
+      from_users: ["maintainer"],
+    });
+    assert.deepEqual(parseCompiledHubConfig(compiled), compiled);
+  });
+
   it("preserves an authored startup timeout in stored compiled configurations", () => {
     const authored = configuration();
     Reflect.set(authored.triggers[0]!.steps[0]!, "startup_timeout", "3m");
@@ -359,6 +375,64 @@ describe("workflow compiler", () => {
       /filters\.from_users/iu,
     );
   });
+  it("accepts a GitHub repository association as the audience and keeps it off events that report none", () => {
+    const raw = configuration();
+    const trigger = raw.triggers[0]!;
+    const members = { author_associations: ["OWNER", "MEMBER", "COLLABORATOR"] };
+    const compiled = compileHubConfig({
+      ...raw,
+      triggers: [{ ...trigger, on: "github.issue_comment_created", filters: members }],
+    });
+    assert.deepEqual(compiled.triggers[0]?.filters, members);
+    assert.throws(
+      () =>
+        compileHubConfig({
+          ...raw,
+          triggers: [{ ...trigger, on: "github.issue_comment_created", filters: {} }],
+        }),
+      /filters\.from_users or filters\.author_associations/iu,
+    );
+    assert.throws(
+      () =>
+        compileHubConfig({
+          ...raw,
+          triggers: [
+            {
+              ...trigger,
+              on: "github.issue_comment_created",
+              filters: { author_associations: ["ADMIN"] },
+            },
+          ],
+        }),
+      /author_associations/iu,
+    );
+    assert.throws(
+      () =>
+        compileHubConfig({
+          ...raw,
+          triggers: [
+            {
+              ...trigger,
+              on: "github.issue_comment_created",
+              filters: { author_associations: [] },
+            },
+          ],
+        }),
+      /author_associations/iu,
+    );
+    for (const on of ["github.push", "slack.mention", "manual.run"]) {
+      assert.throws(
+        () =>
+          compileHubConfig({
+            ...raw,
+            triggers: [{ ...trigger, on, filters: { ...members, from_users: ["*"] } }],
+          }),
+        /filters\.author_associations is not available/iu,
+        on,
+      );
+    }
+  });
+
   it("requires explicit repositories for non-GitHub authority", () => {
     const raw = configuration();
     const step = raw.triggers[0]!.steps[0]!;
@@ -801,6 +875,20 @@ describe("workflow compiler", () => {
         }),
       /compiled without a prompt partial bundle/iu,
     );
+  });
+
+  it("accepts max_concurrency only on schedule.tick", () => {
+    const withConcurrency = (on: string) =>
+      configuration({
+        triggers: [{ ...configuration().triggers[0], on, max_concurrency: 2 }],
+      });
+    assert.equal(compileHubConfig(withConcurrency("schedule.tick")).triggers[0]?.maxConcurrency, 2);
+    for (const on of ["manual.run", "github.issue_comment"]) {
+      assert.throws(
+        () => compileHubConfig(withConcurrency(on)),
+        /max_concurrency is only supported for schedule\.tick/u,
+      );
+    }
   });
 
   it("rejects workflow steps that resolve to non-daemon environments", () => {

@@ -1,4 +1,9 @@
 import { parseTriggerDocument } from "../triggers/configuration/index.js";
+import {
+  isWorkflowV2Yaml,
+  type CompiledWorkflowV2EventBinding,
+  type CompiledWorkflowV2IntegrationStepBinding,
+} from "../workflows/v2-compile.js";
 import { dump, load } from "js-yaml";
 import { z } from "zod";
 import {
@@ -33,9 +38,15 @@ export interface StoredProjectConfiguration {
   configuration: CompiledProjectConfiguration;
 }
 
+/** Where an agent will run: the daemon, and the directory whose provider catalog applies. */
+export interface AgentValidationTarget {
+  daemonId: string;
+  cwd: string;
+}
+
 export interface DaemonAgentConfigurationValidator {
   validateAgentConfiguration(
-    daemonId: string,
+    target: AgentValidationTarget,
     agent: import("../config/compiler.js").CompiledAgent,
   ): Promise<
     | { valid: true }
@@ -309,6 +320,14 @@ export async function validateHubBundleForOrganization(
 export function parseProjectConfiguration(
   revision: ProjectConfigurationRevisionRecord,
 ): CompiledProjectConfiguration {
+  // Agentless version: 2 workflows persist { environments: [], triggers: [] }; allow that shape
+  // only on workflow_v2 revisions so v1 compiled configuration validation stays strict.
+  if (
+    revision.workflowIr !== null &&
+    isEmptyWorkflowV2Configuration(revision.normalizedConfiguration)
+  ) {
+    return { environments: [], triggers: [] };
+  }
   const configuration = parseCompiledHubConfig(revision.normalizedConfiguration);
   // Migrate the newly introduced default at the authored-document boundary. Existing
   // execution launch intents remain untouched and finish with their original contract.
@@ -339,16 +358,29 @@ export function triggerDocumentName(revision: ProjectConfigurationRevisionRecord
 }
 
 function triggerDocument(revision: ProjectConfigurationRevisionRecord) {
+  if (revision.workflowIr !== null) return undefined;
   const adapter = z
     .object({ kind: z.literal("organization_trigger_adapter") })
     .safeParse(revision.sourceEvidence);
   if (!adapter.success) return undefined;
   if (revision.rawYaml === null)
     throw new Error("Trigger revision is missing its authored document");
+  if (isWorkflowV2Yaml(revision.rawYaml)) return undefined;
   // Preserved legacy workflows share the adapter but retain their original run policy.
   const legacy = z.object({ legacy_multistep: z.object({}) }).safeParse(load(revision.rawYaml));
   if (legacy.success) return undefined;
   return parseTriggerDocument(revision.rawYaml);
+}
+
+const EmptyWorkflowV2ConfigurationSchema = z
+  .object({
+    environments: z.array(z.never()).length(0),
+    triggers: z.array(z.never()).length(0),
+  })
+  .strict();
+
+function isEmptyWorkflowV2Configuration(value: unknown): boolean {
+  return EmptyWorkflowV2ConfigurationSchema.safeParse(value).success;
 }
 
 function toProjectConfiguration(configuration: CompiledHubConfig): CompiledProjectConfiguration {
@@ -429,9 +461,11 @@ async function validateNamedAgents(
   validator: DaemonAgentConfigurationValidator | undefined,
 ): Promise<ConfigurationValidationErrors | undefined> {
   if (targets.length === 0) return undefined;
-  const daemonIdByEnvironment = new Map(
+  const targetByEnvironment = new Map(
     configuration.environments.flatMap((environment) =>
-      environment.kind === "daemon" ? [[environment.name, environment.daemonId] as const] : [],
+      environment.kind === "daemon"
+        ? [[environment.name, { daemonId: environment.daemonId, cwd: environment.cwd }] as const]
+        : [],
     ),
   );
   if (validator === undefined) {
@@ -448,10 +482,10 @@ async function validateNamedAgents(
   const validations: Array<Promise<readonly { path: (string | number)[]; message: string }[]>> = [];
   for (const { name, agent, environmentNames } of targets) {
     for (const environmentName of environmentNames) {
-      const daemonId = daemonIdByEnvironment.get(environmentName);
-      if (daemonId === undefined) continue;
+      const target = targetByEnvironment.get(environmentName);
+      if (target === undefined) continue;
       validations.push(
-        validator.validateAgentConfiguration(daemonId, agent).then(
+        validator.validateAgentConfiguration(target, agent).then(
           (result) =>
             result.valid
               ? []
@@ -597,6 +631,175 @@ export async function resolveTriggerConfigurationForOrganization(
       resourceId: route.resourceId,
       configuredEventName: eventByInternalName.get(route.triggerName) ?? route.triggerName,
     })),
+  };
+}
+
+/** Organization-level seam for `version: 2` workflow daemon and route resolution. */
+export async function resolveWorkflowV2ConfigurationForOrganization(
+  database: Database,
+  organizationId: string,
+  input: {
+    readonly environments: readonly CompiledHubConfig["environments"][number][];
+    readonly events: readonly CompiledWorkflowV2EventBinding[];
+    readonly integrationSteps?: readonly CompiledWorkflowV2IntegrationStepBinding[];
+  },
+): Promise<
+  | {
+      success: true;
+      configuration: CompiledProjectConfiguration;
+      routes: readonly {
+        provider: ConnectionProvider;
+        connectionId: string;
+        resourceId: string | null;
+        configuredEventName: string;
+      }[];
+    }
+  | {
+      success: false;
+      issues: readonly { path: readonly (string | number)[]; message: string }[];
+    }
+> {
+  let resolvedEnvironments: CompiledProjectConfiguration["environments"] = [];
+  if (input.environments.length > 0) {
+    const resolved = await resolveCompiledConfiguration(database, organizationId, {
+      environments: [...input.environments],
+      triggers: [],
+    });
+    if (!resolved.success) {
+      return { success: false, issues: resolved.issues };
+    }
+    resolvedEnvironments = resolved.configuration.environments;
+  }
+
+  const usage = await database.organizationConnectionUsage(organizationId);
+  const routes: {
+    provider: ConnectionProvider;
+    connectionId: string;
+    resourceId: string | null;
+    configuredEventName: string;
+  }[] = [];
+  const issues: { path: readonly (string | number)[]; message: string }[] = [];
+
+  for (const event of input.events) {
+    const result = await resolveWorkflowV2EventRoute(database, organizationId, usage, event);
+    routes.push(...result.routes);
+    issues.push(...result.issues);
+  }
+
+  for (const step of input.integrationSteps ?? []) {
+    if (step.integration === "github" && step.connection !== undefined) {
+      const matched = usage.github.some((candidate) => candidate.slug === step.connection);
+      if (!matched) {
+        issues.push({
+          path: step.connectionPath,
+          message: `"${step.connection}" does not match any GitHub connection (${formatConnectionCandidates("github", usage.github)})`,
+        });
+      }
+    }
+  }
+
+  if (issues.length > 0) {
+    return { success: false, issues };
+  }
+
+  return {
+    success: true,
+    configuration: { environments: resolvedEnvironments, triggers: [] },
+    routes,
+  };
+}
+
+function buildWorkflowV2RouteFilter(
+  event: CompiledWorkflowV2EventBinding,
+): CompiledTriggerFilter | undefined {
+  const filterRecord = event.filters;
+  if (filterRecord === undefined && event.connection === undefined) return undefined;
+  return {
+    ...(typeof filterRecord?.["repo"] === "string" ? { repo: filterRecord["repo"] } : {}),
+    ...(typeof filterRecord?.["workspace"] === "string"
+      ? { workspace: filterRecord["workspace"] }
+      : {}),
+    ...(typeof filterRecord?.["guild"] === "string" ? { guild: filterRecord["guild"] } : {}),
+    ...(typeof filterRecord?.["project"] === "string" ? { project: filterRecord["project"] } : {}),
+    ...(event.connection === undefined ? {} : { connection: event.connection }),
+  };
+}
+
+async function resolveWorkflowV2EventRoute(
+  database: Database,
+  organizationId: string,
+  usage: Awaited<ReturnType<Database["organizationConnectionUsage"]>>,
+  event: CompiledWorkflowV2EventBinding,
+): Promise<{
+  routes: {
+    provider: ConnectionProvider;
+    connectionId: string;
+    resourceId: string | null;
+    configuredEventName: string;
+  }[];
+  issues: { path: readonly (string | number)[]; message: string }[];
+}> {
+  const provider = providerForEvent(event.eventName);
+  if (provider === undefined) return { routes: [], issues: [] };
+
+  const filter = buildWorkflowV2RouteFilter(event);
+  const authored = readAuthoredResource(provider, filter);
+  const candidates = connectionCandidates(provider, usage, filter);
+  if (event.connection !== undefined && candidates.length === 0) {
+    return {
+      routes: [],
+      issues: [
+        {
+          path: ["on", event.eventName, "connection"],
+          message: `"${event.connection}" does not match any ${providerLabel(provider)} connection (${formatConnectionCandidates(provider, usage[provider])})`,
+        },
+      ],
+    };
+  }
+  if (authored !== undefined) {
+    const resource = await resolveResource(
+      database,
+      organizationId,
+      provider,
+      authored,
+      new Set(candidates.map((connection) => connection.id)),
+    );
+    if (resource === undefined) {
+      return {
+        routes: [],
+        issues: [
+          {
+            path: ["on", event.eventName, "filters", resourceField(provider)],
+            message: `"${authored}" does not match any ${resourceLabel(provider)} (${await formatResourceCandidates(
+              database,
+              organizationId,
+              provider,
+              candidates,
+            )})`,
+          },
+        ],
+      };
+    }
+    return {
+      routes: [
+        {
+          provider,
+          connectionId: resource.connectionId,
+          resourceId: resource.resourceId,
+          configuredEventName: event.eventName,
+        },
+      ],
+      issues: [],
+    };
+  }
+  return {
+    routes: candidates.map((connection) => ({
+      provider,
+      connectionId: connection.id,
+      resourceId: null,
+      configuredEventName: event.eventName,
+    })),
+    issues: [],
   };
 }
 
@@ -783,7 +986,8 @@ async function resolveResource(
   }
   if (provider === "slack") {
     const connection = (await database.organizationConnectionUsage(organizationId)).slack.find(
-      ({ id, slug }) => slug === resource && allowedConnectionIds.has(id),
+      ({ id, slug, teamId }) =>
+        (teamId === resource || slug === resource) && allowedConnectionIds.has(id),
     );
     return connection === undefined
       ? undefined
@@ -797,7 +1001,8 @@ async function resolveResource(
     return { connectionId: connections[0]!.id, resourceId: resource };
   }
   const connection = (await database.organizationConnectionUsage(organizationId)).discord.find(
-    ({ id, slug }) => slug === resource && allowedConnectionIds.has(id),
+    ({ id, slug, guildId }) =>
+      (guildId === resource || slug === resource) && allowedConnectionIds.has(id),
   );
   return connection === undefined
     ? undefined

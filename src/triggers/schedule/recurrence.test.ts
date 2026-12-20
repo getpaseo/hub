@@ -84,3 +84,60 @@ it("round trips recurrence through YAML, compiler and the existing execution for
     value: { recurrence: parsed.on["schedule.tick"]?.recurrence },
   });
 });
+
+describe("schedule max_concurrency schema and editor", () => {
+  it("parses and compiles optional positive integer max_concurrency on schedule.tick", () => {
+    const withConcurrency = scheduleYaml.replace(
+      "timezone: Europe/Berlin\n",
+      "timezone: Europe/Berlin\n    max_concurrency: 3\n",
+    );
+    const compiled = compileTriggerDocument(withConcurrency);
+    expect(compiled.authored.on["schedule.tick"]?.max_concurrency).toBe(3);
+    expect(compiled.events[0]?.maxConcurrency).toBe(3);
+
+    // Omitting max_concurrency leaves it undefined (ScheduleRepository defaults to 1).
+    const defaultCompiled = compileTriggerDocument(scheduleYaml);
+    expect(defaultCompiled.authored.on["schedule.tick"]?.max_concurrency).toBeUndefined();
+    expect(defaultCompiled.events[0]?.maxConcurrency).toBeUndefined();
+  });
+
+  it.each(["0", "-1", "1.5", '"2"'])("rejects invalid max_concurrency %s", (invalid) => {
+    const yaml = scheduleYaml.replace(
+      "timezone: Europe/Berlin\n",
+      `timezone: Europe/Berlin\n    max_concurrency: ${invalid}\n`,
+    );
+    expect(() => parseTriggerDocument(yaml)).toThrow();
+  });
+
+  it("rejects max_concurrency on non-schedule events", () => {
+    const yaml = scheduleYaml.replace(
+      '  schedule.tick:\n    recurrence:\n      start: "2026-01-01T09:00:00"\n      rule: "FREQ=DAILY;BYHOUR=9,17"\n      timezone: Europe/Berlin\n',
+      "  manual.run:\n    max_concurrency: 2\n",
+    );
+    expect(() => parseTriggerDocument(yaml)).toThrow(
+      /max_concurrency is only supported for schedule\.tick/,
+    );
+  });
+
+  it("preserves max_concurrency on schedule edits and removes it when switching event", () => {
+    const withConcurrency = scheduleYaml.replace(
+      "timezone: Europe/Berlin\n",
+      "timezone: Europe/Berlin\n    max_concurrency: 2\n",
+    );
+    const projection = projectTriggerForm(withConcurrency);
+    expect(projection.status).toBe("editable");
+    if (projection.status !== "editable") throw new Error(projection.reason);
+
+    const edited = patchTriggerYaml(withConcurrency, {
+      ...projection.value,
+      prompt: "Updated prompt",
+    });
+    expect(parseTriggerDocument(edited).on["schedule.tick"]?.max_concurrency).toBe(2);
+
+    const switched = patchTriggerYaml(withConcurrency, {
+      ...projection.value,
+      event: "manual.run",
+    });
+    expect(parseTriggerDocument(switched).on["manual.run"]?.max_concurrency).toBeUndefined();
+  });
+});

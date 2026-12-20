@@ -7,17 +7,10 @@ export const PROVIDER_EVENT_DROP_REASON_CODES = [
 
 export type ProviderEventDropReasonCode = (typeof PROVIDER_EVENT_DROP_REASON_CODES)[number];
 
-const SUMMARIES: Readonly<Record<ProviderEventDropReasonCode, string>> = {
-  no_project_route: "No project route is configured for this event.",
-  no_trigger_for_source: "No configured trigger handles this event.",
-  trigger_filters_rejected: "The event did not pass the configured trigger filters.",
-  configuration_unavailable: "The relevant configuration or connection is unavailable.",
-};
-
-export function isProviderEventDropReasonCode(value: string): value is ProviderEventDropReasonCode {
-  return PROVIDER_EVENT_DROP_REASON_CODES.some((code) => code === value);
-}
-
-export function providerEventDropReasonSummary(value: string): string | null {
-  return isProviderEventDropReasonCode(value) ? SUMMARIES[value] : null;
-}
+/**
+ * Terminal marker recorded on receipts that only woke a suspended `version: 2` workflow wait
+ * (creating no `trigger_runs` row). Intentionally excluded from `PROVIDER_EVENT_DROP_REASON_CODES`
+ * so Activity's unmatched-events view does not list handled wait signals, while `ReceiptRetention`
+ * reaps them on the normal retention schedule.
+ */
+export const WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON = "workflow_v2_wait_signal";

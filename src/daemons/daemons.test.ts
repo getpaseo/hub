@@ -120,6 +120,16 @@ describe("daemon enrollment and execution", () => {
     assert.equal(second.slug, `studio-mac-local-${second.daemonId.slice(0, 8)}`);
   });
 
+  it("enrolls without daemonPublicKey and never persists a supplied daemonPublicKey in Postgres", async () => {
+    const omitted = await hub.enrollDaemonWithPublicKey(undefined);
+    const supplied = await hub.enrollDaemonWithPublicKey("raw-pairing-public-key");
+
+    assert.equal(omitted.storedPublicKey, null);
+    assert.equal(supplied.storedPublicKey, null);
+    assert.equal(Object.hasOwn(await hub.daemon(omitted.daemonId), "daemonPublicKey"), false);
+    assert.equal(Object.hasOwn(await hub.daemon(supplied.daemonId), "daemonPublicKey"), false);
+  });
+
   it("rejects invalid and revoked credentials on reconnect", async () => {
     await hub.connectDaemon();
     assert.equal(await hub.invalidCredentialReconnectStatus(), 403);
@@ -179,11 +189,6 @@ describe("daemon enrollment and execution", () => {
     });
     assert.deepEqual(agent.env, {
       USER_DEFINED: "yes",
-      PASEO_AGENT_PROVIDER: "opencode",
-      PASEO_AGENT_MODE: "full-access",
-      PASEO_HUB_CONFIG_JSON: JSON.stringify({
-        triggers: [{ name: "discord-ping" }],
-      }),
     });
     assert.deepEqual(agent.mcpServers, {
       hub: {
@@ -261,6 +266,37 @@ describe("daemon enrollment and execution", () => {
     assert.deepEqual(launch.providerOptions, options);
     assert.deepEqual(persisted.launchIntent?.agent, { provider: "codex", options });
     assert.equal(isRecord(launch.env) ? launch.env["PASEO_AGENT_MODE"] : undefined, undefined);
+  });
+
+  it("never injects PASEO_AGENT_PROVIDER, PASEO_AGENT_MODE, or PASEO_HUB_CONFIG_JSON", async () => {
+    await hub.connectDaemon();
+
+    await hub.dispatch({
+      env: {},
+      agent: { provider: "opencode", mode: "full-access" },
+    });
+    const emptyLaunchEnv = hub.createdAgentLaunch().env;
+    assert.deepEqual(emptyLaunchEnv, {});
+
+    await hub.dispatch({
+      env: { CUSTOM_ENV: "kept" },
+      agent: { provider: "opencode", mode: "full-access" },
+      github: {
+        connection: "getpaseo-github",
+        repositories: ["getpaseo/paseo"],
+        permissions: { contents: "write", pull_requests: "write" },
+        durationMs: 60 * 60 * 1000,
+      },
+    });
+    const populatedLaunchEnv = hub.createdAgentLaunch().env;
+    assert.ok(isRecord(populatedLaunchEnv));
+    assert.equal(populatedLaunchEnv["CUSTOM_ENV"], "kept");
+    assert.equal(populatedLaunchEnv["GH_TOKEN"], "durable-scoped-token-1");
+    assert.equal(populatedLaunchEnv["GIT_CONFIG_COUNT"], "5");
+    assert.equal(populatedLaunchEnv["GIT_TERMINAL_PROMPT"], "0");
+    assert.equal("PASEO_AGENT_PROVIDER" in populatedLaunchEnv, false);
+    assert.equal("PASEO_AGENT_MODE" in populatedLaunchEnv, false);
+    assert.equal("PASEO_HUB_CONFIG_JSON" in populatedLaunchEnv, false);
   });
 
   it("preserves the ordinary daemon provider-option validation error", async () => {
@@ -1285,16 +1321,19 @@ describe("daemon enrollment and execution", () => {
       await hub.disconnectDaemon();
       await hub.restartAppWithoutDaemonReconnect();
       hub.agentBecomesIdleWhileDisconnected(result.agentId);
+      hub.holdControlAcknowledgements();
       await hub.reconnectDaemon();
       await hub.waitForControlAction("archive");
-      await hub.completePendingCleanup();
+      // Let recovery establish observation before the fake daemon completes archival.
+      await hub.runtimeResources({ executionSubscriptions: 1 });
+      hub.releaseControl(result.execution.id);
+      await hub.runtimeResources({ executionSubscriptions: 0 });
 
       const recovered = await hub.execution(result.execution.id);
       assert.notEqual(recovered.hubActionAcknowledgements.idleAt, null);
       assert.notEqual(recovered.hubActionReadyAt, null);
       assert.notEqual(recovered.hubActionCompletedAt, null);
       assert.deepEqual(hub.controlActions(), ["archive"]);
-      await hub.runtimeResources({ executionSubscriptions: 0 });
     },
   );
 

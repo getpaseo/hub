@@ -84,7 +84,6 @@ export async function enrollTestDaemon(
     daemonId: TEST_DAEMON_ID,
     idempotencyKey: `runner-idempotency-${organizationId}`,
     serverId: "server-1",
-    daemonPublicKey: "public-key",
     credentialVerifier: "credential-verifier",
     permissions: ["hub.execute"],
     now: new Date("2026-08-06T11:00:00.000Z"),

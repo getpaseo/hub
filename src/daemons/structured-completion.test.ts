@@ -48,7 +48,6 @@ describe("structured daemon completion", () => {
       outputContext: { provider: "manual" },
       outputSchema: schema,
       configurationRevisionId: "revision-1",
-      hubConfig: { environments: [], triggers: [] },
     };
     const createdRun = await database.createAcceptedTriggerRun({
       organizationId: "org-1",

@@ -7,6 +7,7 @@ import {
   type CompiledEnvironment,
   type CompiledTrigger,
 } from "../../config/compiler.js";
+import { templateInsertsPrompt } from "../../workflows/expression.js";
 import { TriggerDocumentSchema, type TriggerDocument } from "./schema.js";
 
 export { TriggerDocumentSchema, type TriggerDocument } from "./schema.js";
@@ -51,6 +52,7 @@ export function compileTriggerDocument(yaml: string): CompiledTriggerDocument {
     if (output.required !== undefined) grant.required = output.required;
     allowOutputs.push(grant);
   }
+  const runStep = authoredStep(authored, agent, allowOutputs);
   const triggers: AuthoredTrigger[] = [];
   const events = Object.entries(authored.on);
   // A manual dispatch addresses the trigger by its name, so `manual.run` carries it wherever it
@@ -64,27 +66,11 @@ export function compileTriggerDocument(yaml: string): CompiledTriggerDocument {
       name: internalEventName(authored.name, index, named),
       on: event,
       max_runtime: authored.max_runtime ?? authored.run.max_runtime,
+      ...(definition.max_concurrency === undefined
+        ? {}
+        : { max_concurrency: definition.max_concurrency }),
       filters: authoredFilters(event, definition),
-      steps: [
-        {
-          id: "run",
-          environment: "target",
-          max_runtime: authored.run.max_runtime,
-          idle_timeout: authored.run.idle_timeout,
-          ...(authored.run.startup_timeout === undefined
-            ? {}
-            : { startup_timeout: authored.run.startup_timeout }),
-          agent,
-          ...(authored.run.title === undefined ? {} : { title: authored.run.title }),
-          prompt: [{ text: authored.run.prompt }],
-          ...(authored.run.env === undefined ? {} : { env: authored.run.env }),
-          ...(authored.run.github === undefined ? {} : { github: authored.run.github }),
-          ...(authored.run.output === undefined ? {} : { output: authored.run.output }),
-          ...(allowOutputs.length === 0 ? {} : { allow_outputs: allowOutputs }),
-          auto_archive: authored.run.auto_archive,
-          background: authored.run.background,
-        },
-      ],
+      steps: [runStep],
     };
     if (authored.inputs !== undefined) compiledTrigger.inputs = authored.inputs;
     triggers.push(compiledTrigger);
@@ -111,16 +97,32 @@ export function compileTriggerDocument(yaml: string): CompiledTriggerDocument {
     authored,
     environment: compiledEnvironment,
     events: compiled.triggers.map((trigger) =>
-      withAutomaticReply({
-        ...trigger,
-        steps: trigger.steps.map((step) => ({ ...step, continuation: authored.run.continuation })),
-      }),
+      withEventDefaults(
+        {
+          ...trigger,
+          steps: trigger.steps.map((step) => ({
+            ...step,
+            continuation: authored.run.continuation,
+          })),
+        },
+        authored.run.prompt,
+      ),
     ),
     authoredHash: createHash("sha256").update(yaml).digest("hex"),
   };
 }
 
-function withAutomaticReply(trigger: CompiledTrigger): CompiledTrigger {
+function withEventDefaults(trigger: CompiledTrigger, instructions: string): CompiledTrigger {
+  if (trigger.on === "webhook.received") {
+    if (templateInsertsPrompt(instructions)) return trigger;
+    return {
+      ...trigger,
+      steps: trigger.steps.map((step) => ({
+        ...step,
+        prompt: [...step.prompt, { kind: "text", value: "${{ paseo.prompt }}" }],
+      })),
+    };
+  }
   const replyType = automaticReplyType(trigger.on);
   if (replyType === undefined) return trigger;
   return {
@@ -142,6 +144,32 @@ function automaticReplyType(event: string): string | undefined {
     provider === "github"
     ? `${provider}.reply`
     : undefined;
+}
+
+function authoredStep(
+  authored: TriggerDocument,
+  agent: AuthoredStep["agent"],
+  allowOutputs: NonNullable<AuthoredStep["allow_outputs"]>,
+): AuthoredStep {
+  return {
+    id: "run",
+    environment: "target",
+    max_runtime: authored.run.max_runtime,
+    idle_timeout: authored.run.idle_timeout,
+    ...(authored.run.startup_timeout === undefined
+      ? {}
+      : { startup_timeout: authored.run.startup_timeout }),
+    agent,
+    ...(authored.run.title === undefined ? {} : { title: authored.run.title }),
+    prompt: [{ text: authored.run.prompt }],
+    ...(authored.run.env === undefined ? {} : { env: authored.run.env }),
+    ...(authored.run.github === undefined ? {} : { github: authored.run.github }),
+    tools: authored.run.tools,
+    ...(authored.run.output === undefined ? {} : { output: authored.run.output }),
+    ...(allowOutputs.length === 0 ? {} : { allow_outputs: allowOutputs }),
+    auto_archive: authored.run.auto_archive,
+    background: authored.run.background,
+  };
 }
 
 function authoredFilters(

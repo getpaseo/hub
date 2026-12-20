@@ -12,6 +12,8 @@ const alertVariants = cva("flex w-full items-start gap-3 rounded-lg border px-4 
       success: "bg-card text-success [&_[data-slot=alert-description]]:text-success/90",
       warning:
         "border-warning/40 bg-warning-surface text-warning [&_[data-slot=alert-description]]:text-warning/90",
+      floating:
+        "bg-popover text-popover-foreground shadow-floating [&_[data-slot=alert-description]]:text-muted-foreground",
     },
   },
   defaultVariants: {

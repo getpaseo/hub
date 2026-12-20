@@ -32,7 +32,6 @@ describe("LaunchMachineIntent", () => {
       background: true,
       triggerContext: { messageId: "message-1" },
       outputContext: { messageId: "message-1" },
-      hubConfig: { triggers: [] },
     });
 
     assert.deepEqual(intent, {
@@ -64,7 +63,6 @@ describe("LaunchMachineIntent", () => {
       triggerContext: { messageId: "message-1" },
       outputContext: { messageId: "message-1" },
       configurationRevisionId: "config-version-1",
-      hubConfig: { triggers: [] },
     });
   });
 });

@@ -6,6 +6,7 @@ import { createAuthServer, type AuthServer, type AuthServerOptions } from "../..
 import { composeBilling, type BillingConfig, type BillingRuntime } from "../../billing/index.js";
 import { composeEntitlements } from "../../auth/entitlements.js";
 import { readInstanceAuthPolicy } from "../../auth/instance-policy.js";
+import { readSocialSignIn } from "../../auth/social-sign-in.js";
 import { embeddedDatabaseRuntime, type DatabaseRuntime } from "../../db/runtime/index.js";
 import { createDatabase } from "../../db/pg.js";
 import type { Database } from "../../db/types.js";
@@ -19,8 +20,6 @@ import { createLinearRegistration } from "../../providers/linear/index.js";
 import {
   BrowserDiscordBot,
   BrowserDiscordConnections,
-  BrowserGitHubAuth,
-  BrowserGitHubConnections,
   BrowserGitHubConfiguration,
   BrowserGitHubReactions,
   BrowserSlackBot,
@@ -33,6 +32,7 @@ import {
   FixtureStripeCatalogSource,
   type FixtureBillingProduct,
 } from "./browser-billing.js";
+import { startBrowserTurnstile } from "./browser-turnstile.js";
 import { BrowserAccountSetupFaults } from "./browser-account-setup.js";
 import {
   BrowserProviderApplicationVerifier,
@@ -55,6 +55,11 @@ import { compileHubConfig, compiledConfigurationHash } from "../../config/compil
 import { ProjectConfigurationStore } from "../../configuration/store.js";
 import type { HubBundleFile } from "../../config/bundle.js";
 import { BrowserAccountEmails, type BrowserAccountEmailKind } from "./browser-account-emails.js";
+import {
+  FakeGitHub,
+  fakeGitHubConnectionClient,
+  type FakeGitHubCommand,
+} from "../../test-utils/fake-github.js";
 
 interface DiscordCommand {
   id: string;
@@ -169,6 +174,7 @@ async function main(): Promise<void> {
   const authSecret = requiredEnvironment("PASEO_HUB_AUTH_SECRET");
   const accountSetupFaults = new BrowserAccountSetupFaults();
   const accountEmails = new BrowserAccountEmails();
+  const turnstile = await startBrowserTurnstile(process.env);
   const auth = browserAuthEnabled()
     ? accountSetupFaults.install(
         createAuthServer({
@@ -178,6 +184,8 @@ async function main(): Promise<void> {
           baseURL: publicBaseUrl,
           secret: authSecret,
           policy: readInstanceAuthPolicy(process.env),
+          socialSignIn: readSocialSignIn(process.env),
+          ...turnstile.authOptions,
           accountMailer: accountEmails,
           ...billingAuthOptions(billing),
         }),
@@ -204,6 +212,10 @@ async function main(): Promise<void> {
   const slackSocket = new BrowserSlackSocketFixture(scenario);
   await slackSocket.start();
   const githubConfiguration = new BrowserGitHubConfiguration();
+  const github = new FakeGitHub({
+    webBaseUrl: `${publicBaseUrl}/e2e/github`,
+    hubOrigin: (request) => request.headers.get(TRUSTED_REQUEST_ORIGIN_HEADER) ?? publicBaseUrl,
+  });
   const githubConfigured = hasBrowserGitHub(scenario);
   const slackConfigured = scenario === "slack-only";
   const registrations =
@@ -227,8 +239,8 @@ async function main(): Promise<void> {
               : null,
             ...(githubConfigured
               ? {
-                  appAuth: new BrowserGitHubAuth(),
-                  connectionClient: new BrowserGitHubConnections(publicBaseUrl, scenario),
+                  appAuth: github.appAuth,
+                  connectionClient: fakeGitHubConnectionClient(github, publicBaseUrl),
                   configurationProvider: githubConfiguration,
                   reactionClient: new BrowserGitHubReactions(),
                 }
@@ -286,6 +298,7 @@ async function main(): Promise<void> {
     slackBot,
     slackSocket,
     githubConfiguration,
+    github,
   });
   const runtime = await createApplicationRuntime({
     database,
@@ -297,6 +310,7 @@ async function main(): Promise<void> {
     completionTokenSecret: requiredEnvironment("PASEO_HUB_AUTH_SECRET"),
     async close() {
       await auth?.close();
+      await turnstile.close();
       await entitlements.close();
       await slackSocket.close();
       await database.close();
@@ -317,7 +331,10 @@ async function main(): Promise<void> {
   const start = await loadBuiltStartServer();
   await start.startApplication(() => runtime);
   const server = createFetchServer(
-    (request) => browserProviderPage(request, publicBaseUrl) ?? start.default.fetch(request),
+    (request) =>
+      github.page(request) ??
+      browserProviderPage(request, publicBaseUrl) ??
+      start.default.fetch(request),
     await testServerOptions(),
   );
   server.on("upgrade", (request: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -336,6 +353,7 @@ async function main(): Promise<void> {
       database,
       databaseRuntime,
       githubConfiguration,
+      github,
       billingCatalog,
       billingClient: billingFixtureClient,
       accountSetupFaults,
@@ -511,6 +529,7 @@ async function seedMachineAuthTargetIfRequired(
 }
 
 interface CommandFixtures {
+  github: FakeGitHub;
   bot: BrowserDiscordBot;
   slackSocket: BrowserSlackSocketFixture;
   database: Database;
@@ -527,6 +546,11 @@ async function acceptCommand(message: unknown, fixtures: CommandFixtures): Promi
   const { bot, githubConfiguration, billingCatalog, billingClient } = fixtures;
   if (isGitHubConfigurationCommand(message)) {
     githubConfiguration.setRevision(message);
+    process.send?.({ id: message.id, ok: true });
+    return;
+  }
+  if (isFakeGitHubCommand(message)) {
+    fixtures.github.command(message.command);
     process.send?.({ id: message.id, ok: true });
     return;
   }
@@ -865,6 +889,18 @@ function acceptBillingCommand(
   return false;
 }
 
+function isFakeGitHubCommand(
+  value: unknown,
+): value is { id: string; type: "fake-github"; command: FakeGitHubCommand } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Reflect.get(value, "type") === "fake-github" &&
+    typeof Reflect.get(value, "id") === "string" &&
+    typeof Reflect.get(value, "command") === "object"
+  );
+}
+
 function isGitHubConfigurationCommand(value: unknown): value is GitHubConfigurationCommand {
   return (
     typeof value === "object" &&
@@ -1168,6 +1204,7 @@ async function composeProviderApplications(input: {
   slackBot: BrowserSlackBot;
   slackSocket: BrowserSlackSocketFixture;
   githubConfiguration: BrowserGitHubConfiguration;
+  github: FakeGitHub;
 }): Promise<{
   capability: ProviderApplications;
   registrations: readonly ProviderRegistration[];
@@ -1190,6 +1227,7 @@ async function composeProviderApplications(input: {
       slackBot: input.slackBot,
       slackSocket: input.slackSocket,
       githubConfiguration: input.githubConfiguration,
+      github: input.github,
     }),
   });
   const failures = await activateProviderApplicationsAtStartup({

@@ -25,6 +25,19 @@ export function createPublicOperations(
   clock: DaemonClock = { nowDate: () => new Date() },
 ): PublicOperations {
   return {
+    async rotateWebhookSecret(authorization, triggerId) {
+      try {
+        const result = await triggerCapability(
+          capabilities,
+          authorization.organizationId,
+        ).rotateWebhookSecret(triggerId);
+        return result === undefined
+          ? { status: "webhook_not_found" }
+          : { status: "rotated", path: `/webhooks/${result.endpointId}`, secret: result.secret };
+      } catch (error) {
+        return storageUnavailableOrThrow(error);
+      }
+    },
     async listTriggers(authorization) {
       try {
         return {
@@ -271,7 +284,11 @@ async function dispatchManualRun(
   const providerEventReceiptId = outcome?.providerEventReceiptId;
   if (providerEventReceiptId === undefined) return { status: "dispatch_conflict" };
   const run = await repository.findManualRun(providerEventReceiptId, input.trigger);
-  if (run === undefined) return { status: "dispatch_conflict" };
+  if (run === undefined) {
+    return outcome?.ignored === true
+      ? { status: "subject_run_active" }
+      : { status: "dispatch_conflict" };
+  }
   if (run.outcome === "rejected") {
     return {
       status: "invalid_input",

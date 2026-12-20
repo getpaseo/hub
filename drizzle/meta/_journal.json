@@ -351,6 +351,55 @@
       "when": 1792167954503,
       "tag": "0049_github_installation_syncs",
       "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "7",
+      "when": 1794641715943,
+      "tag": "0050_github_installation_choices",
+      "breakpoints": true
+    },
+    {
+      "idx": 51,
+      "version": "7",
+      "when": 1795171114885,
+      "tag": "0051_trigger_webhooks",
+      "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1795502404666,
+      "tag": "0052_dashboard_activity_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1795668173956,
+      "tag": "0053_workflow_engine_load",
+      "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1795681008319,
+      "tag": "0054_terminal_notification_retries",
+      "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "7",
+      "when": 1796876460738,
+      "tag": "0055_clear_daemon_public_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1797435719527,
+      "tag": "0056_workflows_v2",
+      "breakpoints": true
     }
   ]
 }
