@@ -24,6 +24,7 @@ settings:
     request_url: https://hub.example.com/api/integrations/slack/events
     bot_events:
       - app_mention
+      - agent_session_stopped
   interactivity:
     is_enabled: false
   org_deploy_enabled: false

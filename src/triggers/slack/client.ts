@@ -87,8 +87,8 @@ export interface SlackBotClient {
     name: string;
   }): Promise<void>;
   /**
-   * Sets the status of the thread's agent session. `processing` shows Slack's working indicator.
-   * Slack keeps it until the app sets `active`, even after the app replies.
+   * Sets the status of the thread's agent session. `processing` shows Slack's working indicator
+   * and its stop button. Slack keeps it until the app sets `active`, even after the app replies.
    */
   setAgentSessionStatus?(input: {
     organizationId: string;

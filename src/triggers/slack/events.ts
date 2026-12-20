@@ -54,6 +54,36 @@ const SlackAppMentionSchema = z
   })
   .passthrough();
 
+const SlackAgentSessionStoppedSchema = z
+  .object({
+    type: z.literal("agent_session_stopped"),
+    channel: SlackIdSchema,
+    thread_ts: SlackTimestampSchema,
+    user: SlackIdSchema.optional(),
+  })
+  .passthrough();
+
+/** A person pressed Slack's stop button on the agent session in a thread. */
+export interface SlackAgentSessionStoppedEvent {
+  teamId: string;
+  channelId: string;
+  threadTs: string;
+  userId: string | null;
+}
+
+export function readSlackAgentSessionStopped(
+  envelope: z.infer<typeof SlackEventCallbackSchema>,
+): SlackAgentSessionStoppedEvent | undefined {
+  const stopped = SlackAgentSessionStoppedSchema.safeParse(envelope.event);
+  if (!stopped.success) return undefined;
+  return {
+    teamId: envelope.team_id,
+    channelId: stopped.data.channel,
+    threadTs: stopped.data.thread_ts,
+    userId: stopped.data.user ?? null,
+  };
+}
+
 export const NormalizedSlackMentionEventSchema = z.object({
   type: z.literal("mention"),
   id: SlackIdSchema,

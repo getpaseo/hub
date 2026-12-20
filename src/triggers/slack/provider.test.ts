@@ -10,6 +10,7 @@ import {
   type SlackThreadReadResult,
 } from "./client.js";
 import { createSlackTriggerProvider } from "./provider.js";
+import { slackStopReason } from "./stop.js";
 import { isAcceptedTriggerProviderMatch } from "../index.js";
 
 describe("Slack Phase 1 trigger provider", () => {
@@ -350,6 +351,48 @@ describe("Slack Phase 1 trigger provider", () => {
       "org-1:T1:remove:hourglass_flowing_sand",
       "org-1:T1:add:white_check_mark",
     ]);
+  });
+
+  it("reports a run stopped from Slack as stopped, not failed", async () => {
+    const database = createMemoryDatabase();
+    const { project, revision, store } = await createActiveProjectConfiguration(
+      database,
+      configuration(),
+      { organizationId: "org-1" },
+    );
+    const client = new RecordingSlackClient();
+    const provider = createSlackTriggerProvider({
+      configurationStoreForProject: () => store,
+      botUserIdForWorkspace: () => Promise.resolve("UBOT"),
+      agentSessionAvailable: () => Promise.resolve(true),
+      client,
+    });
+    const match = (await provider.match(external(project.id, revision.id)))[0];
+    if (!isAcceptedTriggerProviderMatch(match)) throw new Error("expected accepted match");
+    const started = await provider.onAgentExecutionStarted?.(
+      match.triggerContext,
+      match.outputContext,
+    );
+    await provider.onAgentExecutionFailed?.(
+      match.triggerContext,
+      match.outputContext,
+      slackStopReason("U1"),
+      started ?? undefined,
+    );
+    assert.deepEqual(client.sessionStatuses, [
+      "org-1:T1:C1:1700000000.000001:processing",
+      "org-1:T1:C1:1700000000.000001:active",
+    ]);
+    assert.deepEqual(client.reactions, [
+      "org-1:T1:remove:eyes",
+      "org-1:T1:add:hourglass_flowing_sand",
+      "org-1:T1:remove:hourglass_flowing_sand",
+      "org-1:T1:add:black_square_for_stop",
+    ]);
+    assert.deepEqual(
+      client.messages.map((message) => message.content),
+      ["Stopped."],
+    );
   });
 
   it("keeps a root Slack mention as the reply thread root", async () => {

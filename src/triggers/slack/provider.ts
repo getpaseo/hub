@@ -12,6 +12,7 @@ import {
   type TriggerProviderReactionState,
 } from "../index.js";
 import type { SlackAgentSessionStatus, SlackBotClient, SlackThreadMessage } from "./client.js";
+import { isSlackStopReason } from "./stop.js";
 import { NormalizedSlackMentionEventSchema, type NormalizedSlackMentionEvent } from "./events.js";
 import {
   matchSlackTriggers,
@@ -332,6 +333,10 @@ export function createSlackTriggerProvider(options: {
     },
     async onAgentExecutionFailed(context, _output, reason, reactionState) {
       await session.idle(context.target);
+      if (isSlackStopReason(reason)) {
+        await stopWithNotice(options.client, context.target, reactionState);
+        return null;
+      }
       await failWithNotice(
         options.client,
         context.target,
@@ -362,9 +367,9 @@ export function createSlackTriggerProvider(options: {
 
 /**
  * The thread's Slack agent session: `processing` while the agent runs, which shows Slack's
- * working indicator, and `active` once it ends. It sits on top of the reactions, so every
- * failure is reported and swallowed. Slack does not end `processing` when the bot replies, so
- * every terminal hook sets `active`.
+ * working indicator and stop button, and `active` once it ends. It sits on top of the
+ * reactions, so every failure is reported and swallowed. Slack does not end `processing` when
+ * the bot replies, so every terminal hook sets `active`.
  */
 function createAgentSession(
   client: SlackBotClient,
@@ -558,6 +563,23 @@ async function failWithNotice(
     channelId: event.channelId,
     threadTs: event.threadTs,
     content: reason,
+  });
+}
+
+/** A person stopped the run, so the thread says so instead of reporting a failure. */
+async function stopWithNotice(
+  client: SlackBotClient,
+  event: SlackOutputContext,
+  reactionState: TriggerProviderReactionState | undefined,
+): Promise<void> {
+  await removeReactionForPhase(client, event, reactionState);
+  await addReaction(client, event, "black_square_for_stop");
+  await client.sendMessage({
+    organizationId: event.organizationId,
+    teamId: event.teamId,
+    channelId: event.channelId,
+    threadTs: event.threadTs,
+    content: "Stopped.",
   });
 }
 

@@ -21,6 +21,7 @@ settings:
   event_subscriptions:
     bot_events:
       - app_mention
+      - agent_session_stopped
   interactivity:
     is_enabled: false
   org_deploy_enabled: false

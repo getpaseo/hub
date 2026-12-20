@@ -11,8 +11,8 @@ export const SLACK_REQUIRED_BOT_SCOPES = [
 ] as const;
 
 /**
- * Lets Hub run a Slack agent session while an agent works, which shows Slack's working
- * indicator. Requested on install but not required, so a workspace connected before it was added
+ * Lets Hub run a Slack agent session while an agent works: the working indicator and its stop
+ * button. Requested on install but not required, so a workspace connected before it was added
  * keeps working without reinstalling.
  */
 export const SLACK_AGENT_SESSION_SCOPE = "assistant:write";
