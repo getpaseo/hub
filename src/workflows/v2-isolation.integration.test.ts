@@ -1,91 +1,19 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, it } from "vitest";
+import { describe, it } from "vitest";
 import { activityQuery } from "../activity/query-contract.js";
 import { parseProjectConfiguration, ProjectConfigurationStore } from "../configuration/store.js";
 import { createDaemonModule, type DaemonConnection } from "../daemons/index.js";
-import { createDatabase } from "../db/pg.js";
-import { embeddedDatabaseRuntime } from "../db/runtime/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
-import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
-import { EntitlementsService } from "../entitlements/service.js";
 import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
 import { createManualRunProvider } from "../triggers/manual/provider.js";
-import { configuredTriggerEvents, OrganizationTriggerStore } from "../triggers/store.js";
-
-const tempDirs: string[] = [];
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+import { configuredTriggerEvents } from "../triggers/store.js";
+import { createWorkflowV2Fixture } from "../test-utils/workflow-v2-fixture.js";
 
 async function createPGliteFixture() {
-  const dir = await mkdtemp(join(tmpdir(), "paseo-hub-wf-v2-"));
-  tempDirs.push(dir);
-  const { runtime, locks } = await embeddedDatabaseRuntime(dir);
-  await runtime.migrate();
-  const database = createDatabase(runtime, locks);
-  const entitlements = new EntitlementsService(database, { seats: async () => 0 });
-
-  const organizationId = `org_${randomUUID()}`;
-  const userId = `user_${randomUUID()}`;
-  const daemonId = randomUUID();
-  const machineId = randomUUID();
-  const now = new Date("2026-10-01T12:00:00.000Z");
-
-  await runtime.query(`insert into organization (id, name, slug) values ($1, 'Acme', $2)`, [
-    organizationId,
-    `acme-${randomUUID().slice(0, 8)}`,
-  ]);
-  await runtime.query(
-    `insert into "user" (id, name, email, email_verified) values ($1, 'Alice', $2, true)`,
-    [userId, `${userId}@example.test`],
-  );
-  await runtime.query(
-    `insert into machines (id, org_id, source, status) values ($1, $2, $3, 'alive')`,
-    [machineId, organizationId, JSON.stringify({ kind: "daemon", daemonId })],
-  );
-  await runtime.query(
-    `insert into daemons
-       (id, idempotency_key, enrollment_verifier, slug, machine_id, organization_id,
-        server_id, credential_verifier, scopes, status, presence)
-     values ($1, $2, $3, 'devbox', $4, $5, 'srv-1', 'cred-1', '["hub.execute"]', 'active', 'connected')`,
-    [daemonId, `enroll-${daemonId}`, `ver-${daemonId}`, machineId, organizationId],
-  );
-  await database.stampOrganizationEntitlements({
-    organizationId,
-    granted: UNLIMITED_TEMPLATE,
-    planId: null,
-    planVersion: "test",
-    source: "provisioning",
-    actor: null,
-    reason: "test",
-  });
-
-  const validator = {
-    validateAgentConfiguration: async () => ({ valid: true as const }),
-  };
-  const triggerStore = new OrganizationTriggerStore(database, organizationId, validator);
-
-  return {
-    runtime,
-    database,
-    entitlements,
-    triggerStore,
-    organizationId,
-    userId,
-    daemonId,
-    now,
-    close: () => database.close(),
-  };
+  return { ...(await createWorkflowV2Fixture()), now: new Date("2026-10-01T12:00:00.000Z") };
 }
 
 const V1_TRIGGER_YAML = `name: legacy-echo
@@ -1375,6 +1303,8 @@ states:
       };
 
       const fakeAuthority: ExecutionAuthority = {
+        leaseGitHubToken: () => Promise.reject(new Error("unused")),
+        revokeLease: async () => {},
         materialize: async () => ({ env: {} }),
         canResume: async () => true,
         onExecutionTerminal: async (executionId) => {

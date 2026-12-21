@@ -583,7 +583,7 @@ describe("daemon enrollment and execution", () => {
     assert.equal(launchEnv["GIT_CONFIG_COUNT"], "5");
     assert.deepEqual(hub.authorityMintInputs(), [
       {
-        projectId: "00000000-0000-4000-8000-000000000001",
+        organizationId: "org_1",
         connectionSlug: "getpaseo-github",
         repositories: ["getpaseo/paseo"],
         permissions: { contents: "write", pull_requests: "write" },

@@ -46,7 +46,27 @@ export interface ExecutionAuthorityMaterialization {
 export interface MaterializedExecutionAuthority {
   env: Record<string, string>;
 }
+export interface GitHubTokenLeaseRequest {
+  organizationId: string;
+  connectionSlug: string;
+  repositories: readonly string[];
+  permissions: CompiledGitHubAuthority["permissions"];
+  durationMs: number;
+}
+export interface GitHubTokenLease {
+  leaseId: string;
+  env: Record<string, string>;
+  /** When Hub revokes the token on its own, in epoch milliseconds. */
+  expiresAt: number;
+}
 export interface ExecutionAuthority {
+  /**
+   * Issues a GitHub token that no agent execution owns. The caller records `leaseId` on a
+   * workflow step attempt before using `env`, and boot recovery revokes unrecorded leases.
+   */
+  leaseGitHubToken(request: GitHubTokenLeaseRequest): Promise<GitHubTokenLease>;
+  /** Idempotent. Throws while the token may still be live; Hub keeps retrying either way. */
+  revokeLease(leaseId: string): Promise<void>;
   materialize(input: ExecutionAuthorityMaterialization): Promise<MaterializedExecutionAuthority>;
   canResume(input: ExecutionAuthorityMaterialization): Promise<boolean>;
   recover(): Promise<void>;
@@ -65,6 +85,8 @@ export interface CreateExecutionAuthorityOptions {
     | "executionAuthority"
     | "withAdvisoryLock"
     | "findAgentExecutionById"
+    | "findProjectById"
+    | "isWorkflowAuthLeaseHeld"
     | "listAgentSessionExecutions"
   >;
   connectionsForProject: (projectId: string) => ConnectionResolver;
@@ -80,9 +102,77 @@ export function createExecutionAuthority(
 ): ExecutionAuthority {
   const clock = options.clock ?? systemClock;
   const store = options.database.executionAuthority;
-  const timers = new Map<string, { executionId: string; cancel: () => void }>();
+  const timers = new Map<string, { executionId: string | null; cancel: () => void }>();
   const pending = new Map<string, { count: number; terminal: boolean }>();
   let stopped = false;
+
+  async function mintGitHubToken(request: Omit<GitHubTokenLeaseRequest, "durationMs">) {
+    if (!options.githubAuthority)
+      throw authorityError("github_authority_unavailable", "GitHub step authority is unavailable");
+    const minted = await options.githubAuthority.mint(request);
+    return {
+      credential: {
+        provider: "github",
+        token: minted.token,
+        expiresAt: minted.expiresAt,
+      } satisfies ConnectionTokenLease,
+      env: githubEnvironment(minted.botUserId, minted.botLogin, minted.token),
+    };
+  }
+
+  /** Registration completes durably before a token can enter an agent environment. */
+  async function persistLease(
+    executionId: string | null,
+    credential: ConnectionTokenLease,
+    durationMs: number | undefined,
+  ): Promise<ExecutionCredentialLease> {
+    const lease: ExecutionCredentialLease = {
+      id: randomUUID(),
+      executionId,
+      ...credential,
+      deadlineAt: Math.min(
+        credential.expiresAt,
+        durationMs === undefined ? credential.expiresAt : clock.now() + durationMs,
+      ),
+      revoking: false,
+      attempts: 0,
+      nextAttemptAt: 0,
+    };
+    try {
+      await store.saveLease(lease);
+    } catch (error) {
+      await revokeToken(lease);
+      throw error;
+    }
+    return lease;
+  }
+
+  async function leaseGitHubToken(request: GitHubTokenLeaseRequest): Promise<GitHubTokenLease> {
+    if (stopped) throw authorityStoppedError();
+    const { durationMs, ...scope } = request;
+    const { credential, env } = await mintGitHubToken(scope);
+    const lease = await persistLease(null, credential, durationMs);
+    if (stopped) {
+      await release(lease, true);
+      throw authorityStoppedError();
+    }
+    schedule(lease);
+    return { leaseId: lease.id, env, expiresAt: lease.deadlineAt };
+  }
+
+  async function revokeLease(leaseId: string): Promise<void> {
+    const lease = await store.readLease(leaseId);
+    if (!lease) {
+      cancelTimer(leaseId);
+      return;
+    }
+    await release(lease, true);
+    if (await store.readLease(leaseId))
+      throw authorityError(
+        "credential_revocation_pending",
+        "credential revocation has not completed",
+      );
+  }
 
   async function materialize(
     input: ExecutionAuthorityMaterialization,
@@ -116,25 +206,7 @@ export function createExecutionAuthority(
         return { env: existing.env };
       }
       const register = async (credential: ConnectionTokenLease, durationMs?: number) => {
-        const lease: ExecutionCredentialLease = {
-          id: randomUUID(),
-          executionId: input.executionId,
-          ...credential,
-          deadlineAt: Math.min(
-            credential.expiresAt,
-            durationMs === undefined ? credential.expiresAt : clock.now() + durationMs,
-          ),
-          revoking: false,
-          attempts: 0,
-          nextAttemptAt: 0,
-        };
-        // Registration completes durably before a token can enter an agent environment.
-        try {
-          await store.saveLease(lease);
-        } catch (error) {
-          await revokeToken(lease);
-          throw error;
-        }
+        const lease = await persistLease(input.executionId, credential, durationMs);
         ownedLeases.push(lease.id);
         schedule(lease);
         if (state.terminal || stopped) {
@@ -172,22 +244,17 @@ export function createExecutionAuthority(
         ),
       );
       if (input.github) {
-        if (!options.githubAuthority)
-          throw authorityError(
-            "github_authority_unavailable",
-            "GitHub step authority is unavailable",
-          );
-        const github = await options.githubAuthority.mint({
-          projectId: input.projectId,
+        const project = await options.database.findProjectById(input.projectId);
+        if (project === undefined)
+          throw authorityError("github_authority_unavailable", "project is unavailable");
+        const github = await mintGitHubToken({
+          organizationId: project.organizationId,
           connectionSlug: input.github.connection,
           repositories: repositoriesForAuthority(input.github, input.triggerContext),
           permissions: input.github.permissions,
         });
-        await register(
-          { provider: "github", token: github.token, expiresAt: github.expiresAt },
-          input.github.durationMs,
-        );
-        Object.assign(env, githubEnvironment(github.botUserId, github.botLogin, github.token));
+        await register(github.credential, input.github.durationMs);
+        Object.assign(env, github.env);
       }
       await assertActive();
       // A concurrent launch may have won. Keep its environment and revoke only our unused tokens.
@@ -252,6 +319,12 @@ export function createExecutionAuthority(
     );
   }
 
+  async function leaseIsInUse(lease: ExecutionCredentialLease): Promise<boolean> {
+    return lease.executionId === null
+      ? options.database.isWorkflowAuthLeaseHeld(lease.id)
+      : authorityIsInUse(lease.executionId);
+  }
+
   async function recover(): Promise<void> {
     for (const executionId of await store.executions()) {
       if (stopped) return;
@@ -259,8 +332,8 @@ export function createExecutionAuthority(
     }
     for (const lease of await store.leases()) {
       if (stopped) return;
-      if (!(await authorityIsInUse(lease.executionId))) {
-        await store.remove(lease.executionId);
+      if (!(await leaseIsInUse(lease))) {
+        if (lease.executionId !== null) await store.remove(lease.executionId);
         await release(lease, true);
       } else if (lease.revoking || lease.deadlineAt <= clock.now()) {
         await release(lease);
@@ -298,7 +371,7 @@ export function createExecutionAuthority(
             {
               operation: "execution-authority.token.revoke",
               component: "execution-authority",
-              executionId: lease.executionId,
+              ...(lease.executionId === null ? {} : { executionId: lease.executionId }),
             },
             options.logger ? { logger: options.logger } : {},
           );
@@ -313,9 +386,7 @@ export function createExecutionAuthority(
 
   async function release(observed: ExecutionCredentialLease, requested = false): Promise<void> {
     await options.database.withAdvisoryLock(`execution-credential:${observed.id}`, async () => {
-      const lease = (await store.leases(observed.executionId)).find(
-        (item) => item.id === observed.id,
-      );
+      const lease = await store.readLease(observed.id);
       if (!lease) {
         cancelTimer(observed.id);
         return;
@@ -374,7 +445,7 @@ export function createExecutionAuthority(
         {
           operation: "execution-authority.token.revoke",
           component: "execution-authority",
-          executionId: lease.executionId,
+          ...(lease.executionId === null ? {} : { executionId: lease.executionId }),
         },
         {
           kind: "upstreamUnavailable",
@@ -389,6 +460,8 @@ export function createExecutionAuthority(
   }
 
   return {
+    leaseGitHubToken,
+    revokeLease,
     materialize,
     canResume,
     recover,
@@ -396,7 +469,7 @@ export function createExecutionAuthority(
     resourceCounts: () => ({
       executionStates: new Set([
         ...pending.keys(),
-        ...[...timers.values()].map((timer) => timer.executionId),
+        ...[...timers.values()].flatMap((timer) => timer.executionId ?? []),
       ]).size,
       leases: timers.size,
       pendingMaterializations: [...pending.values()].reduce(

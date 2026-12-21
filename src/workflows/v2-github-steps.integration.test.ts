@@ -1,17 +1,9 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, it } from "vitest";
+import { describe, it } from "vitest";
 import { ProjectConfigurationStore } from "../configuration/store.js";
 import { createMemoryDatabase } from "../db/memory.js";
-import { createDatabase } from "../db/pg.js";
-import { embeddedDatabaseRuntime } from "../db/runtime/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
-import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
-import { EntitlementsService } from "../entitlements/service.js";
 import { createExecutionAuthority } from "../execution-authority/index.js";
 import {
   createGitHubWorkflowIntegration,
@@ -25,16 +17,7 @@ import { ReceiptRetention } from "../receipt-retention/index.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
 import { WORKFLOW_V2_WAIT_SIGNAL_RECEIPT_REASON } from "../triggers/drop-reason.js";
 import { createGitHubTriggerProvider } from "../triggers/github/provider.js";
-import { OrganizationTriggerStore } from "../triggers/store.js";
-
-const tempDirs: string[] = [];
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+import { connectGitHub, createWorkflowV2Fixture } from "../test-utils/workflow-v2-fixture.js";
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
@@ -103,80 +86,8 @@ class InjectableGitHubApiClient implements GitHubWorkflowApiClient {
 }
 
 async function createGitHubV2Fixture() {
-  const dir = await mkdtemp(join(tmpdir(), "paseo-hub-wf-v2-gh-"));
-  tempDirs.push(dir);
-  const { runtime, locks } = await embeddedDatabaseRuntime(dir);
-  await runtime.migrate();
-  const database = createDatabase(runtime, locks);
-  const entitlements = new EntitlementsService(database, { seats: async () => 0 });
-
-  const organizationId = `org_${randomUUID()}`;
-  const userId = `user_${randomUUID()}`;
-  const daemonId = randomUUID();
-  const machineId = randomUUID();
-  const githubConnectionId = randomUUID();
-  const installationId = 777;
-  const repositoryId = 9001;
-
-  await runtime.query(`insert into organization (id, name, slug) values ($1, 'Paseo', $2)`, [
-    organizationId,
-    `paseo-${randomUUID().slice(0, 8)}`,
-  ]);
-  await runtime.query(
-    `insert into "user" (id, name, email, email_verified) values ($1, 'Mo', $2, true)`,
-    [userId, `${userId}@example.test`],
-  );
-  await runtime.query(
-    `insert into machines (id, org_id, source, status) values ($1, $2, $3, 'alive')`,
-    [machineId, organizationId, JSON.stringify({ kind: "daemon", daemonId })],
-  );
-  await runtime.query(
-    `insert into daemons
-       (id, idempotency_key, enrollment_verifier, slug, machine_id, organization_id,
-        server_id, credential_verifier, scopes, status, presence)
-     values ($1, $2, $3, 'devbox', $4, $5, 'srv-1', 'cred-1', '["hub.execute"]', 'active', 'connected')`,
-    [daemonId, `enroll-${daemonId}`, `ver-${daemonId}`, machineId, organizationId],
-  );
-  await runtime.query(
-    `insert into github_connections
-       (id, organization_id, installation_id, provider_application_id, slug, account_id, account_login, account_type, status)
-     values ($1, $2, $3, 'app-1', 'getpaseo', 'acc-1', 'getpaseo', 'Organization', 'active')`,
-    [githubConnectionId, organizationId, installationId],
-  );
-  await runtime.query(
-    `insert into github_repositories
-       (organization_id, connection_id, repository_id, full_name, default_branch)
-     values ($1, $2, $3, 'getpaseo/paseo', 'main')`,
-    [organizationId, githubConnectionId, repositoryId],
-  );
-  await database.stampOrganizationEntitlements({
-    organizationId,
-    granted: UNLIMITED_TEMPLATE,
-    planId: null,
-    planVersion: "test",
-    source: "provisioning",
-    actor: null,
-    reason: "test",
-  });
-
-  const validator = {
-    validateAgentConfiguration: async () => ({ valid: true as const }),
-  };
-  const triggerStore = new OrganizationTriggerStore(database, organizationId, validator);
-
-  return {
-    runtime,
-    database,
-    entitlements,
-    triggerStore,
-    organizationId,
-    userId,
-    daemonId,
-    githubConnectionId,
-    installationId,
-    repositoryId,
-    close: () => database.close(),
-  };
+  const fixture = await createWorkflowV2Fixture();
+  return { ...fixture, ...(await connectGitHub(fixture)) };
 }
 
 const FACTORY_LOOP_YAML = `version: 2
@@ -1703,14 +1614,18 @@ states:
       now: currentTime,
     });
     const wakeAt = new Date(currentTime.getTime() + 90 * 60_000);
-    await store.suspendStepAttempt(attempt.id, {
-      kind: "integration",
-      integrationId: "github",
-      stepName: "wait_ci",
-      waitKey: "github:wait_ci:getpaseo/paseo#42",
-      input: { connection: "getpaseo", repo: "getpaseo/paseo", pr_number: 42, head_sha: "sha-1" },
-      wakeAt,
-    });
+    await store.suspendStepAttempt(
+      attempt.id,
+      {
+        kind: "integration",
+        integrationId: "github",
+        stepName: "wait_ci",
+        waitKey: "github:wait_ci:getpaseo/paseo#42",
+        input: { connection: "getpaseo", repo: "getpaseo/paseo", pr_number: 42, head_sha: "sha-1" },
+        wakeAt,
+      },
+      currentTime,
+    );
     await store.transitionRun({ runId, status: "waiting", now: currentTime });
 
     // 1. Wait route emitted only for GitHub wait signal sources with signalOnly: true.

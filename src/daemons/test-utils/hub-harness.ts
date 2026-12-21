@@ -217,7 +217,7 @@ export class HubHarness {
   private publicBaseUrlEnabled = true;
   private completionTokenSecretEnabled = true;
   private readonly authorityMints: Array<{
-    projectId: string;
+    organizationId: string;
     connectionSlug: string;
     repositories: readonly string[];
     permissions: Readonly<Record<string, "read" | "write" | "admin">>;
@@ -2213,7 +2213,13 @@ interface Enrollment {
   webSocketUrl: string;
   permissions: string[];
 }
-class TestDaemon {
+
+/** What Hub stores for a daemon credential. */
+export function daemonCredentialVerifier(credential: string): string {
+  return createHash("sha256").update(credential).digest("base64url");
+}
+
+export class TestDaemon {
   private socket: WebSocket | undefined;
   private permissions: string[] = [];
   private readonly agents = new Map<string, Record<string, unknown>>();
@@ -2255,6 +2261,13 @@ class TestDaemon {
     const id = randomUUID();
     return new TestDaemon(origin, id, `daemon-${id.slice(0, 8)}`, randomUUID());
   }
+  /** A daemon whose enrollment the Hub already stores; `connectExisting` opens its socket. */
+  static enrolled(origin: string, daemonId: string, credential: string): TestDaemon {
+    const socketUrl = daemonSocketUrl(origin);
+    const daemon = new TestDaemon(origin, daemonId, "devbox", credential, socketUrl);
+    daemon.permissions = ["hub.execute"];
+    return daemon;
+  }
   async enroll(
     token: string,
     hostname?: string,
@@ -2272,7 +2285,7 @@ class TestDaemon {
         idempotencyKey: this.idempotencyKey,
         serverId: randomUUID(),
         ...(daemonPublicKey === undefined ? {} : { daemonPublicKey }),
-        credentialVerifier: createHash("sha256").update(this.credential).digest("base64url"),
+        credentialVerifier: daemonCredentialVerifier(this.credential),
         ...(hostname === undefined ? {} : { hostname }),
         permissions,
       }),
@@ -2298,7 +2311,7 @@ class TestDaemon {
         idempotencyKey: randomUUID(),
         serverId: randomUUID(),
         daemonPublicKey: "public-key",
-        credentialVerifier: createHash("sha256").update(this.credential).digest("base64url"),
+        credentialVerifier: daemonCredentialVerifier(this.credential),
       }),
     });
     return { status: response.status, body: await response.json().catch(() => undefined) };
@@ -2316,7 +2329,7 @@ class TestDaemon {
         idempotencyKey: this.idempotencyKey,
         serverId: randomUUID(),
         daemonPublicKey: "public-key",
-        credentialVerifier: createHash("sha256").update(this.credential).digest("base64url"),
+        credentialVerifier: daemonCredentialVerifier(this.credential),
         scopes: ["hub.execution.*"],
       }),
     });
@@ -2380,14 +2393,12 @@ class TestDaemon {
     });
   }
   replacement(origin = this.origin): TestDaemon {
-    const webSocketUrl = new URL("/api/daemons/socket", origin);
-    webSocketUrl.protocol = "ws:";
     const replacement = new TestDaemon(
       origin,
       this.daemonId,
       this.slug,
       this.credential,
-      webSocketUrl.toString(),
+      daemonSocketUrl(origin),
     );
     for (const [agentId, agent] of this.agents) replacement.agents.set(agentId, agent);
     replacement.controls.push(...this.controls);
@@ -2519,10 +2530,7 @@ class TestDaemon {
     return this.credential.length > 0;
   }
   matchesStoredVerifier(verifier: string): boolean {
-    return (
-      verifier === createHash("sha256").update(this.credential).digest("base64url") &&
-      verifier !== this.credential
-    );
+    return verifier === daemonCredentialVerifier(this.credential) && verifier !== this.credential;
   }
   async starts(agentId: string): Promise<void> {
     this.send({
@@ -2845,6 +2853,12 @@ class TestDaemon {
 
 function isHubHello(value: unknown): boolean {
   return typeof value === "object" && value !== null && "type" in value && value.type === "hello";
+}
+
+function daemonSocketUrl(origin: string): string {
+  const url = new URL("/api/daemons/socket", origin);
+  url.protocol = "ws:";
+  return url.toString();
 }
 
 function agentSnapshot(

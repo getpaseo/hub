@@ -153,7 +153,7 @@ export class OrganizationTriggerStore {
         {
           environments: workflow.environments,
           events: workflow.eventBindings,
-          integrationSteps: workflow.integrationSteps,
+          githubConnections: workflow.githubConnections,
         },
       );
       if (!resolved.success) {

@@ -12,6 +12,11 @@ import {
   type GitHubPullRequestState,
   type GitHubWorkflowApiClient,
 } from "./internal/client.js";
+import {
+  createGitHubAuthSlot,
+  GitHubAuthGrantSchema,
+  type GitHubWorkflowCredentials,
+} from "./internal/auth.js";
 import { createMergePrStep } from "./internal/merge-pr.js";
 import {
   validateGitHubIntegrationStep,
@@ -34,6 +39,7 @@ export const GITHUB_WORKFLOW_INTEGRATION_ID = "github";
 
 export {
   createOctokitGitHubWorkflowApiClient,
+  GitHubAuthGrantSchema,
   isGitHubWaitSignalSource,
   validateGitHubIntegrationStep,
 };
@@ -49,6 +55,7 @@ export type {
   GitHubPullRequestState,
   GitHubStepValidationIssue,
   GitHubWorkflowApiClient,
+  GitHubWorkflowCredentials,
   MergePrOutput,
   ValidatedGitHubStepConnection,
   WaitCiOutput,
@@ -56,12 +63,14 @@ export type {
 
 export interface CreateGitHubWorkflowIntegrationOptions {
   readonly client: GitHubWorkflowApiClient;
+  /** Without it the integration has no `auth.github` slot. */
+  readonly credentials?: GitHubWorkflowCredentials;
 }
 
 /**
  * First-party GitHub workflow integration implementing `@getpaseo/workflows`'s
  * `WorkflowIntegration` contract (`github.wait_ci` and `github.merge_pr`).
- * Receives only a narrow injected `GitHubWorkflowApiClient` — never a DB handle.
+ * Receives only the narrow injected API client and token leases — never a DB handle.
  */
 export function createGitHubWorkflowIntegration(
   options: CreateGitHubWorkflowIntegrationOptions,
@@ -91,5 +100,8 @@ export function createGitHubWorkflowIntegration(
       wait_ci: waitCiStep,
       merge_pr: createMergePrStep(options.client),
     },
+    ...(options.credentials === undefined
+      ? {}
+      : { auth: createGitHubAuthSlot(options.credentials) }),
   };
 }

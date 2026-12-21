@@ -181,6 +181,16 @@ class PgDatabase implements Database {
     );
   }
 
+  async isWorkflowAuthLeaseHeld(leaseId: string): Promise<boolean> {
+    const result = await this.pool.query(
+      `select 1 from workflow_step_runs
+        where status in ('running', 'waiting') and active_leases @> $1::jsonb
+        limit 1`,
+      [JSON.stringify([{ leaseId }])],
+    );
+    return result.rows.length > 0;
+  }
+
   workflowStore(scope: HubWorkflowStoreScope): HubWorkflowStoreContract {
     return new HubWorkflowStore({ runtime: this.pool, locks: this.locks, scope });
   }

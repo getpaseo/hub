@@ -2,7 +2,8 @@ import type { QueryHandle } from "../../db/runtime/index.js";
 
 export interface ExecutionCredentialLease {
   id: string;
-  executionId: string;
+  /** Null for a workflow step's token, which is minted before any agent execution exists. */
+  executionId: string | null;
   token: string;
   provider: "github";
   expiresAt: number;
@@ -24,6 +25,7 @@ export interface ExecutionAuthorityStore {
   commit(record: ExecutionAuthorityRecord): Promise<ExecutionAuthorityRecord>;
   remove(executionId: string): Promise<void>;
   leases(executionId?: string): Promise<ExecutionCredentialLease[]>;
+  readLease(id: string): Promise<ExecutionCredentialLease | undefined>;
   saveLease(lease: ExecutionCredentialLease): Promise<void>;
   removeLease(id: string): Promise<void>;
 }
@@ -71,6 +73,14 @@ export class ExecutionAuthorityRepository implements ExecutionAuthorityStore {
       executionId === undefined ? [] : [executionId],
     );
     return result.rows.map((row) => row.data);
+  }
+
+  async readLease(id: string) {
+    const result = await this.database.query<{ data: ExecutionCredentialLease }>(
+      "select data from execution_credential_leases where id = $1",
+      [id],
+    );
+    return result.rows[0]?.data;
   }
 
   async saveLease(lease: ExecutionCredentialLease) {

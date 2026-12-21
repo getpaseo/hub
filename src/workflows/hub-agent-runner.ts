@@ -19,6 +19,7 @@ import {
 } from "../db/types.js";
 import {
   buildLaunchMachineIntent,
+  type DispatchLaunchMachineIntent,
   type LaunchMachineIntent,
 } from "../dispatcher/launch-machine-intent.js";
 import { EntitlementDenied } from "../entitlements/catalog.js";
@@ -38,24 +39,26 @@ import {
 
 const DEFAULT_STEP_MAX_RUNTIME_MS = 60 * 60_000;
 const DEFAULT_STEP_IDLE_TIMEOUT_MS = 10 * 60_000;
+/** Backstop for a daemon that reconnects while the step is still being parked. */
+const DAEMON_UNAVAILABLE_RETRY_MS = 30_000;
 
-export class DaemonDispatchDeferredError extends Error {
-  constructor(readonly daemonId: string) {
-    super(`daemon ${daemonId} is not currently dispatchable`);
-    this.name = "DaemonDispatchDeferredError";
-  }
+/** The workflow revision a runner launches steps for. */
+export interface HubAgentRunnerScope {
+  readonly organizationId: string;
+  readonly projectId: string;
+  readonly configurationRevisionId: string;
 }
 
 export interface HubAgentRunnerOptions {
   readonly database: Database;
+  readonly scope: HubAgentRunnerScope;
   readonly entitlements: EntitlementsService | null;
   readonly executionAuthority?: ExecutionAuthority;
-  readonly dispatchLaunchMachineIntent?: (intent: LaunchMachineIntent) => Promise<unknown>;
+  readonly dispatchLaunchMachineIntent?: DispatchLaunchMachineIntent;
   readonly dispatchableDaemonIds?: () => readonly string[];
   readonly validateLaunchMachineIntent?: (intent: LaunchMachineIntent) => void;
   readonly onCancelExecution?: (execution: AgentExecutionRecord, reason: string) => Promise<void>;
   readonly onReleaseAuthority?: (executionId: string) => Promise<void>;
-  readonly onDispatchDeferred?: (request: AgentStepReq, daemonId: string) => Promise<void> | void;
   readonly onDispatchError?: (request: AgentStepReq, error: unknown) => Promise<void> | void;
   readonly onRunStarted?: (run: AcceptedTriggerRunRecord) => Promise<void>;
   readonly now?: () => Date;
@@ -78,6 +81,21 @@ export class HubAgentRunner implements AgentRunnerContract {
     this.now = options.now ?? (() => new Date());
     this.logger = options.logger ?? defaultLogger;
     this.ownsAuthorityRelease = options.onCancelExecution === undefined;
+  }
+
+  /** Keeps the engine from issuing step credentials for a daemon that cannot take the step. */
+  async canStart(target: AgentStepReq["target"]): Promise<boolean> {
+    const dispatchable = this.options.dispatchableDaemonIds?.();
+    if (dispatchable === undefined) return true;
+    const { organizationId } = this.options.scope;
+    const configuration = await this.loadRevisionConfiguration(this.options.scope);
+    const daemon = await this.resolveDaemonIdentity(
+      organizationId,
+      target?.daemon,
+      findEnvironment(configuration, target),
+    );
+    // An unresolvable target is a step failure for `start` to report, not a reason to wait.
+    return daemon === undefined || dispatchable.includes(daemon.daemonId);
   }
 
   async start(request: AgentStepReq): Promise<AgentStepRes> {
@@ -228,11 +246,12 @@ export class HubAgentRunner implements AgentRunnerContract {
   ): Promise<AgentStepRes> {
     const dispatchable = this.options.dispatchableDaemonIds?.();
     if (dispatchable !== undefined && !dispatchable.includes(intent.environment.daemonId)) {
-      if (this.options.onDispatchDeferred !== undefined) {
-        await this.options.onDispatchDeferred(request, intent.environment.daemonId);
-        return { status: "running", executionId };
-      }
-      throw new DaemonDispatchDeferredError(intent.environment.daemonId);
+      // Nothing may exist yet for a parked attempt: the engine never cancels one.
+      return {
+        status: "pending",
+        reason: "daemon_unavailable",
+        retryAfterMs: DAEMON_UNAVAILABLE_RETRY_MS,
+      };
     }
 
     try {
@@ -322,7 +341,10 @@ export class HubAgentRunner implements AgentRunnerContract {
     }
     let result: unknown;
     try {
-      result = await dispatch(intent);
+      result = await dispatch(
+        intent,
+        intent.secretEnvKeys === undefined ? undefined : request.secrets,
+      );
     } catch (error) {
       if (this.options.onDispatchError !== undefined) {
         await this.options.onDispatchError(request, error);
@@ -417,12 +439,7 @@ export class HubAgentRunner implements AgentRunnerContract {
     | { error: string }
   > {
     const targetDaemonSlug = request.target?.daemon;
-    const envMatch = configuration?.environments.find(
-      (candidate) =>
-        candidate.kind === "daemon" &&
-        (candidate.name === request.target?.environment ||
-          (targetDaemonSlug !== undefined && candidate.daemon === targetDaemonSlug)),
-    );
+    const envMatch = findEnvironment(configuration, request.target);
     const resolvedDaemon = await this.resolveDaemonIdentity(
       run.organizationId,
       targetDaemonSlug,
@@ -454,6 +471,16 @@ export class HubAgentRunner implements AgentRunnerContract {
         ...(worktree === undefined ? {} : { worktree }),
       },
     };
+  }
+
+  private async loadRevisionConfiguration(
+    scope: HubAgentRunnerScope,
+  ): Promise<CompiledHubConfig | undefined> {
+    const revision = await this.options.database.findProjectConfigurationRevision(
+      scope.projectId,
+      scope.configurationRevisionId,
+    );
+    return parseRevisionHubConfig(revision?.normalizedConfiguration);
   }
 
   private async resolveDaemonIdentity(
@@ -554,6 +581,7 @@ function assembleLaunchMachineIntent(input: {
   const allowOutputs = buildNativeAllowOutputs(request.allowOutputs);
   const outputSchema =
     request.outputSchema === undefined ? undefined : toHubJsonValue(request.outputSchema);
+  const secretEnvKeys = Object.keys(request.secrets).sort();
   const continuation = buildNativeContinuation(
     request,
     run.conversation,
@@ -586,6 +614,7 @@ function assembleLaunchMachineIntent(input: {
       configurationRevisionId: run.configurationRevisionId,
     }),
     ...(continuation === undefined ? {} : { continuation }),
+    ...(secretEnvKeys.length === 0 ? {} : { secretEnvKeys }),
     workflowStepRunId: stepRun.id,
     ...(outputSchema === undefined ? {} : { outputSchema }),
     deadlineAt,
@@ -610,6 +639,18 @@ function buildNativeContinuation(
       github: null,
     },
   };
+}
+
+function findEnvironment(
+  configuration: CompiledHubConfig | undefined,
+  target: AgentStepReq["target"],
+): CompiledHubConfig["environments"][number] | undefined {
+  return configuration?.environments.find(
+    (candidate) =>
+      candidate.kind === "daemon" &&
+      (candidate.name === target?.environment ||
+        (target?.daemon !== undefined && candidate.daemon === target.daemon)),
+  );
 }
 
 function findMatchingStepRun(

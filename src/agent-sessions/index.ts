@@ -6,6 +6,7 @@ import type { Database, AgentExecutionRecord } from "../db/types.js";
 import {
   DEFAULT_STARTUP_TIMEOUT_MS,
   type LaunchMachineIntent,
+  type LaunchSecrets,
 } from "../dispatcher/launch-machine-intent.js";
 import type { DaemonCreateAgentOptions } from "../daemons/protocol.js";
 import type { AgentConnection, AgentEvent } from "../daemons/agents/index.js";
@@ -36,6 +37,8 @@ export class AgentSessions {
     executionId: string;
     intent: LaunchMachineIntent;
     connection: AgentConnection;
+    /** Values for `intent.secretEnvKeys`. They reach the daemon and are never stored. */
+    secrets?: LaunchSecrets | undefined;
     createOptions: () => Promise<DaemonCreateAgentOptions>;
     onEvent: (event: AgentEvent) => void;
   }): Promise<{
@@ -145,7 +148,11 @@ export class AgentSessions {
       await this.database.attachExecutionToSession(input.executionId, id);
       let action: AgentSessionAction = "continued";
       if (session.agentId === null) {
-        const agent = await input.connection.create(id, session.creationOptions, startupTimeoutMs);
+        const agent = await input.connection.create(
+          id,
+          withSecretEnvironment(session.creationOptions, input.intent, input.secrets),
+          startupTimeoutMs,
+        );
         session = { ...session, agentId: agent.id, workspaceId: agent.workspaceId };
         await this.database.saveAgentSession(session);
         action = "created";
@@ -292,6 +299,23 @@ export class AgentSessions {
     }
     return false;
   }
+}
+
+function withSecretEnvironment(
+  options: DaemonCreateAgentOptions,
+  intent: LaunchMachineIntent,
+  secrets: Readonly<Record<string, string>> | undefined,
+): DaemonCreateAgentOptions {
+  if (intent.secretEnvKeys === undefined) return options;
+  const env = { ...options.env };
+  // Only what the persisted intent declares reaches the agent.
+  for (const key of intent.secretEnvKeys) {
+    const value = secrets?.[key];
+    // A restarted Hub no longer has it, and an agent must not start without its authority.
+    if (value === undefined) throw new AgentSessionError("execution_credentials_unavailable");
+    env[key] = value;
+  }
+  return { ...options, env };
 }
 
 function deriveSessionId(projectId: string, key: string): string {

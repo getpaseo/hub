@@ -1,0 +1,107 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { onTestFinished } from "vitest";
+import { createDatabase } from "../db/pg.js";
+import { embeddedDatabaseRuntime } from "../db/runtime/index.js";
+import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
+import { EntitlementsService } from "../entitlements/service.js";
+import { OrganizationTriggerStore } from "../triggers/store.js";
+
+/**
+ * A migrated database holding what a `version: 2` workflow needs to deploy and run: an
+ * organization with a member and one connected daemon, `devbox`. Its files are removed when the
+ * calling test finishes.
+ */
+export async function createWorkflowV2Fixture({
+  daemonCredentialVerifier = "cred-1",
+}: {
+  /** Pass the verifier of a credential to let a daemon connect as `devbox`. */
+  daemonCredentialVerifier?: string;
+} = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-hub-wf-v2-"));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const { runtime, locks } = await embeddedDatabaseRuntime(dir);
+  await runtime.migrate();
+  const database = createDatabase(runtime, locks);
+  const entitlements = new EntitlementsService(database, { seats: async () => 0 });
+
+  const organizationId = `org_${randomUUID()}`;
+  const userId = `user_${randomUUID()}`;
+  const daemonId = randomUUID();
+  const machineId = randomUUID();
+
+  await runtime.query(`insert into organization (id, name, slug) values ($1, 'Acme', $2)`, [
+    organizationId,
+    `acme-${randomUUID().slice(0, 8)}`,
+  ]);
+  await runtime.query(
+    `insert into "user" (id, name, email, email_verified) values ($1, 'Alice', $2, true)`,
+    [userId, `${userId}@example.test`],
+  );
+  await runtime.query(
+    `insert into machines (id, org_id, source, status) values ($1, $2, $3, 'alive')`,
+    [machineId, organizationId, JSON.stringify({ kind: "daemon", daemonId })],
+  );
+  await runtime.query(
+    `insert into daemons
+       (id, idempotency_key, enrollment_verifier, slug, machine_id, organization_id,
+        server_id, credential_verifier, scopes, status, presence)
+     values ($1, $2, $3, 'devbox', $4, $5, 'srv-1', $6, '["hub.execute"]', 'active', 'connected')`,
+    [
+      daemonId,
+      `enroll-${daemonId}`,
+      `ver-${daemonId}`,
+      machineId,
+      organizationId,
+      daemonCredentialVerifier,
+    ],
+  );
+  await database.stampOrganizationEntitlements({
+    organizationId,
+    granted: UNLIMITED_TEMPLATE,
+    planId: null,
+    planVersion: "test",
+    source: "provisioning",
+    actor: null,
+    reason: "test",
+  });
+
+  const triggerStore = new OrganizationTriggerStore(database, organizationId, {
+    validateAgentConfiguration: async () => ({ valid: true as const }),
+  });
+
+  return {
+    runtime,
+    database,
+    entitlements,
+    triggerStore,
+    organizationId,
+    userId,
+    daemonId,
+    close: () => database.close(),
+  };
+}
+
+export type WorkflowV2Fixture = Awaited<ReturnType<typeof createWorkflowV2Fixture>>;
+
+/** Adds the `getpaseo` GitHub connection and its `getpaseo/paseo` repository. */
+export async function connectGitHub(fx: WorkflowV2Fixture) {
+  const githubConnectionId = randomUUID();
+  const installationId = 777;
+  const repositoryId = 9001;
+  await fx.runtime.query(
+    `insert into github_connections
+       (id, organization_id, installation_id, provider_application_id, slug, account_id, account_login, account_type, status)
+     values ($1, $2, $3, 'app-1', 'getpaseo', 'acc-1', 'getpaseo', 'Organization', 'active')`,
+    [githubConnectionId, fx.organizationId, installationId],
+  );
+  await fx.runtime.query(
+    `insert into github_repositories
+       (organization_id, connection_id, repository_id, full_name, default_branch)
+     values ($1, $2, $3, 'getpaseo/paseo', 'main')`,
+    [fx.organizationId, githubConnectionId, repositoryId],
+  );
+  return { githubConnectionId, installationId, repositoryId };
+}

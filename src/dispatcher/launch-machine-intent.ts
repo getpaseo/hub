@@ -16,6 +16,14 @@ export interface DaemonEnvironmentTarget {
   worktree?: WorktreeTarget;
 }
 
+/** Secret environment values for one launch, held in memory and never persisted with its intent. */
+export type LaunchSecrets = Readonly<Record<string, string>>;
+
+export type DispatchLaunchMachineIntent = (
+  intent: LaunchMachineIntent,
+  secrets?: LaunchSecrets,
+) => Promise<unknown>;
+
 export interface LaunchMachineIntent {
   continuation?: { key: string | null; compatibility: unknown };
   kind: "launch_machine";
@@ -29,6 +37,11 @@ export interface LaunchMachineIntent {
   environment: DaemonEnvironmentTarget;
   env?: Readonly<Record<string, string>>;
   github?: CompiledGitHubAuthority;
+  /**
+   * Names of the agent environment variables that are handed to the dispatcher in memory and
+   * never stored. An agent must not be created without them.
+   */
+  secretEnvKeys?: readonly string[];
   tools?: IntegrationToolGrants;
   /** Authored workspace title, already rendered; absent means Hub's default workspace title. */
   title?: string;

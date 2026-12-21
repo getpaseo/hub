@@ -2911,6 +2911,7 @@ class MemoryDatabase implements Database {
           (lease) => executionId === undefined || lease.executionId === executionId,
         ),
       ),
+    readLease: async (id) => structuredClone(this.authorityLeases.get(id)),
     saveLease: async (lease) => {
       this.authorityLeases.set(lease.id, structuredClone(lease));
     },
@@ -2918,6 +2919,14 @@ class MemoryDatabase implements Database {
       this.authorityLeases.delete(id);
     },
   };
+
+  async isWorkflowAuthLeaseHeld(leaseId: string): Promise<boolean> {
+    return [...this.workflowStepRuns.values()].some(
+      (step) =>
+        (step.status === "running" || step.status === "waiting") &&
+        step.activeLeases.some((lease) => lease.leaseId === leaseId),
+    );
+  }
 
   private readonly agentSessions = new Map<
     string,

@@ -9,7 +9,7 @@ import {
 } from "../workflows/engine.js";
 import type { HubWorkflowIntegration } from "../workflows/integration-contract.js";
 import { WorkflowV2Engine, type WorkflowV2EngineOptions } from "../workflows/v2-engine.js";
-import type { LaunchMachineIntent } from "./launch-machine-intent.js";
+import type { DispatchLaunchMachineIntent, LaunchMachineIntent } from "./launch-machine-intent.js";
 
 export { buildLaunchMachineIntent, type LaunchMachineIntent } from "./launch-machine-intent.js";
 
@@ -20,7 +20,7 @@ export interface DispatcherOptions {
   providers?: readonly TriggerProvider[];
   executionAuthority?: ExecutionAuthority;
   integrations?: readonly HubWorkflowIntegration[];
-  dispatchLaunchMachineIntent?: (intent: LaunchMachineIntent) => Promise<unknown>;
+  dispatchLaunchMachineIntent?: DispatchLaunchMachineIntent;
   dispatchableDaemonIds?: DurableWorkflowEngineOptions["dispatchableDaemonIds"];
   validateLaunchMachineIntent?: DurableWorkflowEngineOptions["validateLaunchMachineIntent"];
   configurationRevisionId?: string;

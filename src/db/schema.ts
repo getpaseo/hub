@@ -627,7 +627,7 @@ export const workflowWaits = pgTable(
     triggerRunId: uuid("trigger_run_id").notNull(),
     stepAttemptId: uuid("step_attempt_id").notNull(),
     stepId: text("step_id").notNull(),
-    kind: text().$type<"integration" | "wait_workflow" | "gate" | "sleep">().notNull(),
+    kind: text().$type<"integration" | "wait_workflow" | "gate" | "sleep" | "pending">().notNull(),
     integrationId: text("integration_id"),
     stepName: text("step_name"),
     waitKey: text("wait_key"),
@@ -649,7 +649,7 @@ export const workflowWaits = pgTable(
       .where(sql`${table.kind} = 'wait_workflow'`),
     check(
       "workflow_waits_kind_check",
-      sql`${table.kind} in ('integration', 'wait_workflow', 'gate', 'sleep')`,
+      sql`${table.kind} in ('integration', 'wait_workflow', 'gate', 'sleep', 'pending')`,
     ),
     foreignKey({
       columns: [table.triggerRunId],
@@ -1687,9 +1687,9 @@ export const executionCredentialLeases = pgTable(
   "execution_credential_leases",
   {
     id: uuid("id").primaryKey(),
-    executionId: uuid("execution_id")
-      .notNull()
-      .references(() => agentExecutions.id, { onDelete: "cascade" }),
+    executionId: uuid("execution_id").references(() => agentExecutions.id, {
+      onDelete: "cascade",
+    }),
     data: jsonb("data").notNull(),
   },
   (table) => [index("execution_credential_leases_execution_idx").on(table.executionId)],
