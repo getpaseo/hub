@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { describe, it, vi } from "vitest";
 import { z } from "zod";
 import { createApplicationRuntime } from "../application-runtime.js";
 import { createDaemonModule, type DaemonConnection } from "../daemons/index.js";
 import { DaemonResponseLostError } from "../daemons/protocol.js";
-import { TestDaemon } from "../daemons/test-utils/hub-harness.js";
+import { daemonCredentialVerifier, TestDaemon } from "../daemons/test-utils/hub-harness.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import { createExecutionAuthority } from "../execution-authority/index.js";
 import {
@@ -49,8 +49,8 @@ states:
         terminal: done
 `;
 
-async function createFixture() {
-  const fixture = await createWorkflowV2Fixture();
+async function createFixture(options?: Parameters<typeof createWorkflowV2Fixture>[0]) {
+  const fixture = await createWorkflowV2Fixture(options);
   await connectGitHub(fixture);
   const { trigger } = await fixture.triggerStore.save({ yaml: AUTH_YAML, userId: fixture.userId });
   return { ...fixture, projectId: trigger.runtimeProjectId };
@@ -612,7 +612,7 @@ describe("v2 workflow auth deploy validation", () => {
  * The application as `createApplicationRuntime` composes it, listening for daemons. Only GitHub and
  * the daemon are fakes.
  */
-async function startComposedHub(fx: Fixture) {
+async function startComposedHub(fx: Fixture, daemonCredential: string) {
   const { world, github } = createWorld();
   let dispatchEvent: TriggerHandler | undefined;
   const registration: ProviderRegistration = {
@@ -656,12 +656,7 @@ async function startComposedHub(fx: Fixture) {
     void runtime.hub.handleUpgrade!(request, socket, head);
   });
 
-  const credential = randomUUID();
-  await fx.runtime.query(`update daemons set credential_verifier = $2 where id = $1`, [
-    fx.daemonId,
-    createHash("sha256").update(credential).digest("base64url"),
-  ]);
-  const daemon = TestDaemon.enrolled(origin, fx.daemonId, credential);
+  const daemon = TestDaemon.enrolled(origin, fx.daemonId, daemonCredential);
 
   return {
     world,
@@ -681,8 +676,11 @@ async function startComposedHub(fx: Fixture) {
 
 describe("v2 workflow step auth.github in the composed application", () => {
   it("parks an offline run and launches it with a token when the daemon connects", async () => {
-    const fx = await createFixture();
-    const hub = await startComposedHub(fx);
+    const credential = randomUUID();
+    const fx = await createFixture({
+      daemonCredentialVerifier: daemonCredentialVerifier(credential),
+    });
+    const hub = await startComposedHub(fx, credential);
     try {
       await hub.run(11);
       const wakeAt = await vi.waitFor(

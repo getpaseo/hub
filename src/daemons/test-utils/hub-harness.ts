@@ -2213,6 +2213,12 @@ interface Enrollment {
   webSocketUrl: string;
   permissions: string[];
 }
+
+/** What Hub stores for a daemon credential. */
+export function daemonCredentialVerifier(credential: string): string {
+  return createHash("sha256").update(credential).digest("base64url");
+}
+
 export class TestDaemon {
   private socket: WebSocket | undefined;
   private permissions: string[] = [];
@@ -2279,7 +2285,7 @@ export class TestDaemon {
         idempotencyKey: this.idempotencyKey,
         serverId: randomUUID(),
         ...(daemonPublicKey === undefined ? {} : { daemonPublicKey }),
-        credentialVerifier: createHash("sha256").update(this.credential).digest("base64url"),
+        credentialVerifier: daemonCredentialVerifier(this.credential),
         ...(hostname === undefined ? {} : { hostname }),
         permissions,
       }),
@@ -2305,7 +2311,7 @@ export class TestDaemon {
         idempotencyKey: randomUUID(),
         serverId: randomUUID(),
         daemonPublicKey: "public-key",
-        credentialVerifier: createHash("sha256").update(this.credential).digest("base64url"),
+        credentialVerifier: daemonCredentialVerifier(this.credential),
       }),
     });
     return { status: response.status, body: await response.json().catch(() => undefined) };
@@ -2323,7 +2329,7 @@ export class TestDaemon {
         idempotencyKey: this.idempotencyKey,
         serverId: randomUUID(),
         daemonPublicKey: "public-key",
-        credentialVerifier: createHash("sha256").update(this.credential).digest("base64url"),
+        credentialVerifier: daemonCredentialVerifier(this.credential),
         scopes: ["hub.execution.*"],
       }),
     });
@@ -2524,10 +2530,7 @@ export class TestDaemon {
     return this.credential.length > 0;
   }
   matchesStoredVerifier(verifier: string): boolean {
-    return (
-      verifier === createHash("sha256").update(this.credential).digest("base64url") &&
-      verifier !== this.credential
-    );
+    return verifier === daemonCredentialVerifier(this.credential) && verifier !== this.credential;
   }
   async starts(agentId: string): Promise<void> {
     this.send({

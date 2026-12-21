@@ -14,7 +14,12 @@ import { OrganizationTriggerStore } from "../triggers/store.js";
  * organization with a member and one connected daemon, `devbox`. Its files are removed when the
  * calling test finishes.
  */
-export async function createWorkflowV2Fixture() {
+export async function createWorkflowV2Fixture({
+  daemonCredentialVerifier = "cred-1",
+}: {
+  /** Pass the verifier of a credential to let a daemon connect as `devbox`. */
+  daemonCredentialVerifier?: string;
+} = {}) {
   const dir = await mkdtemp(join(tmpdir(), "paseo-hub-wf-v2-"));
   onTestFinished(() => rm(dir, { recursive: true, force: true }));
   const { runtime, locks } = await embeddedDatabaseRuntime(dir);
@@ -43,8 +48,15 @@ export async function createWorkflowV2Fixture() {
     `insert into daemons
        (id, idempotency_key, enrollment_verifier, slug, machine_id, organization_id,
         server_id, credential_verifier, scopes, status, presence)
-     values ($1, $2, $3, 'devbox', $4, $5, 'srv-1', 'cred-1', '["hub.execute"]', 'active', 'connected')`,
-    [daemonId, `enroll-${daemonId}`, `ver-${daemonId}`, machineId, organizationId],
+     values ($1, $2, $3, 'devbox', $4, $5, 'srv-1', $6, '["hub.execute"]', 'active', 'connected')`,
+    [
+      daemonId,
+      `enroll-${daemonId}`,
+      `ver-${daemonId}`,
+      machineId,
+      organizationId,
+      daemonCredentialVerifier,
+    ],
   );
   await database.stampOrganizationEntitlements({
     organizationId,

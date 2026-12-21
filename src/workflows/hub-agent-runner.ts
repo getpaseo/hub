@@ -628,10 +628,7 @@ function buildNativeContinuation(
   target: LaunchMachineIntent["environment"],
 ): LaunchMachineIntent["continuation"] | undefined {
   if (request.continuation === undefined) return undefined;
-  // Secrets reach an agent only when it is created, so a step with secrets never joins one.
-  const joinsConversation =
-    request.continuation.mode === "conversation" && Object.keys(request.secrets).length === 0;
-  const key = joinsConversation ? (conversation?.key ?? null) : null;
+  const key = request.continuation.mode === "conversation" ? (conversation?.key ?? null) : null;
   return {
     key,
     compatibility: {
