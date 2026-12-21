@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { describe, it } from "vitest";
 import { createDaemonModule, type DaemonConnection } from "../daemons/index.js";
+import { DaemonResponseLostError } from "../daemons/protocol.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import { createExecutionAuthority } from "../execution-authority/index.js";
 import {
@@ -56,10 +57,13 @@ function createWorld() {
     daemonOnline: true,
     failRevocation: false,
     loseAgentCreation: false,
+    /** Handed to the daemon lifecycle on top of what the launch intent declares. */
+    undeclaredSecrets: {} as Record<string, string>,
     beforeTokenMinted: (): void => {},
     mintRequests: [] as Parameters<GitHubAuthorityRegistration["mint"]>[0][],
     mintedTokens: [] as string[],
     revokedTokens: [] as string[],
+    attemptedCreates: 0,
     createdAgents: [] as { env: Readonly<Record<string, string>> }[],
     deliveredPrompts: [] as string[],
   };
@@ -84,7 +88,12 @@ function createWorld() {
   const connection: DaemonConnection = {
     agents: {
       create: async (_id, options) => {
-        if (world.loseAgentCreation) throw new Error("daemon response lost");
+        world.attemptedCreates += 1;
+        if (world.loseAgentCreation) {
+          // The connection drops with the create in flight, so Hub cannot know the outcome.
+          world.daemonOnline = false;
+          throw new DaemonResponseLostError();
+        }
         world.createdAgents.push({ env: { ...options.env } });
         const sequence = String(world.createdAgents.length);
         return { id: `agent-${sequence}`, workspaceId: `ws-${sequence}`, status: "running" };
@@ -154,7 +163,10 @@ async function startHub(fx: Fixture, { world, github, connection }: World) {
     dispatchableDaemonIds: () => (world.daemonOnline ? [fx.daemonId] : []),
     now: () => world.now,
     dispatchLaunchMachineIntent: (intent, secrets) =>
-      daemonModule.lifecycle.handoffLaunchMachineIntent(intent, secrets),
+      daemonModule.lifecycle.handoffLaunchMachineIntent(intent, {
+        ...secrets,
+        ...world.undeclaredSecrets,
+      }),
     onCancelExecution: async (execution) => {
       await daemonModule.lifecycle.recoverWorkflowDeadlineExecutions([execution.id]);
     },
@@ -261,6 +273,23 @@ describe("v2 workflow step auth.github", () => {
     }
   });
 
+  it("gives the agent only the secrets its launch intent declares", async () => {
+    const fx = await createFixture();
+    const world = createWorld();
+    try {
+      world.world.undeclaredSecrets = { UNDECLARED_SECRET: "not-for-the-agent" };
+      const hub = await startHub(fx, world);
+      await hub.run(9);
+      await hub.stop();
+
+      const env = world.world.createdAgents[0]?.env;
+      assert.equal(env?.["GH_TOKEN"], world.world.mintedTokens[0]);
+      assert.equal(env?.["UNDECLARED_SECRET"], undefined);
+    } finally {
+      await fx.close();
+    }
+  });
+
   it("parks without minting while the daemon is offline and dispatches once on reconnect", async () => {
     const fx = await createFixture();
     const world = createWorld();
@@ -348,6 +377,7 @@ describe("v2 workflow step auth.github", () => {
         await second.finishStep(runId, status);
         await second.stop();
 
+        assert.equal(world.world.mintedTokens.length, 1);
         assert.deepEqual(world.world.revokedTokens, world.world.mintedTokens);
         assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 0);
       } finally {
@@ -384,15 +414,28 @@ describe("v2 workflow step auth.github", () => {
       world.world.loseAgentCreation = true;
       const runId = await first.run(7);
       await first.stop();
-      assert.equal(world.world.createdAgents.length, 0);
+
+      // The create was sent and its response lost, so the step is still live and so is its token.
+      assert.equal(world.world.attemptedCreates, 1);
+      assert.equal(
+        await count(fx, "select count(*) from agent_executions where status = 'spawning'"),
+        1,
+      );
+      assert.equal(await runStatus(fx, runId), "running");
+      assert.equal(world.world.mintedTokens.length, 1);
+      assert.deepEqual(world.world.revokedTokens, []);
 
       world.world.loseAgentCreation = false;
+      world.world.daemonOnline = true;
       const second = await startHub(fx, world);
       await second.reconnectDaemon();
       await second.stop();
 
-      assert.equal(world.world.createdAgents.length, 0);
+      assert.equal(world.world.attemptedCreates, 1);
       assert.equal(await runStatus(fx, runId), "failed");
+      const [step] = await fx.database.listWorkflowStepRunsForTriggerRun(runId);
+      const execution = await fx.database.findAgentExecutionById(step!.agentExecutionId!);
+      assert.match(JSON.stringify(execution?.result), /execution_credentials_unavailable/);
       assert.deepEqual(world.world.revokedTokens, world.world.mintedTokens);
       assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 0);
     } finally {
