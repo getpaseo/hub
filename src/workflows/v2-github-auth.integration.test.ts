@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { describe, it } from "vitest";
 import { createDaemonModule, type DaemonConnection } from "../daemons/index.js";
-import type { Database } from "../db/types.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import { createExecutionAuthority } from "../execution-authority/index.js";
 import {
@@ -58,13 +57,15 @@ function createWorld() {
     failRevocation: false,
     loseAgentCreation: false,
     beforeTokenMinted: (): void => {},
+    mintRequests: [] as Parameters<GitHubAuthorityRegistration["mint"]>[0][],
     mintedTokens: [] as string[],
     revokedTokens: [] as string[],
     createdAgents: [] as { env: Readonly<Record<string, string>> }[],
     deliveredPrompts: [] as string[],
   };
   const github: GitHubAuthorityRegistration = {
-    mint: async () => {
+    mint: async (request) => {
+      world.mintRequests.push(request);
       world.beforeTokenMinted();
       const token = `ghs_test_${randomUUID()}`;
       world.mintedTokens.push(token);
@@ -162,6 +163,7 @@ async function startHub(fx: Fixture, { world, github, connection }: World) {
 
   return {
     v2Engine,
+    executionAuthority,
     async reconnectDaemon() {
       const daemon = await fx.database.findDaemonById(fx.daemonId);
       await daemonModule.lifecycle.recoverDaemon(daemon!);
@@ -240,6 +242,14 @@ describe("v2 workflow step auth.github", () => {
       await hub.stop();
 
       const [token] = world.world.mintedTokens;
+      assert.deepEqual(world.world.mintRequests, [
+        {
+          organizationId: fx.organizationId,
+          connectionSlug: "getpaseo",
+          repositories: ["getpaseo/paseo"],
+          permissions: { contents: "write" },
+        },
+      ]);
       assert.equal(world.world.mintedTokens.length, 1);
       assert.equal(world.world.createdAgents[0]?.env["GH_TOKEN"], token);
       assert.equal(world.world.deliveredPrompts.length, 1);
@@ -394,26 +404,26 @@ describe("v2 workflow step auth.github", () => {
     const fx = await createFixture();
     const world = createWorld();
     try {
-      // The first Hub stops for good after recording the lease and before creating the execution.
-      let stopped = (): void => {};
-      const reached = new Promise<void>((resolve) => {
-        stopped = resolve;
-      });
-      const dying = new Proxy<Database>(fx.database, {
-        get: (database, property): unknown =>
-          property === "createWorkflowStepExecution"
-            ? () => {
-                stopped();
-                return new Promise(() => {});
-              }
-            : Reflect.get(database, property),
-      });
-      const first = await startHub({ ...fx, database: dying }, world);
-      void first.run(8);
-      await reached;
-      assert.equal(world.world.mintedTokens.length, 1);
+      const first = await startHub(fx, world);
+      world.world.daemonOnline = false;
+      const runId = await first.run(8);
 
-      world.world.now = new Date(world.world.now.getTime() + 10 * 60_000);
+      // Leave what a Hub leaves when it stops between recording a lease and creating the execution.
+      const [step] = await fx.database.listWorkflowStepRunsForTriggerRun(runId);
+      await fx.database.workflows.resumeStepAttempt(step!.id);
+      const lease = await first.executionAuthority.leaseGitHubToken({
+        organizationId: fx.organizationId,
+        connectionSlug: "getpaseo",
+        repositories: ["getpaseo/paseo"],
+        permissions: { contents: "write" },
+        durationMs: 60 * 60_000,
+      });
+      await fx.database.workflows.setAttemptLeases(step!.id, [
+        { integrationId: "github", leaseId: lease.leaseId },
+      ]);
+      await first.stop();
+
+      world.world.daemonOnline = true;
       const second = await startHub(fx, world);
       await second.reconnectDaemon();
       await second.stop();

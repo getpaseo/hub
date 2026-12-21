@@ -4,6 +4,7 @@ import { describe, it } from "vitest";
 import type { CompiledGitHubAuthority } from "../config/github-authority.js";
 import type { CreateExecutionAuthorityOptions, ExecutionAuthorityClock } from "./index.js";
 import { createExecutionAuthority as createProductionExecutionAuthority } from "./index.js";
+import type { Database } from "../db/types.js";
 
 function createExecutionAuthority(
   options: Omit<CreateExecutionAuthorityOptions, "isExecutionActive" | "database"> &
@@ -18,12 +19,23 @@ function createExecutionAuthority(
 
 const ORGANIZATION_ID = "organization-1";
 
-/** A memory database in which every project belongs to one organization. */
+/** A memory database holding `project-1`. */
 function databaseWithProject() {
-  return Object.assign(createMemoryDatabase(), {
-    findProjectById: async (projectId: string) =>
-      projectId === "project-1" ? { organizationId: ORGANIZATION_ID } : undefined,
-  });
+  const project = {
+    id: "project-1",
+    organizationId: ORGANIZATION_ID,
+    name: "Project",
+    slug: "project",
+    status: "active" as const,
+    createdByUserId: null,
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+    archivedAt: null,
+    activeConfigurationRevisionId: null,
+  };
+  const findProjectById: Database["findProjectById"] = async (projectId) =>
+    projectId === project.id ? project : undefined;
+  return Object.assign(createMemoryDatabase(), { findProjectById });
 }
 
 describe("Hub execution authority", () => {
