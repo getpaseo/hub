@@ -1,6 +1,7 @@
 import {
   createWorkflowEngine,
   type ActiveAuthLease,
+  type IntegrationContext,
   type IntegrationConnectionRecord,
   type IntegrationConnections,
   type JsonValue as WorkflowJsonValue,
@@ -11,6 +12,7 @@ import {
   type WorkflowRunSnapshot,
   type WorkflowStore,
 } from "@getpaseo/workflows";
+import { createMemoryIntegrationStorage } from "@getpaseo/workflows/testing";
 import type { Logger } from "pino";
 import { NormalizedGitHubEventSchema, type NormalizedGitHubEvent } from "../auth/github-events.js";
 import type { JsonValue } from "../config/compiler.js";
@@ -401,28 +403,61 @@ export class WorkflowV2Engine {
         await runner.cancel(attempt.executionId, "superseded_by_new_run");
       }
       if (attempt.activeLeases.length > 0) {
-        await this.revokeStepLeases(cancelledRun.id, attempt.activeLeases);
-        await scopedStore.setAttemptLeases(attempt.id, []);
+        // As in the engine, a lease that could not be revoked stays recorded on its attempt.
+        const unrevoked = await this.revokeStepLeases(database, scope, attempt.activeLeases);
+        await scopedStore.setAttemptLeases(attempt.id, unrevoked);
       }
     }
     await scopedStore.cancelRunGates(cancelledRun.id);
   }
 
   /**
-   * Revokes the credentials of an attempt Hub ends itself. A failed revocation is retried from its
-   * durable lease, so the attempt can be discarded either way.
+   * Revokes the leases of an attempt Hub ends itself, each through the integration that issued it,
+   * and returns those that could not be revoked.
    */
   private async revokeStepLeases(
-    triggerRunId: string,
+    database: Database,
+    run: { readonly id: string; readonly organizationId: string },
     leases: readonly ActiveAuthLease[],
-  ): Promise<void> {
-    for (const { leaseId } of leases) {
+  ): Promise<readonly ActiveAuthLease[]> {
+    const unrevoked: ActiveAuthLease[] = [];
+    for (const lease of leases) {
+      const auth = this.integrations.find((item) => item.id === lease.integrationId)?.auth;
+      if (auth === undefined) {
+        unrevoked.push(lease);
+        continue;
+      }
       try {
-        await this.options.executionAuthority?.revokeLease(leaseId);
+        await auth.revoke(lease.leaseId, this.integrationContext(database, run.organizationId));
       } catch (error) {
-        this.report(error, "workflow_v2.step_auth.revoke", { triggerRunId });
+        this.report(error, "workflow_v2.step_auth.revoke", { triggerRunId: run.id });
+        unrevoked.push(lease);
       }
     }
+    return unrevoked;
+  }
+
+  /** What an integration receives when Hub calls it directly, matching the engine's own context. */
+  private integrationContext(database: Database, organizationId: string): IntegrationContext {
+    return {
+      scopeId: organizationId,
+      // Hub gives integrations no durable storage; its engines use the package's in-memory one too.
+      storage: createMemoryIntegrationStorage({ now: this.now }),
+      connections: createOrgIntegrationConnections(database, organizationId),
+      ingest: async () => {},
+      fetch: globalThis.fetch.bind(globalThis),
+      log: this.integrationLog(),
+      now: this.now,
+    };
+  }
+
+  private integrationLog(): IntegrationContext["log"] {
+    return {
+      debug: () => {},
+      info: (message, meta) => this.logger.info({ component: "workflows", ...meta }, message),
+      warn: (message, meta) => this.logger.warn({ component: "workflows", ...meta }, message),
+      error: (message, meta) => this.logger.error({ component: "workflows", ...meta }, message),
+    };
   }
 
   private async runCycle(database: Database): Promise<void> {
@@ -749,7 +784,8 @@ export class WorkflowV2Engine {
       if (step.status !== "running") continue;
       if (step.agentExecutionId === null) {
         // Recover an unstarted step attempt left behind by a worker crash before execution creation.
-        await this.revokeStepLeases(run.id, step.activeLeases);
+        // The attempt is discarded either way: what fails here is its issuer's to retry or expire.
+        await this.revokeStepLeases(database, run, step.activeLeases);
         const incrementLoop = workflowIr.states[step.stepId] !== undefined;
         await scopedStore.revertUnstartedAttempt(
           run.id,
@@ -1232,12 +1268,7 @@ export class WorkflowV2Engine {
       scopeId: organizationId,
       connections: createOrgIntegrationConnections(database, organizationId),
       workflows,
-      log: {
-        debug: () => {},
-        info: (message, meta) => this.logger.info({ component: "workflows", ...meta }, message),
-        warn: (message, meta) => this.logger.warn({ component: "workflows", ...meta }, message),
-        error: (message, meta) => this.logger.error({ component: "workflows", ...meta }, message),
-      },
+      log: this.integrationLog(),
     });
   }
 

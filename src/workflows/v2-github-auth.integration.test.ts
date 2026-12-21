@@ -121,7 +121,12 @@ function createWorld() {
 type World = ReturnType<typeof createWorld>;
 
 /** One Hub process over the fixture database. Calling this again is a Hub restart. */
-async function startHub(fx: Fixture, { world, github, connection }: World) {
+async function startHub(
+  fx: Fixture,
+  { world, github, connection }: World,
+  /** Without it the engine can only reach a step's lease through the integration that issued it. */
+  { engineHasAuthority = true }: { engineHasAuthority?: boolean } = {},
+) {
   const clock = {
     now: () => world.now.getTime(),
     schedule: () => () => {},
@@ -151,7 +156,7 @@ async function startHub(fx: Fixture, { world, github, connection }: World) {
   const { handler, v2Engine } = createDispatcherWithEngine({
     database: fx.database,
     entitlements: fx.entitlements,
-    executionAuthority,
+    ...(engineHasAuthority ? { executionAuthority } : {}),
     integrations: [
       createGitHubWorkflowIntegration({
         client: createOctokitGitHubWorkflowApiClient({
@@ -263,6 +268,7 @@ describe("v2 workflow step auth.github", () => {
         },
       ]);
       assert.equal(world.world.mintedTokens.length, 1);
+      assert.equal(world.world.createdAgents.length, 1);
       assert.equal(world.world.createdAgents[0]?.env["GH_TOKEN"], token);
       assert.equal(world.world.deliveredPrompts.length, 1);
       assert.equal(await runStatus(fx, runId), "running");
@@ -282,9 +288,11 @@ describe("v2 workflow step auth.github", () => {
       await hub.run(9);
       await hub.stop();
 
-      const env = world.world.createdAgents[0]?.env;
-      assert.equal(env?.["GH_TOKEN"], world.world.mintedTokens[0]);
-      assert.equal(env?.["UNDECLARED_SECRET"], undefined);
+      assert.equal(world.world.mintedTokens.length, 1);
+      assert.equal(world.world.createdAgents.length, 1);
+      const env = world.world.createdAgents[0]!.env;
+      assert.equal(env["GH_TOKEN"], world.world.mintedTokens[0]);
+      assert.equal(env["UNDECLARED_SECRET"], undefined);
     } finally {
       await fx.close();
     }
@@ -386,7 +394,7 @@ describe("v2 workflow step auth.github", () => {
     });
   }
 
-  it("revokes after a restart when the run is cancelled", async () => {
+  it("revokes a superseded run's token through the integration that issued it", async () => {
     const fx = await createFixture();
     const world = createWorld();
     try {
@@ -394,10 +402,11 @@ describe("v2 workflow step auth.github", () => {
       const supersededRunId = await first.run(5);
       await first.stop();
 
-      const second = await startHub(fx, world);
+      const second = await startHub(fx, world, { engineHasAuthority: false });
       await second.run(5);
       await second.stop();
 
+      assert.equal(world.world.mintedTokens.length, 2);
       assert.equal(await runStatus(fx, supersededRunId), "cancelled");
       assert.deepEqual(world.world.revokedTokens, [world.world.mintedTokens[0]]);
       assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 1);
@@ -467,7 +476,7 @@ describe("v2 workflow step auth.github", () => {
       await first.stop();
 
       world.world.daemonOnline = true;
-      const second = await startHub(fx, world);
+      const second = await startHub(fx, world, { engineHasAuthority: false });
       await second.reconnectDaemon();
       await second.stop();
 
@@ -490,6 +499,7 @@ describe("v2 workflow step auth.github", () => {
       await first.finishStep(runId, "succeeded");
       await first.stop();
 
+      assert.equal(world.world.mintedTokens.length, 1);
       assert.equal(await runStatus(fx, runId), "succeeded");
       assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 1);
 

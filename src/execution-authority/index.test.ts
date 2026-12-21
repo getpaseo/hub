@@ -1,6 +1,6 @@
 import { createMemoryDatabase } from "../db/memory.js";
 import assert from "node:assert/strict";
-import { describe, it } from "vitest";
+import { beforeEach, describe, it } from "vitest";
 import type { CompiledGitHubAuthority } from "../config/github-authority.js";
 import type { CreateExecutionAuthorityOptions, ExecutionAuthorityClock } from "./index.js";
 import { createExecutionAuthority as createProductionExecutionAuthority } from "./index.js";
@@ -12,31 +12,27 @@ function createExecutionAuthority(
 ) {
   return createProductionExecutionAuthority({
     ...options,
-    database: options.database ?? databaseWithProject(),
+    database: options.database ?? database,
     isExecutionActive: options.isExecutionActive ?? (async () => true),
   });
 }
 
 const ORGANIZATION_ID = "organization-1";
 
-/** A memory database holding `project-1`. */
-function databaseWithProject() {
-  const project = {
-    id: "project-1",
+/** Each test gets its own memory database holding one project. */
+let database: Database;
+let projectId: string;
+
+beforeEach(async () => {
+  database = createMemoryDatabase();
+  const project = await database.createProject({
     organizationId: ORGANIZATION_ID,
     name: "Project",
     slug: "project",
-    status: "active" as const,
-    createdByUserId: null,
-    createdAt: new Date(0),
-    updatedAt: new Date(0),
-    archivedAt: null,
-    activeConfigurationRevisionId: null,
-  };
-  const findProjectById: Database["findProjectById"] = async (projectId) =>
-    projectId === project.id ? project : undefined;
-  return Object.assign(createMemoryDatabase(), { findProjectById });
-}
+    createdByUserId: "user-1",
+  });
+  projectId = project.id;
+});
 
 describe("Hub execution authority", () => {
   it("resumes scoped credentials only while their original lease is live", async () => {
@@ -47,7 +43,7 @@ describe("Hub execution authority", () => {
     const authority = createExecutionAuthority(options);
     const input = {
       executionId: "recovery",
-      projectId: "project-1",
+      projectId,
       triggerContext: {},
       github: {
         connection: "github",
@@ -61,7 +57,9 @@ describe("Hub execution authority", () => {
     assert.equal(await authority.canResume(input), true);
     await authority.stop();
     assert.equal(await authority.canResume(input), false);
-    assert.equal(await createExecutionAuthority(options).canResume(input), false);
+    // A Hub without the first one's leases cannot resume them.
+    const emptyHanded = createExecutionAuthority({ ...options, database: createMemoryDatabase() });
+    assert.equal(await emptyHanded.canResume(input), false);
     assert.equal(
       await authority.canResume({ ...input, github: undefined, env: { STATIC: "value" } }),
       true,
@@ -95,7 +93,7 @@ describe("Hub execution authority", () => {
 
       const launch = await authority.materialize({
         executionId: "execution-discord",
-        projectId: "project-1",
+        projectId,
         triggerContext: { provider },
         env: authoredEnv,
       });
@@ -131,7 +129,7 @@ describe("Hub execution authority", () => {
 
     const launch = await authority.materialize({
       executionId: "execution-manual",
-      projectId: "project-1",
+      projectId,
       triggerContext: { provider: "manual" },
       github,
     });
@@ -172,7 +170,7 @@ describe("Hub execution authority", () => {
 
     await authority.materialize({
       executionId: "execution-github",
-      projectId: "project-1",
+      projectId,
       triggerContext: {
         provider: "github",
         target: { repository: "getpaseo/paseo" },
@@ -197,7 +195,7 @@ describe("Hub execution authority", () => {
     await assert.rejects(
       authority.materialize({
         executionId: "execution-manual-missing-repo",
-        projectId: "project-1",
+        projectId,
         triggerContext: { provider: "manual" },
         github: {
           connection: "getpaseo-github",
@@ -230,7 +228,7 @@ describe("Hub execution authority", () => {
 
     await authority.materialize({
       executionId: "execution-short",
-      projectId: "project-1",
+      projectId,
       triggerContext: { provider: "manual" },
       github,
     });
@@ -241,7 +239,7 @@ describe("Hub execution authority", () => {
 
     await authority.materialize({
       executionId: "execution-terminal",
-      projectId: "project-1",
+      projectId,
       triggerContext: { provider: "manual" },
       github,
     });
@@ -264,13 +262,13 @@ describe("Hub execution authority", () => {
 
     await authority.materialize({
       executionId: "step-one-execution",
-      projectId: "project-1",
+      projectId,
       triggerContext: { provider: "manual" },
       github,
     });
     await authority.materialize({
       executionId: "step-two-execution",
-      projectId: "project-1",
+      projectId,
       triggerContext: { provider: "manual" },
       env: { CLASSIFIER_ONLY: "no-credential" },
     });
@@ -306,7 +304,7 @@ describe("Hub execution authority", () => {
     await assert.rejects(
       authority.materialize({
         executionId: "terminal-tombstone",
-        projectId: "project-1",
+        projectId,
         triggerContext: { provider: "manual" },
         github: {
           connection: "getpaseo-github",
@@ -346,7 +344,7 @@ describe("Hub execution authority", () => {
     await assert.rejects(
       authority.materialize({
         executionId: "durable-status-race",
-        projectId: "project-1",
+        projectId,
         triggerContext: { provider: "manual" },
         env: { TOKEN: "${{ paseo.connections.some-connection.token }}" },
       }),
@@ -391,7 +389,7 @@ describe("Hub execution authority", () => {
 
     const materialization = authority.materialize({
       executionId: "terminal-during-final-query",
-      projectId: "project-1",
+      projectId,
       triggerContext: { provider: "manual" },
       env: { TOKEN: "${{ paseo.connections.some-connection.token }}" },
     });
@@ -429,7 +427,7 @@ describe("Hub execution authority", () => {
     await assert.rejects(
       authority.materialize({
         executionId: "durable-github-status-race",
-        projectId: "project-1",
+        projectId,
         triggerContext: { provider: "manual" },
         github: {
           connection: "getpaseo-github",
@@ -477,7 +475,7 @@ describe("Hub execution authority", () => {
     });
     const materialization = authority.materialize({
       executionId: "terminal-mint-race",
-      projectId: "project-1",
+      projectId,
       triggerContext: { provider: "manual" },
       github: {
         connection: "getpaseo-github",
@@ -523,7 +521,7 @@ describe("Hub execution authority", () => {
     });
     await authority.materialize({
       executionId: "retry-deadline",
-      projectId: "project-1",
+      projectId,
       triggerContext: { provider: "manual" },
       github: {
         connection: "getpaseo-github",
@@ -564,7 +562,7 @@ describe("Hub execution authority", () => {
     });
     await authority.materialize({
       executionId: "retry-terminal",
-      projectId: "project-1",
+      projectId,
       triggerContext: { provider: "manual" },
       github: {
         connection: "getpaseo-github",
@@ -603,7 +601,7 @@ describe("Hub execution authority", () => {
     });
     await authority.materialize({
       executionId: "upstream-expiry",
-      projectId: "project-1",
+      projectId,
       triggerContext: { provider: "manual" },
       github: {
         connection: "getpaseo-github",
@@ -644,7 +642,7 @@ describe("Hub execution authority", () => {
     await assert.rejects(
       authority.materialize({
         executionId: "completed-249",
-        projectId: "project-1",
+        projectId,
         triggerContext: { provider: "manual" },
         env: { VALUE: "literal" },
       }),
@@ -654,7 +652,6 @@ describe("Hub execution authority", () => {
   it.each(["shutdown", "crash"])(
     "recovers the original credential and deadline after %s",
     async (kind) => {
-      const database = databaseWithProject();
       const clock = new TestClock();
       const mint = githubAuthorityFake(() => clock.now());
       const options = {
@@ -685,7 +682,6 @@ describe("Hub execution authority", () => {
   );
 
   it("recovers connection tokens and resolved values that do not own a revocable token", async () => {
-    const database = databaseWithProject();
     const mint = githubAuthorityFake();
     const options = {
       database,
@@ -737,7 +733,6 @@ describe("Hub execution authority", () => {
   });
 
   it("finishes terminal cleanup after a crash and an upstream revocation failure", async () => {
-    const database = databaseWithProject();
     const clock = new TestClock();
     const mint = githubAuthorityFake(() => clock.now());
     let active = true;
@@ -772,7 +767,6 @@ describe("Hub execution authority", () => {
   });
 
   it("does not let an old process revoke a replacement process's active credentials on shutdown", async () => {
-    const database = databaseWithProject();
     const clock = new TestClock();
     const mint = githubAuthorityFake(() => clock.now());
     const options = {
@@ -795,7 +789,6 @@ describe("Hub execution authority", () => {
   });
 
   it("serializes revocation across two recovering processes", async () => {
-    const database = databaseWithProject();
     const clock = new TestClock();
     const mint = githubAuthorityFake(() => clock.now());
     const options = {
@@ -819,7 +812,6 @@ describe("Hub execution authority", () => {
   });
 
   it("commits one environment when two processes materialize the same execution", async () => {
-    const database = databaseWithProject();
     const mint = githubAuthorityFake();
     const options = {
       database,
@@ -840,7 +832,6 @@ describe("Hub execution authority", () => {
   });
 
   it("returns promptly from shutdown with a hung mint and revokes its late result", async () => {
-    const database = databaseWithProject();
     const mint = githubAuthorityFake();
     let begun!: () => void;
     const started = new Promise<void>((resolve) => {
@@ -947,7 +938,7 @@ class TestClock implements ExecutionAuthorityClock {
 function restartInput() {
   return {
     executionId: "restart",
-    projectId: "project-1",
+    projectId,
     triggerContext: {},
     github: {
       connection: "github",
