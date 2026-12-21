@@ -363,7 +363,13 @@ function registerWorkflowStoreContractSuite(
           undefined,
         );
         assert.equal((await cancelled.store.loadRun(cancelled.runId))?.status, "cancelled");
-        assert.equal(await cancelled.store.resumeStepAttempt(cancelled.attempt.id), undefined);
+
+        const doomed = await startAttempt(fx, "wait-parked-cancelled", t0);
+        await doomed.store.suspendStepAttempt(doomed.attempt.id, wait, t0);
+        await doomed.store.transitionRun({ runId: doomed.runId, status: "cancelled", now: t0 });
+        assert.equal((await doomed.store.loadRun(doomed.runId))?.attempts[0]?.status, "waiting");
+        assert.equal(await doomed.store.resumeStepAttempt(doomed.attempt.id), undefined);
+        assert.equal((await doomed.store.loadRun(doomed.runId))?.status, "cancelled");
       } finally {
         await fx.close();
       }

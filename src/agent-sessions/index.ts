@@ -6,6 +6,7 @@ import type { Database, AgentExecutionRecord } from "../db/types.js";
 import {
   DEFAULT_STARTUP_TIMEOUT_MS,
   type LaunchMachineIntent,
+  type LaunchSecrets,
 } from "../dispatcher/launch-machine-intent.js";
 import type { DaemonCreateAgentOptions } from "../daemons/protocol.js";
 import type { AgentConnection, AgentEvent } from "../daemons/agents/index.js";
@@ -37,7 +38,7 @@ export class AgentSessions {
     intent: LaunchMachineIntent;
     connection: AgentConnection;
     /** Values for `intent.secretEnvKeys`. They reach the daemon and are never stored. */
-    secrets?: Readonly<Record<string, string>> | undefined;
+    secrets?: LaunchSecrets | undefined;
     createOptions: () => Promise<DaemonCreateAgentOptions>;
     onEvent: (event: AgentEvent) => void;
   }): Promise<{

@@ -19,6 +19,7 @@ import {
 } from "../db/types.js";
 import {
   buildLaunchMachineIntent,
+  type DispatchLaunchMachineIntent,
   type LaunchMachineIntent,
 } from "../dispatcher/launch-machine-intent.js";
 import { EntitlementDenied } from "../entitlements/catalog.js";
@@ -41,8 +42,6 @@ const DEFAULT_STEP_IDLE_TIMEOUT_MS = 10 * 60_000;
 /** Backstop for a daemon that reconnects while the step is still being parked. */
 const DAEMON_UNAVAILABLE_RETRY_MS = 30_000;
 
-type StepSecrets = AgentStepReq["secrets"];
-
 /** The workflow revision a runner launches steps for. */
 export interface HubAgentRunnerScope {
   readonly organizationId: string;
@@ -55,10 +54,7 @@ export interface HubAgentRunnerOptions {
   readonly scope: HubAgentRunnerScope;
   readonly entitlements: EntitlementsService | null;
   readonly executionAuthority?: ExecutionAuthority;
-  readonly dispatchLaunchMachineIntent?: (
-    intent: LaunchMachineIntent,
-    secrets?: StepSecrets,
-  ) => Promise<unknown>;
+  readonly dispatchLaunchMachineIntent?: DispatchLaunchMachineIntent;
   readonly dispatchableDaemonIds?: () => readonly string[];
   readonly validateLaunchMachineIntent?: (intent: LaunchMachineIntent) => void;
   readonly onCancelExecution?: (execution: AgentExecutionRecord, reason: string) => Promise<void>;

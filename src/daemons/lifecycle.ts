@@ -25,6 +25,7 @@ import {
 import {
   DEFAULT_STARTUP_TIMEOUT_MS,
   type LaunchMachineIntent,
+  type LaunchSecrets,
 } from "../dispatcher/launch-machine-intent.js";
 import { logger as defaultLogger } from "../logger.js";
 import { MAX_EXPLICIT_AGENT_TITLE_CHARS } from "@getpaseo/protocol/agent-title-limits";
@@ -161,7 +162,7 @@ export class DaemonDispatchLifecycle {
   private readonly daemonRecoveries = new Set<Promise<void>>();
   private readonly executionSubscriptions = new Map<string, () => void>();
   /** Agent environment secrets awaiting agent creation. Held in memory only. */
-  private readonly pendingSecretsByExecution = new Map<string, Readonly<Record<string, string>>>();
+  private readonly pendingSecretsByExecution = new Map<string, LaunchSecrets>();
   private stopping = false;
 
   constructor(private readonly options: DaemonDispatchLifecycleOptions) {
@@ -199,7 +200,7 @@ export class DaemonDispatchLifecycle {
 
   async handoffLaunchMachineIntent(
     intent: LaunchMachineIntent,
-    secrets?: Readonly<Record<string, string>>,
+    secrets?: LaunchSecrets,
   ): Promise<{ execution: AgentExecutionRecord }> {
     const executionId = durableExecutionId(intent);
     let prepared: PreparedDaemonDispatch | undefined;
@@ -233,7 +234,7 @@ export class DaemonDispatchLifecycle {
   private startHandoffDispatch(
     prepared: PreparedDaemonDispatch,
     intent: LaunchMachineIntent,
-    secrets: Readonly<Record<string, string>> | undefined,
+    secrets: LaunchSecrets | undefined,
   ): void {
     if (secrets !== undefined) {
       this.pendingSecretsByExecution.set(prepared.execution.id, secrets);

@@ -224,6 +224,28 @@ async function startHub(
   };
 }
 
+/** Leaves what a Hub leaves when it stops between recording a lease and creating the execution. */
+async function stopBeforeLaunch(fx: Fixture, world: World, prNumber: number) {
+  const hub = await startHub(fx, world);
+  world.world.daemonOnline = false;
+  const runId = await hub.run(prNumber);
+
+  const [step] = await fx.database.listWorkflowStepRunsForTriggerRun(runId);
+  await fx.database.workflows.resumeStepAttempt(step!.id);
+  const lease = await hub.executionAuthority.leaseGitHubToken({
+    organizationId: fx.organizationId,
+    connectionSlug: "getpaseo",
+    repositories: ["getpaseo/paseo"],
+    permissions: { contents: "write" },
+    durationMs: 60 * 60_000,
+  });
+  await fx.database.workflows.setAttemptLeases(step!.id, [
+    { integrationId: "github", leaseId: lease.leaseId },
+  ]);
+  await hub.stop();
+  return { runId, stepId: step!.id };
+}
+
 async function runStatus(fx: Fixture, runId: string): Promise<string | undefined> {
   const run = await fx.database.findTriggerRunById(runId);
   return run?.outcome === "accepted" ? run.status : undefined;
@@ -456,33 +478,43 @@ describe("v2 workflow step auth.github", () => {
     const fx = await createFixture();
     const world = createWorld();
     try {
-      const first = await startHub(fx, world);
-      world.world.daemonOnline = false;
-      const runId = await first.run(8);
-
-      // Leave what a Hub leaves when it stops between recording a lease and creating the execution.
-      const [step] = await fx.database.listWorkflowStepRunsForTriggerRun(runId);
-      await fx.database.workflows.resumeStepAttempt(step!.id);
-      const lease = await first.executionAuthority.leaseGitHubToken({
-        organizationId: fx.organizationId,
-        connectionSlug: "getpaseo",
-        repositories: ["getpaseo/paseo"],
-        permissions: { contents: "write" },
-        durationMs: 60 * 60_000,
-      });
-      await fx.database.workflows.setAttemptLeases(step!.id, [
-        { integrationId: "github", leaseId: lease.leaseId },
-      ]);
-      await first.stop();
+      const { runId, stepId } = await stopBeforeLaunch(fx, world, 8);
 
       world.world.daemonOnline = true;
       const second = await startHub(fx, world, { engineHasAuthority: false });
       await second.reconnectDaemon();
       await second.stop();
 
+      // The same attempt is retried.
+      const steps = await fx.database.listWorkflowStepRunsForTriggerRun(runId);
+      assert.deepEqual(
+        steps.map((step) => step.id),
+        [stepId],
+      );
       assert.equal(world.world.mintedTokens.length, 2);
       assert.deepEqual(world.world.revokedTokens, [world.world.mintedTokens[0]]);
       assert.equal(world.world.createdAgents[0]?.env["GH_TOKEN"], world.world.mintedTokens[1]);
+      assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 1);
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("does not launch a recovered step while its old token cannot be revoked", async () => {
+    const fx = await createFixture();
+    const world = createWorld();
+    try {
+      const { runId } = await stopBeforeLaunch(fx, world, 10);
+
+      world.world.daemonOnline = true;
+      world.world.failRevocation = true;
+      const second = await startHub(fx, world);
+      await second.reconnectDaemon();
+      await second.stop();
+
+      assert.equal(world.world.mintedTokens.length, 1);
+      assert.equal(world.world.createdAgents.length, 0);
+      assert.equal(await runStatus(fx, runId), "waiting");
       assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 1);
     } finally {
       await fx.close();

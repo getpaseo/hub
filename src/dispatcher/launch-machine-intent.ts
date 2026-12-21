@@ -16,6 +16,14 @@ export interface DaemonEnvironmentTarget {
   worktree?: WorktreeTarget;
 }
 
+/** Secret environment values for one launch, held in memory and never persisted with its intent. */
+export type LaunchSecrets = Readonly<Record<string, string>>;
+
+export type DispatchLaunchMachineIntent = (
+  intent: LaunchMachineIntent,
+  secrets?: LaunchSecrets,
+) => Promise<unknown>;
+
 export interface LaunchMachineIntent {
   continuation?: { key: string | null; compatibility: unknown };
   kind: "launch_machine";

@@ -1,7 +1,5 @@
 import {
   createWorkflowEngine,
-  type ActiveAuthLease,
-  type IntegrationContext,
   type IntegrationConnectionRecord,
   type IntegrationConnections,
   type JsonValue as WorkflowJsonValue,
@@ -12,7 +10,6 @@ import {
   type WorkflowRunSnapshot,
   type WorkflowStore,
 } from "@getpaseo/workflows";
-import { createMemoryIntegrationStorage } from "@getpaseo/workflows/testing";
 import type { Logger } from "pino";
 import { NormalizedGitHubEventSchema, type NormalizedGitHubEvent } from "../auth/github-events.js";
 import type { JsonValue } from "../config/compiler.js";
@@ -26,7 +23,10 @@ import type {
   WorkflowStepRunRecord,
   WorkflowWakeupRecord,
 } from "../db/types.js";
-import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
+import type {
+  DispatchLaunchMachineIntent,
+  LaunchMachineIntent,
+} from "../dispatcher/launch-machine-intent.js";
 import type { EntitlementsService } from "../entitlements/service.js";
 import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { reportFailure } from "../failures/index.js";
@@ -60,10 +60,7 @@ export interface WorkflowV2EngineOptions {
   readonly entitlements: EntitlementsService | null;
   readonly executionAuthority?: ExecutionAuthority;
   readonly integrations?: readonly HubWorkflowIntegration[];
-  readonly dispatchLaunchMachineIntent?: (
-    intent: LaunchMachineIntent,
-    secrets?: Readonly<Record<string, string>>,
-  ) => Promise<unknown>;
+  readonly dispatchLaunchMachineIntent?: DispatchLaunchMachineIntent;
   readonly dispatchableDaemonIds?: () => readonly string[];
   readonly validateLaunchMachineIntent?: (intent: LaunchMachineIntent) => void;
   readonly onCancelExecution?: (execution: AgentExecutionRecord, reason: string) => Promise<void>;
@@ -398,66 +395,14 @@ export class WorkflowV2Engine {
     const scope = await database.findTriggerRunById(cancelledRun.id);
     if (scope?.outcome !== "accepted") return;
     const runner = this.createAgentRunner(database, new Map(), scope);
+    // Acceptance already recorded these attempts as cancelled, so the engine would not stop them.
     for (const attempt of cancelledRun.attempts) {
       if (attempt.status === "running") {
         await runner.cancel(attempt.executionId, "superseded_by_new_run");
       }
-      if (attempt.activeLeases.length > 0) {
-        // As in the engine, a lease that could not be revoked stays recorded on its attempt.
-        const unrevoked = await this.revokeStepLeases(database, scope, attempt.activeLeases);
-        await scopedStore.setAttemptLeases(attempt.id, unrevoked);
-      }
     }
-    await scopedStore.cancelRunGates(cancelledRun.id);
-  }
-
-  /**
-   * Revokes the leases of an attempt Hub ends itself, each through the integration that issued it,
-   * and returns those that could not be revoked.
-   */
-  private async revokeStepLeases(
-    database: Database,
-    run: { readonly id: string; readonly organizationId: string },
-    leases: readonly ActiveAuthLease[],
-  ): Promise<readonly ActiveAuthLease[]> {
-    const unrevoked: ActiveAuthLease[] = [];
-    for (const lease of leases) {
-      const auth = this.integrations.find((item) => item.id === lease.integrationId)?.auth;
-      if (auth === undefined) {
-        unrevoked.push(lease);
-        continue;
-      }
-      try {
-        await auth.revoke(lease.leaseId, this.integrationContext(database, run.organizationId));
-      } catch (error) {
-        this.report(error, "workflow_v2.step_auth.revoke", { triggerRunId: run.id });
-        unrevoked.push(lease);
-      }
-    }
-    return unrevoked;
-  }
-
-  /** What an integration receives when Hub calls it directly, matching the engine's own context. */
-  private integrationContext(database: Database, organizationId: string): IntegrationContext {
-    return {
-      scopeId: organizationId,
-      // Hub gives integrations no durable storage; its engines use the package's in-memory one too.
-      storage: createMemoryIntegrationStorage({ now: this.now }),
-      connections: createOrgIntegrationConnections(database, organizationId),
-      ingest: async () => {},
-      fetch: globalThis.fetch.bind(globalThis),
-      log: this.integrationLog(),
-      now: this.now,
-    };
-  }
-
-  private integrationLog(): IntegrationContext["log"] {
-    return {
-      debug: () => {},
-      info: (message, meta) => this.logger.info({ component: "workflows", ...meta }, message),
-      warn: (message, meta) => this.logger.warn({ component: "workflows", ...meta }, message),
-      error: (message, meta) => this.logger.error({ component: "workflows", ...meta }, message),
-    };
+    const engine = this.createScopedEngine(database, scopedStore, [], runner, scope.organizationId);
+    await engine.cancel(cancelledRun.id, "superseded_by_new_run");
   }
 
   private async runCycle(database: Database): Promise<void> {
@@ -784,8 +729,23 @@ export class WorkflowV2Engine {
       if (step.status !== "running") continue;
       if (step.agentExecutionId === null) {
         // Recover an unstarted step attempt left behind by a worker crash before execution creation.
-        // The attempt is discarded either way: what fails here is its issuer's to retry or expire.
-        await this.revokeStepLeases(database, run, step.activeLeases);
+        if (workflowIr.states[step.stepId]?.kind === "agent") {
+          // Retrying it parked, the engine revokes the leases it still holds before minting again.
+          await scopedStore.suspendStepAttempt(
+            step.id,
+            { kind: "pending", reason: "worker_restart_before_launch" },
+            this.now(),
+          );
+          const engine = this.createScopedEngine(
+            database,
+            scopedStore,
+            [workflowIr],
+            runner,
+            run.organizationId,
+          );
+          await engine.advance(run.id);
+          return true;
+        }
         const incrementLoop = workflowIr.states[step.stepId] !== undefined;
         await scopedStore.revertUnstartedAttempt(
           run.id,
@@ -1268,7 +1228,12 @@ export class WorkflowV2Engine {
       scopeId: organizationId,
       connections: createOrgIntegrationConnections(database, organizationId),
       workflows,
-      log: this.integrationLog(),
+      log: {
+        debug: () => {},
+        info: (message, meta) => this.logger.info({ component: "workflows", ...meta }, message),
+        warn: (message, meta) => this.logger.warn({ component: "workflows", ...meta }, message),
+        error: (message, meta) => this.logger.error({ component: "workflows", ...meta }, message),
+      },
     });
   }
 
