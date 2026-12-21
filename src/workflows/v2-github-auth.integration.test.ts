@@ -1,15 +1,23 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { describe, it } from "vitest";
+import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { describe, it, vi } from "vitest";
+import { z } from "zod";
+import { createApplicationRuntime } from "../application-runtime.js";
 import { createDaemonModule, type DaemonConnection } from "../daemons/index.js";
 import { DaemonResponseLostError } from "../daemons/protocol.js";
+import { TestDaemon } from "../daemons/test-utils/hub-harness.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import { createExecutionAuthority } from "../execution-authority/index.js";
 import {
   createGitHubWorkflowIntegration,
   createOctokitGitHubWorkflowApiClient,
 } from "../integrations/github/index.js";
-import type { GitHubAuthorityRegistration } from "../providers/registration.js";
+import type {
+  GitHubAuthorityRegistration,
+  ProviderRegistration,
+} from "../providers/registration.js";
+import type { TriggerHandler } from "../triggers/index.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
 import { connectGitHub, createWorkflowV2Fixture } from "../test-utils/workflow-v2-fixture.js";
 
@@ -593,4 +601,120 @@ describe("v2 workflow auth deploy validation", () => {
       await fx.close();
     }
   });
+});
+
+/**
+ * The application as `createApplicationRuntime` composes it, listening for daemons. Only GitHub and
+ * the daemon are fakes.
+ */
+async function startComposedHub(fx: Fixture) {
+  const { world, github } = createWorld();
+  let dispatchEvent: TriggerHandler | undefined;
+  const registration: ProviderRegistration = {
+    connection: { name: "github", status: () => ({ status: "connected" }), actions: {} },
+    integration: {
+      resolve: () => Promise.reject(new Error("unexpected connection lookup")),
+      githubAuthority: github,
+      githubWorkflowClient: createOctokitGitHubWorkflowApiClient({
+        appAuth: { createInstallationOctokit: () => Promise.reject(new Error("unused")) },
+      }),
+    },
+    triggerProviders: [],
+    // Events reach the application through a provider's source, as webhooks do.
+    sources: [
+      {
+        start: async (handler) => {
+          dispatchEvent = handler;
+        },
+        stop: async () => {},
+      },
+    ],
+    outputs: [],
+    requests: [],
+  };
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address !== null && typeof address === "object");
+  const origin = `http://127.0.0.1:${String(address.port)}`;
+  const runtime = await createApplicationRuntime({
+    database: fx.database,
+    auth: null,
+    entitlements: fx.entitlements,
+    billing: null,
+    registrations: [registration],
+    publicBaseUrl: origin,
+    completionTokenSecret: "test-completion-secret",
+    close: fx.close,
+  });
+  server.on("upgrade", (request, socket, head) => {
+    void runtime.hub.handleUpgrade!(request, socket, head);
+  });
+
+  const credential = randomUUID();
+  await fx.runtime.query(`update daemons set credential_verifier = $2 where id = $1`, [
+    fx.daemonId,
+    createHash("sha256").update(credential).digest("base64url"),
+  ]);
+  const daemon = TestDaemon.enrolled(origin, fx.daemonId, credential);
+
+  return {
+    world,
+    daemon,
+    async run(prNumber: number) {
+      const accepted = await fx.database.persistManualEvent({
+        organizationId: fx.organizationId,
+        projectId: fx.projectId,
+        deliveryId: `auth-${randomUUID()}`,
+        source: "manual.run",
+        payload: { trigger: "auth-v2", pr_number: prNumber },
+        receivedAt: new Date(),
+      });
+      assert.equal(accepted.status, "accepted");
+      await dispatchEvent!(accepted.event);
+    },
+    /** Closes the daemon's socket, the application with its database, and the server. */
+    async stop() {
+      await runtime.stop();
+      await daemon.disconnect();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+describe("v2 workflow step auth.github in the composed application", () => {
+  it("parks an offline run and launches it with a token when the daemon connects", async () => {
+    const fx = await createFixture();
+    const hub = await startComposedHub(fx);
+    try {
+      await hub.run(11);
+      const wakeAt = await vi.waitFor(
+        async () => {
+          const waits = await fx.runtime.query<{ wake_at: Date }>(
+            "select wake_at from workflow_waits where kind = 'pending'",
+          );
+          assert.equal(waits.rows.length, 1);
+          return waits.rows[0]!.wake_at.getTime();
+        },
+        { timeout: 20_000 },
+      );
+      assert.equal(hub.world.mintedTokens.length, 0);
+      assert.equal(hub.daemon.createdAgentCount(), 0);
+
+      await hub.daemon.connectExisting();
+      await vi.waitFor(() => assert.equal(hub.daemon.deliveredPromptCount(), 1), {
+        timeout: 30_000,
+      });
+
+      // The connection woke the run: its retry backstop had not come due.
+      assert.ok(Date.now() < wakeAt);
+      assert.equal(hub.world.mintedTokens.length, 1);
+      assert.equal(hub.daemon.createdAgentCount(), 1);
+      const env = z.record(z.string(), z.string()).parse(hub.daemon.createdAgent()["env"]);
+      assert.equal(env["GH_TOKEN"], hub.world.mintedTokens[0]);
+    } finally {
+      await hub.stop();
+    }
+  }, 60_000);
 });

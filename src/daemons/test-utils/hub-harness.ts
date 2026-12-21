@@ -2213,7 +2213,7 @@ interface Enrollment {
   webSocketUrl: string;
   permissions: string[];
 }
-class TestDaemon {
+export class TestDaemon {
   private socket: WebSocket | undefined;
   private permissions: string[] = [];
   private readonly agents = new Map<string, Record<string, unknown>>();
@@ -2254,6 +2254,13 @@ class TestDaemon {
   static create(origin: string): TestDaemon {
     const id = randomUUID();
     return new TestDaemon(origin, id, `daemon-${id.slice(0, 8)}`, randomUUID());
+  }
+  /** A daemon whose enrollment the Hub already stores; `connectExisting` opens its socket. */
+  static enrolled(origin: string, daemonId: string, credential: string): TestDaemon {
+    const socketUrl = daemonSocketUrl(origin);
+    const daemon = new TestDaemon(origin, daemonId, "devbox", credential, socketUrl);
+    daemon.permissions = ["hub.execute"];
+    return daemon;
   }
   async enroll(
     token: string,
@@ -2380,14 +2387,12 @@ class TestDaemon {
     });
   }
   replacement(origin = this.origin): TestDaemon {
-    const webSocketUrl = new URL("/api/daemons/socket", origin);
-    webSocketUrl.protocol = "ws:";
     const replacement = new TestDaemon(
       origin,
       this.daemonId,
       this.slug,
       this.credential,
-      webSocketUrl.toString(),
+      daemonSocketUrl(origin),
     );
     for (const [agentId, agent] of this.agents) replacement.agents.set(agentId, agent);
     replacement.controls.push(...this.controls);
@@ -2845,6 +2850,12 @@ class TestDaemon {
 
 function isHubHello(value: unknown): boolean {
   return typeof value === "object" && value !== null && "type" in value && value.type === "hello";
+}
+
+function daemonSocketUrl(origin: string): string {
+  const url = new URL("/api/daemons/socket", origin);
+  url.protocol = "ws:";
+  return url.toString();
 }
 
 function agentSnapshot(
