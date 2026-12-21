@@ -1,9 +1,10 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { DatabaseRuntime, QueryHandle, QueryRow } from "../db/runtime/index.js";
+import type { DatabaseRuntime, QueryRow, TransactionHandle } from "../db/runtime/index.js";
 import { API_KEY_SCOPES, type ApiKeyScope } from "./api-key-contract.js";
 import { ORGANIZATION_ROLES } from "./organization-contract.js";
 import { capabilitiesFor } from "./organization-policy.js";
 import type { OperationAuthorizationResult } from "./api-keys.js";
+import { expireUnusedEnrollmentTokens } from "./enrollment-token-expiry.js";
 
 export const CLI_CREDENTIAL_PREFIX = "paseo_cli_";
 const CLI_CREDENTIAL_PREFIX_LENGTH = 12;
@@ -64,16 +65,21 @@ export class OrganizationCliCredentials {
     };
   }
 
+  /** Revokes and expires inside the caller's transaction, so neither can commit without the other. */
   async revokeForMember(
     organizationId: string,
     userId: string,
-    client: QueryHandle,
+    transaction: TransactionHandle,
   ): Promise<void> {
-    await client.query(
-      `update organization_cli_credentials set revoked_at = now()
-       where organization_id = $1 and created_by_user_id = $2 and revoked_at is null`,
+    const credentials = await transaction.query<{ id: string }>(
+      `update organization_cli_credentials set revoked_at = coalesce(revoked_at, now())
+       where organization_id = $1 and created_by_user_id = $2 returning id`,
       [organizationId, userId],
     );
+    await expireUnusedEnrollmentTokens(transaction, organizationId, {
+      kind: "cliCredential",
+      credentialIds: credentials.rows.map((row) => row.id),
+    });
   }
 
   async list(organizationId: string): Promise<CliCredentialSummary[]> {
@@ -95,14 +101,22 @@ export class OrganizationCliCredentials {
   async revoke(
     organizationId: string,
     id: string,
-    client: QueryHandle = this.pool,
+    transaction?: TransactionHandle,
   ): Promise<boolean> {
-    const result = await client.query(
+    if (transaction === undefined) {
+      return this.pool.transaction((own) => this.revoke(organizationId, id, own));
+    }
+    const result = await transaction.query(
       `update organization_cli_credentials set revoked_at = coalesce(revoked_at, now())
        where id = $1 and organization_id = $2 returning id`,
       [id, organizationId],
     );
-    return result.rowCount === 1;
+    if (result.rowCount !== 1) return false;
+    await expireUnusedEnrollmentTokens(transaction, organizationId, {
+      kind: "cliCredential",
+      credentialIds: [id],
+    });
+    return true;
   }
 }
 

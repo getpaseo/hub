@@ -160,6 +160,9 @@ export async function enrollDaemon(
     return Response.json({ error: "invalid enrollment token" }, { status: 401 });
   }
   if (daemon.status === "slug_conflict") return daemonSlugConflict(daemon.slug);
+  if (daemon.status === "daemon_id_conflict") {
+    return Response.json({ error: "daemon_id_conflict" }, { status: 409 });
+  }
   const webSocketUrl = new URL("/api/daemons/socket", publicBaseUrl ?? request.url);
   webSocketUrl.protocol = webSocketUrl.protocol === "https:" ? "wss:" : "ws:";
   const response = {

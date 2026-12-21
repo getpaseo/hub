@@ -268,9 +268,11 @@ async function initializeDatabaseRuntime(
 function loadRuntimeConfig(): RuntimeConfig {
   const trustedClientIpHeader = process.env["PASEO_HUB_TRUSTED_CLIENT_IP_HEADER"];
   if (trustedClientIpHeader !== undefined) validateHeaderName(trustedClientIpHeader);
+  const originSecret = nonEmptyEnvironment(process.env["PASEO_HUB_ORIGIN_SECRET"]);
   return {
     bind: process.env["PASEO_HUB_BIND"] ?? "0.0.0.0",
     ...(trustedClientIpHeader === undefined ? {} : { trustedClientIpHeader }),
+    ...(originSecret === undefined ? {} : { originSecret }),
     authPolicy: readInstanceAuthPolicy(process.env),
     enableTestWorkflowIntegration: process.env["HUB_ENABLE_TEST_INTEGRATION"] === "1",
   };
@@ -327,6 +329,7 @@ async function main(): Promise<void> {
     ...(config.trustedClientIpHeader === undefined
       ? {}
       : { trustedClientIpHeader: config.trustedClientIpHeader }),
+    ...(config.originSecret === undefined ? {} : { originSecret: config.originSecret }),
     ...(canonicalRequestOrigin === undefined ? {} : { canonicalRequestOrigin }),
   });
   const appUrl =

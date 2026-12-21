@@ -176,9 +176,12 @@ export class InstanceSetup {
    * rather than leaving a setup record behind.
    *
    * Everything slow happens before the transaction opens, so the tables are held for a handful
-   * of inserts and nothing else.
+   * of inserts and nothing else. An instance that is already closed is refused before any of it:
+   * hashing and the table locks are not spent on a caller who cannot claim. That read is only a
+   * shortcut; the check under the locks stays the one that decides.
    */
   async claim(operator: InitialOperator): Promise<InstanceClaim> {
+    if ((await this.status()) !== "available") return { status: "unavailable" };
     const email = normalizeEmail(operator.email);
     const accountName = interactiveAccountName(email);
     const organizationName = INTERACTIVE_ORGANIZATION_NAME;

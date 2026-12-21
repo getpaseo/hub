@@ -128,6 +128,12 @@ The image is published as `ghcr.io/getpaseo/hub:latest`.
 Before your first Fly deploy, copy `fly.example.toml` to `fly.toml` in your Hub checkout.
 Set `app`, `primary_region`, and `PASEO_HUB_APP_URL` to match your Fly app.
 
+Behind a proxy such as Cloudflare, you can set `PASEO_HUB_ORIGIN_SECRET` and have the proxy send the same
+value in an `x-paseo-origin-secret` request header. Hub then answers `403` to any request or daemon
+WebSocket upgrade without it, except `/health`. Leave it unset to accept every request. Set
+`PASEO_HUB_TRUSTED_CLIENT_IP_HEADER` (for example `cf-connecting-ip`) to the header your proxy uses for the
+client address, together with the origin secret so that header always comes from the proxy.
+
 See the [self-hosting guide](https://paseo.sh/docs/hub/self-hosting) for production deployment details.
 For Linear setup and workflows, see the public [Linear app](https://paseo.sh/docs/hub/self-hosting/linear-app) and [Linear triggers](https://paseo.sh/docs/hub/triggers/linear) guides.
 

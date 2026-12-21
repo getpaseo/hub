@@ -128,28 +128,44 @@ describe("CLI authorization client address", () => {
     }
   });
 
-  it("uses only the configured valid single-IP header", async () => {
-    const hub = await CliAuthorizationServer.start("fly-client-ip");
+  const proxies = [
+    {
+      name: "Fly's client address header",
+      configured: "fly-client-ip",
+      visitor: { "fly-client-ip": "198.51.100.20" },
+      otherVisitor: { "fly-client-ip": "198.51.100.21" },
+      noise: (n: number) => ({
+        "x-forwarded-for": `203.0.113.${n + 1}`,
+        "x-paseo-client-address": `192.0.2.${n + 1}`,
+        "user-agent": `rotating-agent-${n}`,
+      }),
+    },
+    {
+      name: "Cloudflare's connecting IP, however the header name is configured",
+      configured: "CF-Connecting-IP",
+      visitor: { "cf-connecting-ip": "198.51.100.30" },
+      otherVisitor: { "cf-connecting-ip": "2001:db8::31" },
+      noise: (n: number) => ({ "fly-client-ip": `104.16.0.${n + 1}` }),
+    },
+  ];
 
-    try {
-      const statuses = [];
-      for (let index = 0; index < 6; index += 1) {
-        statuses.push(
-          await hub.request({
-            "fly-client-ip": "198.51.100.20",
-            "x-forwarded-for": `203.0.113.${index + 1}`,
-            "x-paseo-client-address": `192.0.2.${index + 1}`,
-            "user-agent": `rotating-agent-${index}`,
-          }),
-        );
+  for (const proxy of proxies) {
+    it(`keys each visitor by ${proxy.name}`, async () => {
+      const hub = await CliAuthorizationServer.start(proxy.configured);
+
+      try {
+        const statuses = [];
+        for (let index = 0; index < 6; index += 1) {
+          statuses.push(await hub.request({ ...proxy.visitor, ...proxy.noise(index) }));
+        }
+        statuses.push(await hub.request(proxy.otherVisitor));
+
+        assert.deepEqual(statuses, [201, 201, 201, 201, 201, 429, 201]);
+      } finally {
+        await hub.close();
       }
-      statuses.push(await hub.request({ "fly-client-ip": "198.51.100.21" }));
-
-      assert.deepEqual(statuses, [201, 201, 201, 201, 201, 429, 201]);
-    } finally {
-      await hub.close();
-    }
-  });
+    });
+  }
 
   it("falls back to the socket peer when the configured header is missing or invalid", async () => {
     const hub = await CliAuthorizationServer.start("fly-client-ip");

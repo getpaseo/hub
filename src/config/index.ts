@@ -45,6 +45,8 @@ export type {
 export interface RuntimeConfig {
   bind: string;
   trustedClientIpHeader?: string;
+  /** Shared secret a fronting proxy adds to every request. Unset accepts every request. */
+  originSecret?: string;
   authPolicy: InstanceAuthPolicy;
   enableTestWorkflowIntegration?: boolean;
 }

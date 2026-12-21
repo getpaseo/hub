@@ -190,6 +190,13 @@ export interface DaemonSlugConflict {
 
 export type DaemonWriteResult = DaemonRecord | DaemonSlugConflict | undefined;
 
+/** The enrolling daemon's id already belongs to a daemon this enrollment is not a replay of. */
+export interface DaemonIdConflict {
+  status: "daemon_id_conflict";
+}
+
+export type EnrollDaemonResult = DaemonWriteResult | DaemonIdConflict;
+
 export interface EnrollmentTokenRecord {
   id: string;
   verifier: string;
@@ -1513,7 +1520,7 @@ export interface Database {
     deviceVerifier: string;
     credential: { id: string; prefix: string; verifier: string };
   }): Promise<CliAuthorizationPollResult>;
-  enrollDaemon(input: EnrollDaemonInput): Promise<DaemonWriteResult>;
+  enrollDaemon(input: EnrollDaemonInput): Promise<EnrollDaemonResult>;
   findDaemonBySlugForOrganization(
     organizationId: string,
     slug: string,
