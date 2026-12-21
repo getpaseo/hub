@@ -128,6 +128,20 @@ function createWorld() {
 
 type World = ReturnType<typeof createWorld>;
 
+/** A manual run of the auth workflow, accepted and not yet dispatched. */
+async function acceptRun(fx: Fixture, prNumber: number, receivedAt: Date) {
+  const accepted = await fx.database.persistManualEvent({
+    organizationId: fx.organizationId,
+    projectId: fx.projectId,
+    deliveryId: `auth-${randomUUID()}`,
+    source: "manual.run",
+    payload: { trigger: "auth-v2", pr_number: prNumber },
+    receivedAt,
+  });
+  assert.equal(accepted.status, "accepted");
+  return accepted.event;
+}
+
 /** One Hub process over the fixture database. Calling this again is a Hub restart. */
 async function startHub(
   fx: Fixture,
@@ -201,19 +215,11 @@ async function startHub(
       await executionAuthority.stop();
     },
     async run(prNumber: number) {
-      const accepted = await fx.database.persistManualEvent({
-        organizationId: fx.organizationId,
-        projectId: fx.projectId,
-        deliveryId: `auth-${randomUUID()}`,
-        source: "manual.run",
-        payload: { trigger: "auth-v2", pr_number: prNumber },
-        receivedAt: world.now,
-      });
-      assert.equal(accepted.status, "accepted");
-      await handler(accepted.event);
+      const event = await acceptRun(fx, prNumber, world.now);
+      await handler(event);
       await v2Engine.processAvailable();
       const [run] = await fx.database.findTriggerRunsByProviderEventReceiptId(
-        accepted.event.providerEventReceiptId,
+        event.providerEventReceiptId,
       );
       return run!.id;
     },
@@ -262,6 +268,12 @@ async function runStatus(fx: Fixture, runId: string): Promise<string | undefined
 async function count(fx: Fixture, sql: string): Promise<number> {
   const result = await fx.runtime.query<{ count: string }>(sql);
   return Number(result.rows[0]!.count);
+}
+
+/** The parked runs a daemon connection wakes. */
+async function pendingWaits(fx: Fixture) {
+  const suspended = await fx.database.workflows.listSuspendedWaits("pending");
+  return suspended.map(({ wait }) => wait);
 }
 
 async function tablesContaining(fx: Fixture, needle: string): Promise<string[]> {
@@ -338,10 +350,7 @@ describe("v2 workflow step auth.github", () => {
 
       assert.equal(world.world.mintedTokens.length, 0);
       assert.equal(await count(fx, "select count(*) from agent_executions"), 0);
-      assert.equal(
-        await count(fx, "select count(*) from workflow_waits where kind = 'pending'"),
-        1,
-      );
+      assert.equal((await pendingWaits(fx)).length, 1);
       assert.equal(await runStatus(fx, runId), "waiting");
 
       world.world.daemonOnline = true;
@@ -373,13 +382,9 @@ describe("v2 workflow step auth.github", () => {
       assert.deepEqual(world.world.revokedTokens, world.world.mintedTokens);
       assert.equal(await count(fx, "select count(*) from agent_executions"), 0);
       assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 0);
-      assert.equal(
-        await count(
-          fx,
-          "select count(*) from workflow_waits where kind = 'pending' and wake_at is not null",
-        ),
-        1,
-      );
+      const waits = await pendingWaits(fx);
+      assert.equal(waits.length, 1);
+      assert.ok(waits[0]?.wakeAt);
       assert.equal(await runStatus(fx, runId), "waiting");
 
       // The retry backstop alone recovers when no reconnect notification arrives.
@@ -662,16 +667,7 @@ async function startComposedHub(fx: Fixture) {
     world,
     daemon,
     async run(prNumber: number) {
-      const accepted = await fx.database.persistManualEvent({
-        organizationId: fx.organizationId,
-        projectId: fx.projectId,
-        deliveryId: `auth-${randomUUID()}`,
-        source: "manual.run",
-        payload: { trigger: "auth-v2", pr_number: prNumber },
-        receivedAt: new Date(),
-      });
-      assert.equal(accepted.status, "accepted");
-      await dispatchEvent!(accepted.event);
+      await dispatchEvent!(await acceptRun(fx, prNumber, new Date()));
     },
     /** Closes the daemon's socket, the application with its database, and the server. */
     async stop() {
@@ -691,11 +687,10 @@ describe("v2 workflow step auth.github in the composed application", () => {
       await hub.run(11);
       const wakeAt = await vi.waitFor(
         async () => {
-          const waits = await fx.runtime.query<{ wake_at: Date }>(
-            "select wake_at from workflow_waits where kind = 'pending'",
-          );
-          assert.equal(waits.rows.length, 1);
-          return waits.rows[0]!.wake_at.getTime();
+          const waits = await pendingWaits(fx);
+          assert.equal(waits.length, 1);
+          assert.ok(waits[0]?.wakeAt);
+          return waits[0].wakeAt.getTime();
         },
         { timeout: 20_000 },
       );
