@@ -275,11 +275,7 @@ class MemoryDatabase implements Database {
   private readonly attachmentIdsBySource = new Map<string, string>();
   private readonly enrollmentTokens = new Map<string, EnrollmentTokenRecord>();
   private readonly cliAuthorizations = new Map<string, MemoryCliAuthorization>();
-  private readonly daemons = new Map<string, DaemonRecord>();
-  private readonly daemonEnrollments = new Map<
-    string,
-    { idempotencyKey: string; tokenVerifier: string }
-  >();
+  private readonly daemons = new Map<string, EnrolledDaemon>();
   private readonly organizationEntitlements = new Map<string, OrganizationEntitlementsRecord>();
   private readonly entitlementChanges: EntitlementChangeRecord[] = [];
   private readonly organizationUsage = new Map<string, OrganizationUsageRecord>();
@@ -2129,20 +2125,17 @@ class MemoryDatabase implements Database {
   }
   async enrollDaemon(input: EnrollDaemonInput) {
     const existing = this.daemons.get(input.daemonId);
-    if (existing !== undefined) {
-      const enrollment = this.daemonEnrollments.get(existing.id);
-      if (
-        enrollment?.idempotencyKey === input.idempotencyKey &&
-        enrollment.tokenVerifier === input.tokenVerifier
-      ) {
-        return existing;
-      }
+    if (
+      existing?.idempotencyKey === input.idempotencyKey &&
+      existing.tokenVerifier === input.tokenVerifier
+    ) {
+      return existing.daemon;
     }
     const token = this.enrollmentTokens.get(input.tokenVerifier);
     if (!token || token.consumedAt || token.expiresAt <= input.now) return undefined;
     if (existing !== undefined) return { status: "daemon_id_conflict" as const };
     const suggestedSlug = input.suggestedSlug ?? `daemon-${input.daemonId.slice(0, 8)}`;
-    const suggestedSlugTaken = Array.from(this.daemons.values()).some(
+    const suggestedSlugTaken = this.daemonRecords().some(
       (daemon) =>
         daemon.slug === suggestedSlug &&
         this.machines.get(daemon.machineId)?.orgId === token.organizationId,
@@ -2150,7 +2143,7 @@ class MemoryDatabase implements Database {
     const slug = suggestedSlugTaken
       ? `${suggestedSlug}-${input.daemonId.slice(0, 8)}`
       : suggestedSlug;
-    const slugTaken = Array.from(this.daemons.values()).some(
+    const slugTaken = this.daemonRecords().some(
       (daemon) =>
         daemon.slug === slug && this.machines.get(daemon.machineId)?.orgId === token.organizationId,
     );
@@ -2180,36 +2173,45 @@ class MemoryDatabase implements Database {
       lastSeenAt: input.now,
       createdAt: input.now,
     };
-    this.daemons.set(daemon.id, daemon);
-    this.daemonEnrollments.set(daemon.id, {
+    this.daemons.set(daemon.id, {
+      daemon,
       idempotencyKey: input.idempotencyKey,
       tokenVerifier: input.tokenVerifier,
     });
     return daemon;
   }
+  private daemonRecords(): DaemonRecord[] {
+    return Array.from(this.daemons.values(), (enrolled) => enrolled.daemon);
+  }
+  /** Changes an enrolled daemon's record and keeps what it enrolled with. */
+  private replaceDaemon(daemon: DaemonRecord): void {
+    const enrolled = this.daemons.get(daemon.id);
+    if (enrolled === undefined) throw new Error("daemon is not enrolled");
+    this.daemons.set(daemon.id, { ...enrolled, daemon });
+  }
   async findDaemonBySlugForOrganization(organizationId: string, slug: string) {
-    return Array.from(this.daemons.values()).find(
+    return this.daemonRecords().find(
       (daemon) =>
         daemon.slug === slug && this.machines.get(daemon.machineId)?.orgId === organizationId,
     );
   }
   async findDaemonById(id: string) {
-    return this.daemons.get(id);
+    return this.daemons.get(id)?.daemon;
   }
   async findDaemonForOrganization(organizationId: string, id: string) {
-    const daemon = this.daemons.get(id);
+    const daemon = this.daemons.get(id)?.daemon;
     const machine = daemon === undefined ? undefined : this.machines.get(daemon.machineId);
     return machine?.orgId === organizationId ? daemon : undefined;
   }
   async listDaemonsForOrganization(organizationId: string) {
-    return Array.from(this.daemons.values())
+    return this.daemonRecords()
       .filter((daemon) => this.machines.get(daemon.machineId)?.orgId === organizationId)
       .sort((left, right) => left.slug.localeCompare(right.slug));
   }
   async renameDaemonForOrganization(organizationId: string, id: string, slug: string) {
     const daemon = await this.findDaemonForOrganization(organizationId, id);
     if (daemon === undefined) return undefined;
-    const slugTaken = Array.from(this.daemons.values()).some(
+    const slugTaken = this.daemonRecords().some(
       (candidate) =>
         candidate.id !== id &&
         candidate.slug === slug &&
@@ -2217,17 +2219,17 @@ class MemoryDatabase implements Database {
     );
     if (slugTaken) return { status: "slug_conflict" as const, slug };
     const renamed = { ...daemon, slug };
-    this.daemons.set(id, renamed);
+    this.replaceDaemon(renamed);
     return renamed;
   }
   async touchDaemon(id: string) {
-    const value = this.daemons.get(id);
-    if (value) this.daemons.set(id, { ...value, lastSeenAt: new Date() });
+    const value = this.daemons.get(id)?.daemon;
+    if (value) this.replaceDaemon({ ...value, lastSeenAt: new Date() });
   }
   async setDaemonPresence(id: string, presence: "offline" | "connected") {
-    const value = this.daemons.get(id);
+    const value = this.daemons.get(id)?.daemon;
     if (!value) return;
-    this.daemons.set(id, {
+    this.replaceDaemon({
       ...value,
       presence,
       connectedAt: presence === "connected" ? new Date() : value.connectedAt,
@@ -2235,16 +2237,16 @@ class MemoryDatabase implements Database {
     });
   }
   async setDaemonPermissions(id: string, permissions: string[]) {
-    const value = this.daemons.get(id);
+    const value = this.daemons.get(id)?.daemon;
     if (!value) return undefined;
     const updated = { ...value, permissions: [...permissions] };
-    this.daemons.set(id, updated);
+    this.replaceDaemon(updated);
     return updated;
   }
   async revokeDaemon(id: string) {
-    const value = this.daemons.get(id);
+    const value = this.daemons.get(id)?.daemon;
     if (!value || value.status === "revoked") return false;
-    this.daemons.set(id, { ...value, status: "revoked" });
+    this.replaceDaemon({ ...value, status: "revoked" });
     return true;
   }
   async attachAgentToExecution(executionId: string, daemonId: string, agentId: string) {
@@ -4167,6 +4169,13 @@ function linearDropReason(
     return "configuration_unavailable";
   }
   return undefined;
+}
+
+/** A daemon with what it enrolled with, which an exact retry of that enrollment has to match. */
+interface EnrolledDaemon {
+  daemon: DaemonRecord;
+  idempotencyKey: string;
+  tokenVerifier: string;
 }
 
 interface MemoryCliAuthorization extends CliAuthorizationRecord {
