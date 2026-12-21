@@ -35,7 +35,7 @@ export interface ProviderIntegrationRegistration {
 
 export interface GitHubAuthorityRegistration {
   mint(input: {
-    projectId: string;
+    organizationId: string;
     connectionSlug: string;
     repositories: readonly string[];
     permissions: Readonly<Record<string, "read" | "write" | "admin">>;

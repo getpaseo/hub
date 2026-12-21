@@ -1375,6 +1375,8 @@ states:
       };
 
       const fakeAuthority: ExecutionAuthority = {
+        leaseGitHubToken: () => Promise.reject(new Error("unused")),
+        revokeLease: async () => {},
         materialize: async () => ({ env: {} }),
         canResume: async () => true,
         onExecutionTerminal: async (executionId) => {

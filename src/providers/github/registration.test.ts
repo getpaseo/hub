@@ -281,10 +281,8 @@ describe("GitHub registration", () => {
     );
   });
 
-  it("mints and revokes explicit scoped authority only for the project's active organization connection", async () => {
+  it("mints and revokes explicit scoped authority only for the organization's active connection", async () => {
     const database = createMemoryDatabase();
-    database.findProjectById = async (projectId) =>
-      testProject(projectId, projectId === "project-1" ? "org_1" : "org_2");
     database.organizationConnectionUsage = async (_organizationId) => ({
       github: [
         {
@@ -345,7 +343,7 @@ describe("GitHub registration", () => {
     const authority = registration.integration?.githubAuthority;
     assert.ok(authority);
     const minted = await authority.mint({
-      projectId: "project-1",
+      organizationId: "org_1",
       connectionSlug: "getpaseo-github",
       repositories: ["getpaseo/paseo", "getpaseo/hub"],
       permissions: { contents: "write", pull_requests: "read" },
@@ -370,7 +368,7 @@ describe("GitHub registration", () => {
     await assert.rejects(
       () =>
         authority.mint({
-          projectId: "project-1",
+          organizationId: "org_1",
           connectionSlug: "getpaseo-github",
           repositories: ["other-owner/paseo"],
           permissions: { contents: "read" },
@@ -381,7 +379,7 @@ describe("GitHub registration", () => {
     assert.equal(identityLookups, 1);
 
     const caseInsensitive = await authority.mint({
-      projectId: "project-1",
+      organizationId: "org_1",
       connectionSlug: "getpaseo-github",
       repositories: ["GETPASEO/private"],
       permissions: { contents: "read" },
@@ -397,7 +395,7 @@ describe("GitHub registration", () => {
     await assert.rejects(
       () =>
         authority.mint({
-          projectId: "project-1",
+          organizationId: "org_1",
           connectionSlug: "getpaseo-github",
           repositories: ["getpaseo/hub"],
           permissions: { contents: "read" },
@@ -412,7 +410,7 @@ describe("GitHub registration", () => {
     await assert.rejects(
       () =>
         authority.mint({
-          projectId: "project-2",
+          organizationId: "org_2",
           connectionSlug: "getpaseo-github",
           repositories: ["getpaseo/paseo"],
           permissions: { contents: "read" },

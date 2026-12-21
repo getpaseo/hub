@@ -1703,14 +1703,18 @@ states:
       now: currentTime,
     });
     const wakeAt = new Date(currentTime.getTime() + 90 * 60_000);
-    await store.suspendStepAttempt(attempt.id, {
-      kind: "integration",
-      integrationId: "github",
-      stepName: "wait_ci",
-      waitKey: "github:wait_ci:getpaseo/paseo#42",
-      input: { connection: "getpaseo", repo: "getpaseo/paseo", pr_number: 42, head_sha: "sha-1" },
-      wakeAt,
-    });
+    await store.suspendStepAttempt(
+      attempt.id,
+      {
+        kind: "integration",
+        integrationId: "github",
+        stepName: "wait_ci",
+        waitKey: "github:wait_ci:getpaseo/paseo#42",
+        input: { connection: "getpaseo", repo: "getpaseo/paseo", pr_number: 42, head_sha: "sha-1" },
+        wakeAt,
+      },
+      currentTime,
+    );
     await store.transitionRun({ runId, status: "waiting", now: currentTime });
 
     // 1. Wait route emitted only for GitHub wait signal sources with signalOnly: true.

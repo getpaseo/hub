@@ -29,6 +29,11 @@ export interface LaunchMachineIntent {
   environment: DaemonEnvironmentTarget;
   env?: Readonly<Record<string, string>>;
   github?: CompiledGitHubAuthority;
+  /**
+   * Names of the agent environment variables that are handed to the dispatcher in memory and
+   * never stored. An agent must not be created without them.
+   */
+  secretEnvKeys?: readonly string[];
   tools?: IntegrationToolGrants;
   /** Authored workspace title, already rendered; absent means Hub's default workspace title. */
   title?: string;

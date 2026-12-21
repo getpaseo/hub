@@ -36,6 +36,8 @@ export class AgentSessions {
     executionId: string;
     intent: LaunchMachineIntent;
     connection: AgentConnection;
+    /** Values for `intent.secretEnvKeys`. They reach the daemon and are never stored. */
+    secrets?: Readonly<Record<string, string>> | undefined;
     createOptions: () => Promise<DaemonCreateAgentOptions>;
     onEvent: (event: AgentEvent) => void;
   }): Promise<{
@@ -145,7 +147,11 @@ export class AgentSessions {
       await this.database.attachExecutionToSession(input.executionId, id);
       let action: AgentSessionAction = "continued";
       if (session.agentId === null) {
-        const agent = await input.connection.create(id, session.creationOptions, startupTimeoutMs);
+        const agent = await input.connection.create(
+          id,
+          withSecretEnvironment(session.creationOptions, input.intent, input.secrets),
+          startupTimeoutMs,
+        );
         session = { ...session, agentId: agent.id, workspaceId: agent.workspaceId };
         await this.database.saveAgentSession(session);
         action = "created";
@@ -292,6 +298,18 @@ export class AgentSessions {
     }
     return false;
   }
+}
+
+function withSecretEnvironment(
+  options: DaemonCreateAgentOptions,
+  intent: LaunchMachineIntent,
+  secrets: Readonly<Record<string, string>> | undefined,
+): DaemonCreateAgentOptions {
+  if (intent.secretEnvKeys === undefined) return options;
+  // A restarted Hub no longer has them, and an agent must not start without its authority.
+  if (intent.secretEnvKeys.some((key) => secrets?.[key] === undefined))
+    throw new AgentSessionError("execution_credentials_unavailable");
+  return { ...options, env: { ...options.env, ...secrets } };
 }
 
 function deriveSessionId(projectId: string, key: string): string {

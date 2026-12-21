@@ -126,7 +126,7 @@ interface WorkflowWaitRow extends QueryRow {
   trigger_run_id: string;
   step_attempt_id: string;
   step_id: string;
-  kind: "integration" | "wait_workflow" | "gate" | "sleep";
+  kind: StepWaitSpec["kind"];
   integration_id: string | null;
   step_name: string | null;
   wait_key: string | null;
@@ -459,32 +459,15 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     );
   }
 
-  async suspendStepAttempt(attemptId: string, wait: StepWaitSpec): Promise<void> {
-    await this.runtime.transaction(async (tx) => {
-      const params: unknown[] = [attemptId];
-      const scopeClauses = this.runScopeClauses(params, "runs");
-      const stepRows = await tx.query<WorkflowStepRunRow>(
-        `select steps.*
-         from workflow_step_runs steps
-         join trigger_runs runs on runs.id = steps.trigger_run_id
-         where steps.id = $1 and ${scopeClauses.join(" and ")}
-         for update of steps`,
-        params,
-      );
-      const step = stepRows.rows[0];
-      if (step === undefined) {
-        throw new Error(`step attempt "${attemptId}" not found`);
-      }
-      const updated = await tx.query<{ id: string }>(
-        `update workflow_step_runs
-         set status = 'waiting'
-         where id = $1 and status = 'running'
-         returning id`,
-        [attemptId],
-      );
-      if (updated.rows[0] === undefined) {
-        return;
-      }
+  async suspendStepAttempt(
+    attemptId: string,
+    wait: StepWaitSpec,
+    now: Date,
+  ): Promise<StepAttemptRecord | undefined> {
+    return this.runtime.transaction(async (tx) => {
+      const locked = await this.lockAttemptOnClient(tx, attemptId);
+      if (locked === undefined || locked.step.status !== "running") return undefined;
+      const { run, step } = locked;
       const fields = waitSpecColumns(wait);
       await tx.query(
         `insert into workflow_waits
@@ -500,7 +483,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
              wait_input = excluded.wait_input,
              wake_at = excluded.wake_at`,
         [
-          step.trigger_run_id,
+          run.id,
           attemptId,
           step.step_id,
           wait.kind,
@@ -513,6 +496,29 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
           fields.wakeAt,
         ],
       );
+      await tx.query(
+        `update trigger_runs set status = 'waiting', current_state = $2, state_data = $3 where id = $1`,
+        [run.id, step.step_id, updateStateData(run.state_data, { updatedAt: now.toISOString() })],
+      );
+      const updated = await tx.query<WorkflowStepRunRow>(
+        `update workflow_step_runs set status = 'waiting' where id = $1 returning *`,
+        [attemptId],
+      );
+      return toStepAttemptRecord(updated.rows[0]!, wait);
+    });
+  }
+
+  async resumeStepAttempt(attemptId: string): Promise<StepAttemptRecord | undefined> {
+    return this.runtime.transaction(async (tx) => {
+      const locked = await this.lockAttemptOnClient(tx, attemptId);
+      if (locked === undefined || locked.step.status !== "waiting") return undefined;
+      await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [attemptId]);
+      await tx.query(`update trigger_runs set status = 'running' where id = $1`, [locked.run.id]);
+      const updated = await tx.query<WorkflowStepRunRow>(
+        `update workflow_step_runs set status = 'running' where id = $1 returning *`,
+        [attemptId],
+      );
+      return toStepAttemptRecord(updated.rows[0]!);
     });
   }
 
@@ -870,6 +876,19 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     return rows.rows.map(toGateRecord);
   }
 
+  async cancelGate(gateId: string): Promise<WorkflowGateRecord | undefined> {
+    const params: unknown[] = [gateId];
+    const existsClause = this.gateExistsScopeClause(params);
+    const rows = await this.runtime.query<WorkflowGateRow>(
+      `update workflow_gates
+       set status = 'cancelled'
+       where id = $1 and status = 'open'${existsClause}
+       returning *`,
+      params,
+    );
+    return rows.rows[0] === undefined ? undefined : toGateRecord(rows.rows[0]);
+  }
+
   async revertUnstartedAttempt(
     runId: string,
     attemptId: string,
@@ -950,6 +969,35 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       throw new Error(`run "${runId}" not found`);
     }
     return run;
+  }
+
+  /**
+   * Locks an attempt's run before the attempt, the order every other writer uses. Resolves to
+   * `undefined` unless the run can still change its wait state: waiting or running.
+   */
+  private async lockAttemptOnClient(
+    tx: QueryHandle,
+    attemptId: string,
+  ): Promise<{ run: TriggerRunRow; step: WorkflowStepRunRow } | undefined> {
+    const params: unknown[] = [attemptId];
+    const scopeClauses = this.runScopeClauses(params);
+    const runRows = await tx.query<TriggerRunRow>(
+      `select * from trigger_runs
+       where id = (select trigger_run_id from workflow_step_runs where id = $1)
+         and ${scopeClauses.join(" and ")}
+       for update`,
+      params,
+    );
+    const run = runRows.rows[0];
+    if (run === undefined || (run.status !== "running" && run.status !== "waiting")) {
+      return undefined;
+    }
+    const stepRows = await tx.query<WorkflowStepRunRow>(
+      `select * from workflow_step_runs where id = $1 for update`,
+      [attemptId],
+    );
+    const step = stepRows.rows[0];
+    return step === undefined ? undefined : { run, step };
   }
 
   private async resolveAcceptanceScope(
@@ -1359,6 +1407,16 @@ function waitSpecColumns(wait: StepWaitSpec): {
         waitInput: null,
         wakeAt: wait.wakeAt,
       };
+    case "pending":
+      return {
+        integrationId: null,
+        stepName: null,
+        waitKey: null,
+        targetWorkflowId: null,
+        gateId: null,
+        waitInput: { reason: wait.reason },
+        wakeAt: wait.wakeAt ?? null,
+      };
     default:
       throw new Error("unsupported wait kind");
   }
@@ -1393,6 +1451,14 @@ function toStepWaitSpec(row: WorkflowWaitRow): StepWaitSpec {
         kind: "sleep",
         wakeAt: row.wake_at ?? new Date(0),
       };
+    case "pending": {
+      const reason = row.wait_input?.["reason"];
+      return {
+        kind: "pending",
+        reason: typeof reason === "string" ? reason : "",
+        ...(row.wake_at === null ? {} : { wakeAt: row.wake_at }),
+      };
+    }
     default:
       throw new Error("unsupported workflow wait row kind");
   }

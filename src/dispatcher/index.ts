@@ -20,7 +20,10 @@ export interface DispatcherOptions {
   providers?: readonly TriggerProvider[];
   executionAuthority?: ExecutionAuthority;
   integrations?: readonly HubWorkflowIntegration[];
-  dispatchLaunchMachineIntent?: (intent: LaunchMachineIntent) => Promise<unknown>;
+  dispatchLaunchMachineIntent?: (
+    intent: LaunchMachineIntent,
+    secrets?: Readonly<Record<string, string>>,
+  ) => Promise<unknown>;
   dispatchableDaemonIds?: DurableWorkflowEngineOptions["dispatchableDaemonIds"];
   validateLaunchMachineIntent?: DurableWorkflowEngineOptions["validateLaunchMachineIntent"];
   configurationRevisionId?: string;

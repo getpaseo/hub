@@ -342,24 +342,42 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     });
   }
 
-  async suspendStepAttempt(attemptId: string, wait: StepWaitSpec): Promise<void> {
-    const step = this.backing.workflowStepRuns.get(attemptId);
-    if (step === undefined || !this.runIdMatchesScope(step.triggerRunId)) {
-      throw new Error(`step attempt not found: ${attemptId}`);
-    }
-    if (step.status !== "running") {
-      return;
-    }
-    this.backing.workflowStepRuns.set(attemptId, {
-      ...step,
-      status: "waiting",
-    });
+  async suspendStepAttempt(
+    attemptId: string,
+    wait: StepWaitSpec,
+    now: Date,
+  ): Promise<StepAttemptRecord | undefined> {
+    const active = this.findActiveAttempt(attemptId);
+    if (active === undefined || active.step.status !== "running") return undefined;
+    const { run, step } = active;
+    const suspended: WorkflowStepRunRecord = { ...step, status: "waiting" };
+    this.backing.workflowStepRuns.set(attemptId, suspended);
     this.waitsByAttempt.set(attemptId, {
-      runId: step.triggerRunId,
-      attemptId: step.id,
+      runId: run.id,
+      attemptId,
       stepId: step.stepId,
       wait: structuredClone(wait),
     });
+    const state = readStateData(run);
+    state.updatedAt = now.toISOString();
+    this.backing.triggerRuns.set(run.id, {
+      ...run,
+      status: "waiting",
+      currentState: step.stepId,
+      stateData: toHubJsonRecord(state),
+    });
+    return this.toStepAttemptRecord(suspended);
+  }
+
+  async resumeStepAttempt(attemptId: string): Promise<StepAttemptRecord | undefined> {
+    const active = this.findActiveAttempt(attemptId);
+    if (active === undefined || active.step.status !== "waiting") return undefined;
+    const { run, step } = active;
+    const resumed: WorkflowStepRunRecord = { ...step, status: "running" };
+    this.backing.workflowStepRuns.set(attemptId, resumed);
+    this.waitsByAttempt.delete(attemptId);
+    this.backing.triggerRuns.set(run.id, { ...run, status: "running" });
+    return this.toStepAttemptRecord(resumed);
   }
 
   async completeStepAttempt(input: CompleteStepAttemptInput): Promise<WorkflowRunSnapshot> {
@@ -596,6 +614,16 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     return cancelled;
   }
 
+  async cancelGate(gateId: string): Promise<WorkflowGateRecord | undefined> {
+    const gate = this.gates.get(gateId);
+    if (gate === undefined || gate.status !== "open" || !this.runIdMatchesScope(gate.runId)) {
+      return undefined;
+    }
+    const updated: WorkflowGateRecord = { ...gate, status: "cancelled" };
+    this.gates.set(gateId, updated);
+    return structuredClone(updated);
+  }
+
   async revertUnstartedAttempt(
     runId: string,
     attemptId: string,
@@ -701,6 +729,18 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       throw new Error(`workflow run not found: ${runId}`);
     }
     return run;
+  }
+
+  private findActiveAttempt(
+    attemptId: string,
+  ): { run: AcceptedTriggerRunRecord; step: WorkflowStepRunRecord } | undefined {
+    const step = this.backing.workflowStepRuns.get(attemptId);
+    if (step === undefined) return undefined;
+    const run = this.backing.triggerRuns.get(step.triggerRunId);
+    if (run === undefined || run.outcome !== "accepted" || !this.runMatchesScope(run)) {
+      return undefined;
+    }
+    return run.status === "running" || run.status === "waiting" ? { run, step } : undefined;
   }
 
   private listStepsForRun(runId: string): WorkflowStepRunRecord[] {

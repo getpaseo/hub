@@ -186,15 +186,12 @@ export function createGitHubRegistration(
       },
       githubAuthority: {
         async mint(input) {
-          const project = await database.findProjectById(input.projectId);
-          const selectedConnection =
-            project === undefined
-              ? undefined
-              : (await database.organizationConnectionUsage(project.organizationId)).github.find(
-                  (candidate) =>
-                    candidate.organizationId === project.organizationId &&
-                    candidate.slug === input.connectionSlug,
-                );
+          const usage = await database.organizationConnectionUsage(input.organizationId);
+          const selectedConnection = usage.github.find(
+            (candidate) =>
+              candidate.organizationId === input.organizationId &&
+              candidate.slug === input.connectionSlug,
+          );
           if (selectedConnection === undefined || selectedConnection.status !== "active") {
             throw new Error(`github connection is unavailable: ${input.connectionSlug}`);
           }

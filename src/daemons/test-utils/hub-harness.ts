@@ -217,7 +217,7 @@ export class HubHarness {
   private publicBaseUrlEnabled = true;
   private completionTokenSecretEnabled = true;
   private readonly authorityMints: Array<{
-    projectId: string;
+    organizationId: string;
     connectionSlug: string;
     repositories: readonly string[];
     permissions: Readonly<Record<string, "read" | "write" | "admin">>;

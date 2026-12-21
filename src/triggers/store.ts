@@ -154,6 +154,7 @@ export class OrganizationTriggerStore {
           environments: workflow.environments,
           events: workflow.eventBindings,
           integrationSteps: workflow.integrationSteps,
+          authGrants: workflow.authGrants,
         },
       );
       if (!resolved.success) {

@@ -11,8 +11,17 @@ function createExecutionAuthority(
 ) {
   return createProductionExecutionAuthority({
     ...options,
-    database: options.database ?? createMemoryDatabase(),
+    database: options.database ?? databaseWithProject(),
     isExecutionActive: options.isExecutionActive ?? (async () => true),
+  });
+}
+
+const ORGANIZATION_ID = "organization-1";
+
+/** A memory database in which every project belongs to one organization. */
+function databaseWithProject() {
+  return Object.assign(createMemoryDatabase(), {
+    findProjectById: async () => ({ organizationId: ORGANIZATION_ID }),
   });
 }
 
@@ -116,7 +125,7 @@ describe("Hub execution authority", () => {
 
     assert.deepEqual(mint.inputs, [
       {
-        projectId: "project-1",
+        organizationId: ORGANIZATION_ID,
         connectionSlug: "getpaseo-github",
         repositories: ["getpaseo/paseo", "getpaseo/hub"],
         permissions: { contents: "write", pull_requests: "write", issues: "read" },
@@ -632,7 +641,7 @@ describe("Hub execution authority", () => {
   it.each(["shutdown", "crash"])(
     "recovers the original credential and deadline after %s",
     async (kind) => {
-      const database = createMemoryDatabase();
+      const database = databaseWithProject();
       const clock = new TestClock();
       const mint = githubAuthorityFake(() => clock.now());
       const options = {
@@ -663,7 +672,7 @@ describe("Hub execution authority", () => {
   );
 
   it("recovers connection tokens and resolved values that do not own a revocable token", async () => {
-    const database = createMemoryDatabase();
+    const database = databaseWithProject();
     const mint = githubAuthorityFake();
     const options = {
       database,
@@ -715,7 +724,7 @@ describe("Hub execution authority", () => {
   });
 
   it("finishes terminal cleanup after a crash and an upstream revocation failure", async () => {
-    const database = createMemoryDatabase();
+    const database = databaseWithProject();
     const clock = new TestClock();
     const mint = githubAuthorityFake(() => clock.now());
     let active = true;
@@ -750,7 +759,7 @@ describe("Hub execution authority", () => {
   });
 
   it("does not let an old process revoke a replacement process's active credentials on shutdown", async () => {
-    const database = createMemoryDatabase();
+    const database = databaseWithProject();
     const clock = new TestClock();
     const mint = githubAuthorityFake(() => clock.now());
     const options = {
@@ -773,7 +782,7 @@ describe("Hub execution authority", () => {
   });
 
   it("serializes revocation across two recovering processes", async () => {
-    const database = createMemoryDatabase();
+    const database = databaseWithProject();
     const clock = new TestClock();
     const mint = githubAuthorityFake(() => clock.now());
     const options = {
@@ -797,7 +806,7 @@ describe("Hub execution authority", () => {
   });
 
   it("commits one environment when two processes materialize the same execution", async () => {
-    const database = createMemoryDatabase();
+    const database = databaseWithProject();
     const mint = githubAuthorityFake();
     const options = {
       database,
@@ -818,7 +827,7 @@ describe("Hub execution authority", () => {
   });
 
   it("returns promptly from shutdown with a hung mint and revokes its late result", async () => {
-    const database = createMemoryDatabase();
+    const database = databaseWithProject();
     const mint = githubAuthorityFake();
     let begun!: () => void;
     const started = new Promise<void>((resolve) => {
@@ -853,7 +862,7 @@ describe("Hub execution authority", () => {
 
 function githubAuthorityFake(now: () => number = Date.now) {
   const inputs: Array<{
-    projectId: string;
+    organizationId: string;
     connectionSlug: string;
     repositories: readonly string[];
     permissions: Readonly<Record<string, "read" | "write" | "admin">>;

@@ -229,8 +229,8 @@ export function createHubApplication(options: HubRuntimeOptions): HubApplication
   const durableDispatchHandler =
     options.database === null || daemonModule === null
       ? undefined
-      : (intent: Parameters<DaemonModule["lifecycle"]["handoffLaunchMachineIntent"]>[0]) =>
-          daemonModule.lifecycle.handoffLaunchMachineIntent(intent);
+      : (...args: Parameters<DaemonModule["lifecycle"]["handoffLaunchMachineIntent"]>) =>
+          daemonModule.lifecycle.handoffLaunchMachineIntent(...args);
   const enableTestWorkflowIntegration = options.enableTestWorkflowIntegration === true;
   const workflowIntegrations = enableTestWorkflowIntegration
     ? [...(options.workflowIntegrations ?? []), createMockWorkflowIntegration()]
@@ -256,7 +256,7 @@ export function createHubApplication(options: HubRuntimeOptions): HubApplication
       ? {}
       : { dispatchLaunchMachineIntent: durableDispatchHandler }),
   });
-  connectDaemonLifecycle(daemons, daemonModule);
+  connectDaemonLifecycle(daemons, daemonModule, v2Engine);
   let activeSources: readonly TriggerSource[] = [];
 
   const hub: HubRuntime = {
@@ -520,8 +520,10 @@ function databaseUnavailable(): Promise<Response> {
 function connectDaemonLifecycle(
   daemons: ActiveDaemonRegistry | null,
   daemonModule: DaemonModule | null,
+  v2Engine: { daemonConnected(): Promise<void> },
 ): void {
   daemons?.onConnected((daemon) => daemonModule?.lifecycle.recoverDaemon(daemon));
+  daemons?.onConnected(() => v2Engine.daemonConnected());
   daemons?.onRevoked((daemon) =>
     daemonModule?.lifecycle.failPendingExecutionsForDisconnectedMachine(
       daemon.machineId,

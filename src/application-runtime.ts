@@ -87,7 +87,7 @@ async function createOwnedApplicationRuntime(
     connectionsForProject,
     integrations,
   );
-  const workflowIntegrations = createWorkflowIntegrations(integrations);
+  const workflowIntegrations = createWorkflowIntegrations(integrations, executionAuthority);
   const integrationTools: IntegrationToolHandlers = {};
   const outputRegistry = new OutputExecutorRegistry();
   for (const registration of registrations) {
@@ -438,13 +438,19 @@ function createConnectionsForProject(
 
 function createWorkflowIntegrations(
   integrations: ReadonlyMap<string, ProviderIntegrationRegistration>,
+  executionAuthority: ExecutionAuthority | undefined,
 ) {
   const githubWorkflowClient = [...integrations.values()].find(
     (integration) => integration.githubWorkflowClient !== undefined,
   )?.githubWorkflowClient;
   return githubWorkflowClient === undefined
     ? []
-    : [createGitHubWorkflowIntegration({ client: githubWorkflowClient })];
+    : [
+        createGitHubWorkflowIntegration({
+          client: githubWorkflowClient,
+          ...(executionAuthority === undefined ? {} : { credentials: executionAuthority }),
+        }),
+      ];
 }
 
 function createRuntimeExecutionAuthority(

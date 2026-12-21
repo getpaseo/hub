@@ -116,6 +116,32 @@ async function createPGliteFixture(): Promise<ContractFixture> {
   };
 }
 
+async function startAttempt(fx: ContractFixture, deliveryId: string, now: Date) {
+  const receipt = await fx.persistReceipt(deliveryId, now);
+  const store = fx.database.workflowStore({
+    organizationId: fx.organizationId,
+    projectId: fx.projectId,
+    configurationRevisionId: fx.configurationRevisionId,
+    defaultReceiptId: receipt,
+  });
+  const accepted = await store.acceptRun({
+    workflowId: "wf-wait",
+    initialState: "step_a",
+    subjectData: {},
+    onConflict: "ignore",
+    inputs: {},
+    now,
+  });
+  assert.equal(accepted.action, "started");
+  const attempt = await store.beginStepAttempt({
+    runId: accepted.run.id,
+    stepId: "step_a",
+    incrementLoop: false,
+    now,
+  });
+  return { store, runId: accepted.run.id, attempt };
+}
+
 function registerWorkflowStoreContractSuite(
   name: string,
   createFixture: () => Promise<ContractFixture>,
@@ -252,6 +278,126 @@ function registerWorkflowStoreContractSuite(
           afterDeadline.map((item) => ({ id: item.triggerRunId, kind: item.kind })),
           [{ id: replaced.run.id, kind: "whole_run" }],
         );
+      } finally {
+        await fx.close();
+      }
+    });
+    it("suspends and resumes an attempt and its run together", async () => {
+      const fx = await createFixture();
+      try {
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const t1 = new Date(t0.getTime() + 1_000);
+        const wakeAt = new Date(t0.getTime() + 30_000);
+        const { store, runId, attempt } = await startAttempt(fx, "wait-r1", t0);
+        const wait = { kind: "pending", reason: "target_unavailable", wakeAt } as const;
+
+        const suspended = await store.suspendStepAttempt(attempt.id, wait, t1);
+        assert.equal(suspended?.status, "waiting");
+        assert.deepEqual(suspended.wait, wait);
+        const parked = await store.loadRun(runId);
+        assert.equal(parked?.status, "waiting");
+        assert.equal(parked.currentState, "step_a");
+        assert.equal(parked.updatedAt.getTime(), t1.getTime());
+        assert.deepEqual(parked.attempts[0]?.wait, wait);
+        assert.deepEqual(await store.listSuspendedWaits("pending"), [
+          { runId, attemptId: attempt.id, stepId: "step_a", wait },
+        ]);
+        assert.deepEqual(
+          (await store.findExpiredWaits(wakeAt)).map((item) => item.attemptId),
+          [attempt.id],
+        );
+        assert.equal(await store.suspendStepAttempt(attempt.id, wait, t1), undefined);
+
+        const resumed = await store.resumeStepAttempt(attempt.id);
+        assert.equal(resumed?.status, "running");
+        assert.equal(resumed.wait, undefined);
+        assert.equal(resumed.attempt, attempt.attempt);
+        assert.equal(resumed.executionId, attempt.executionId);
+        assert.equal((await store.loadRun(runId))?.status, "running");
+        assert.deepEqual(await store.listSuspendedWaits("pending"), []);
+        assert.equal(await store.resumeStepAttempt(attempt.id), undefined);
+        assert.equal(await store.resumeStepAttempt(randomUUID()), undefined);
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("leaves paused and cancelled runs untouched by suspend and resume", async () => {
+      const fx = await createFixture();
+      try {
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const wait = { kind: "pending", reason: "target_unavailable" } as const;
+
+        const paused = await startAttempt(fx, "wait-paused", t0);
+        await paused.store.transitionRun({
+          runId: paused.runId,
+          status: "paused",
+          pausedFromStatus: "running",
+          now: t0,
+        });
+        assert.equal(await paused.store.suspendStepAttempt(paused.attempt.id, wait, t0), undefined);
+        const stillPaused = await paused.store.loadRun(paused.runId);
+        assert.equal(stillPaused?.status, "paused");
+        assert.equal(stillPaused.attempts[0]?.status, "running");
+        assert.deepEqual(await paused.store.listSuspendedWaits(), []);
+
+        const parked = await startAttempt(fx, "wait-parked-paused", t0);
+        await parked.store.suspendStepAttempt(parked.attempt.id, wait, t0);
+        await parked.store.transitionRun({
+          runId: parked.runId,
+          status: "paused",
+          pausedFromStatus: "waiting",
+          now: t0,
+        });
+        assert.equal(await parked.store.resumeStepAttempt(parked.attempt.id), undefined);
+        assert.equal((await parked.store.loadRun(parked.runId))?.attempts[0]?.status, "waiting");
+
+        const cancelled = await startAttempt(fx, "wait-cancelled", t0);
+        await cancelled.store.transitionRun({
+          runId: cancelled.runId,
+          status: "cancelled",
+          now: t0,
+        });
+        assert.equal(
+          await cancelled.store.suspendStepAttempt(cancelled.attempt.id, wait, t0),
+          undefined,
+        );
+        assert.equal((await cancelled.store.loadRun(cancelled.runId))?.status, "cancelled");
+        assert.equal(await cancelled.store.resumeStepAttempt(cancelled.attempt.id), undefined);
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("cancels only the named gate and only while it is open", async () => {
+      const fx = await createFixture();
+      try {
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const openGate = async (deliveryId: string) => {
+          const { store, runId, attempt } = await startAttempt(fx, deliveryId, t0);
+          const gate = await store.openGate({
+            runId,
+            workflowId: "wf-wait",
+            stepId: "step_a",
+            attemptId: attempt.id,
+            title: "Approve",
+            choices: [{ id: "yes", label: "Yes" }],
+            openedAt: t0,
+          });
+          return { store, gate };
+        };
+        const first = await openGate("gate-r1");
+        const second = await openGate("gate-r2");
+
+        assert.equal((await first.store.cancelGate(first.gate.id))?.status, "cancelled");
+        assert.equal(await first.store.cancelGate(first.gate.id), undefined);
+        assert.deepEqual(
+          (await first.store.listOpenGates()).map((gate) => gate.id),
+          [second.gate.id],
+        );
+        await second.store.resolveGate(second.gate.id, { choice: "yes", resolvedAt: t0 });
+        assert.equal(await second.store.cancelGate(second.gate.id), undefined);
+        assert.equal((await second.store.getGate(second.gate.id))?.status, "resolved");
       } finally {
         await fx.close();
       }

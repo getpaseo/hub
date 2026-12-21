@@ -160,6 +160,8 @@ export class DaemonDispatchLifecycle {
   private readonly reconcilingHubActions = new Map<string, Promise<void>>();
   private readonly daemonRecoveries = new Set<Promise<void>>();
   private readonly executionSubscriptions = new Map<string, () => void>();
+  /** Agent environment secrets awaiting agent creation. Held in memory only. */
+  private readonly pendingSecretsByExecution = new Map<string, Readonly<Record<string, string>>>();
   private stopping = false;
 
   constructor(private readonly options: DaemonDispatchLifecycleOptions) {
@@ -180,6 +182,7 @@ export class DaemonDispatchLifecycle {
     for (const clear of this.deadlineTimersByExecution.values()) clear();
     this.deadlineTimersByExecution.clear();
     this.startedExecutions.clear();
+    this.pendingSecretsByExecution.clear();
     await Promise.allSettled([
       ...this.daemonRecoveries,
       ...this.reconcilingHubActions.values(),
@@ -196,14 +199,17 @@ export class DaemonDispatchLifecycle {
 
   async handoffLaunchMachineIntent(
     intent: LaunchMachineIntent,
+    secrets?: Readonly<Record<string, string>>,
   ): Promise<{ execution: AgentExecutionRecord }> {
     const executionId = durableExecutionId(intent);
+    if (secrets !== undefined) this.pendingSecretsByExecution.set(executionId, secrets);
     let prepared: PreparedDaemonDispatch | undefined;
     try {
       prepared = await this.prepareDispatch(intent, executionId);
     } catch (error) {
       if (!isDurablePrelaunchFailure(error)) throw error;
       const failure = await this.claimFailedDurableDispatch(intent, executionId, error.reason);
+      this.pendingSecretsByExecution.delete(executionId);
       this.notifyPrelaunchFailure(failure, this.notifyDispatchAccepted(intent));
       return { execution: failure.execution };
     }
@@ -1556,6 +1562,7 @@ export class DaemonDispatchLifecycle {
         executionId: input.executionId,
         intent: input.intent,
         connection: connection.agents,
+        secrets: this.pendingSecretsByExecution.get(input.executionId),
         createOptions: () =>
           this.buildCreateAgentOptions(input.intent, input.hubExecutionEnv).catch(
             (error: unknown) => {
@@ -1574,6 +1581,7 @@ export class DaemonDispatchLifecycle {
       });
     // Every daemon request in a dispatch is idempotent: create by session key, send by execution id.
     if (dispatched === undefined) return this.dispatchSession(input);
+    this.pendingSecretsByExecution.delete(input.executionId);
     this.executionSubscriptions.get(input.executionId)?.();
     this.executionSubscriptions.set(input.executionId, dispatched.unsubscribe);
     await this.startAgentExecution(input.executionId);
@@ -1708,6 +1716,7 @@ export class DaemonDispatchLifecycle {
   }
 
   private releaseExecutionResources(executionId: string): void {
+    this.pendingSecretsByExecution.delete(executionId);
     this.executionSubscriptions.get(executionId)?.();
     this.executionSubscriptions.delete(executionId);
   }

@@ -7,6 +7,7 @@ import { compileWorkflowObject, WorkflowYamlError } from "@getpaseo/workflows/ya
 import type { CompiledEnvironment } from "../config/compiler.js";
 import {
   GITHUB_WORKFLOW_INTEGRATION_ID,
+  GitHubAuthGrantSchema,
   validateGitHubIntegrationStep,
 } from "../integrations/github/index.js";
 import {
@@ -64,6 +65,13 @@ export interface CompiledWorkflowV2IntegrationStepBinding {
   readonly connectionPath: readonly (string | number)[];
 }
 
+/** A connection that a step's `auth` grant needs the organization to have. */
+export interface CompiledWorkflowV2AuthGrant {
+  readonly integration: string;
+  readonly connection: string;
+  readonly connectionPath: readonly (string | number)[];
+}
+
 export interface CompiledWorkflowV2Document {
   readonly name: string;
   readonly enabled: boolean;
@@ -72,6 +80,7 @@ export interface CompiledWorkflowV2Document {
   readonly agentTargets: readonly CompiledWorkflowV2AgentTarget[];
   readonly eventBindings: readonly CompiledWorkflowV2EventBinding[];
   readonly integrationSteps: readonly CompiledWorkflowV2IntegrationStepBinding[];
+  readonly authGrants: readonly CompiledWorkflowV2AuthGrant[];
   readonly authoredHash: string;
 }
 
@@ -116,6 +125,7 @@ export function compileWorkflowV2Document(
     issues,
     options.enabledIntegrations ?? DEFAULT_ENABLED_INTEGRATIONS,
   );
+  const authGrants = collectV2AuthGrantsAndIssues(workflowIr, issues);
   if (issues.length > 0) {
     throw new TriggerDocumentError(issues);
   }
@@ -140,6 +150,7 @@ export function compileWorkflowV2Document(
     agentTargets,
     eventBindings,
     integrationSteps,
+    authGrants,
     authoredHash: createHash("sha256").update(yaml).digest("hex"),
   };
 }
@@ -422,6 +433,39 @@ function collectV2IntegrationStepBindingsAndIssues(
   }
 
   return bindings;
+}
+
+function collectV2AuthGrantsAndIssues(
+  workflowIr: WorkflowIR,
+  issues: TriggerDocumentIssue[],
+): CompiledWorkflowV2AuthGrant[] {
+  const grants: CompiledWorkflowV2AuthGrant[] = [];
+  for (const [stateId, step] of Object.entries(workflowIr.states)) {
+    if (step.kind !== "agent" && step.kind !== "integration") continue;
+    for (const [integration, grant] of Object.entries(step.auth ?? {})) {
+      const path = ["states", stateId, "auth", integration];
+      if (integration !== GITHUB_WORKFLOW_INTEGRATION_ID) {
+        issues.push({
+          path,
+          message: `"${integration}" does not provide auth (supported: github)`,
+        });
+        continue;
+      }
+      const parsed = GitHubAuthGrantSchema.safeParse(grant);
+      if (!parsed.success) {
+        for (const issue of parsed.error.issues) {
+          issues.push({ path: [...path, ...issue.path.map(String)], message: issue.message });
+        }
+        continue;
+      }
+      grants.push({
+        integration,
+        connection: parsed.data.connection,
+        connectionPath: [...path, "connection"],
+      });
+    }
+  }
+  return grants;
 }
 
 function validateV2IntegrationStep(

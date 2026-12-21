@@ -1299,6 +1299,8 @@ export interface TerminateMachineFields {
 export interface Database {
   readonly activity: import("../activity/index.js").ActivityStore;
   readonly executionAuthority: import("../execution-authority/index.js").ExecutionAuthorityStore;
+  /** Whether a running or waiting workflow step attempt still records this auth lease. */
+  isWorkflowAuthLeaseHeld(leaseId: string): Promise<boolean>;
   readonly webhooks: import("../triggers/webhook/index.js").WebhookStore;
   readonly schedules: import("../triggers/schedule/index.js").ScheduleStore;
   readonly workflows: import("../workflows/hub-store.js").HubWorkflowStoreContract;

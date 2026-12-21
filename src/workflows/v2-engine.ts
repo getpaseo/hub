@@ -1,6 +1,5 @@
 import {
   createWorkflowEngine,
-  type AgentStepRequest,
   type IntegrationConnectionRecord,
   type IntegrationConnections,
   type JsonValue as WorkflowJsonValue,
@@ -35,7 +34,11 @@ import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import { classifyGitHubEvent } from "../triggers/github/classification.js";
 import { matchTriggers } from "../triggers/github/match.js";
 import type { TriggerDispatchOutcome } from "../triggers/index.js";
-import { evaluateWorkflowIRString, HubAgentRunner } from "./hub-agent-runner.js";
+import {
+  evaluateWorkflowIRString,
+  HubAgentRunner,
+  type HubAgentRunnerScope,
+} from "./hub-agent-runner.js";
 import { HubGateSink } from "./hub-gate-sink.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
@@ -44,24 +47,20 @@ import { V2GitHubTriggerFilterSchema } from "./v2-compile.js";
 
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_WORKER_INTERVAL_MS = 250;
-const OFFLINE_DAEMON_RETRY_MS = 30_000;
 const INTERNAL_WAIT_TIMEOUT_EVENT = "__paseo_internal_wait_timeout__";
 
-interface LocalDispatchOutcomes {
-  readonly deferred: Map<string, { request: AgentStepRequest; daemonId: string }>;
-  readonly errors: Map<string, unknown>;
-}
-
-function createLocalDispatchOutcomes(): LocalDispatchOutcomes {
-  return { deferred: new Map(), errors: new Map() };
-}
+/** Dispatch errors collected while the engine runs, by run id. */
+type DispatchErrors = Map<string, unknown>;
 
 export interface WorkflowV2EngineOptions {
   readonly database: Database | null;
   readonly entitlements: EntitlementsService | null;
   readonly executionAuthority?: ExecutionAuthority;
   readonly integrations?: readonly HubWorkflowIntegration[];
-  readonly dispatchLaunchMachineIntent?: (intent: LaunchMachineIntent) => Promise<unknown>;
+  readonly dispatchLaunchMachineIntent?: (
+    intent: LaunchMachineIntent,
+    secrets?: Readonly<Record<string, string>>,
+  ) => Promise<unknown>;
   readonly dispatchableDaemonIds?: () => readonly string[];
   readonly validateLaunchMachineIntent?: (intent: LaunchMachineIntent) => void;
   readonly onCancelExecution?: (execution: AgentExecutionRecord, reason: string) => Promise<void>;
@@ -267,6 +266,19 @@ export class WorkflowV2Engine {
     return { enqueuedRunIds };
   }
 
+  /**
+   * Wakes runs parked on an unavailable daemon. A run whose own daemon is still away parks again
+   * without any credential being issued.
+   */
+  async daemonConnected(): Promise<void> {
+    const database = this.options.database;
+    if (database === null) return;
+    const parked = await database.workflows.listSuspendedWaits("pending");
+    for (const runId of new Set(parked.map((entry) => entry.runId))) {
+      await database.wakeWorkflowRun(runId, this.now());
+    }
+  }
+
   async processAvailable(): Promise<void> {
     const database = this.options.database;
     if (database === null || this.stopped) return;
@@ -368,27 +380,41 @@ export class WorkflowV2Engine {
       return false;
     }
     if (accepted.action === "replaced") {
-      await this.cleanupSupersededRun(database, accepted.cancelledRun, scopedStore);
+      await this.releaseSupersededRun(database, workflowIr, scopedStore, accepted.cancelledRun);
     }
     await database.wakeWorkflowRun(accepted.run.id, now);
     return false;
   }
 
-  private async cleanupSupersededRun(
+  /**
+   * The engine releases a superseded run's execution, credentials and gates while accepting its
+   * replacement. Hub accepts runs without advancing them, so it hands the engine that acceptance.
+   */
+  private async releaseSupersededRun(
     database: Database,
-    cancelledRun: WorkflowRunSnapshot,
+    workflowIr: WorkflowIR,
     scopedStore: HubWorkflowStoreContract,
+    cancelledRun: WorkflowRunSnapshot,
   ): Promise<void> {
-    const runner = this.createAgentRunner(database, createLocalDispatchOutcomes());
-    for (const attempt of cancelledRun.attempts) {
-      if (attempt.status === "running") {
-        await runner.cancel(attempt.executionId, "superseded_by_new_run");
-      }
-      if (attempt.activeLeases.length > 0) {
-        await scopedStore.setAttemptLeases(attempt.id, []);
-      }
-    }
-    await scopedStore.cancelRunGates(cancelledRun.id);
+    const scope = await database.findTriggerRunById(cancelledRun.id);
+    if (scope?.outcome !== "accepted") return;
+    const replayStore = delegateWorkflowStore(scopedStore, {
+      // Naming the cancelled run as the replacement leaves the engine nothing to advance.
+      acceptRun: async () => ({ action: "replaced", run: cancelledRun, cancelledRun }),
+    });
+    const scopedEngine = this.createScopedEngine(
+      database,
+      replayStore,
+      [workflowIr],
+      this.createAgentRunner(database, new Map(), scope),
+      scope.organizationId,
+    );
+    await scopedEngine.start({
+      workflowId: workflowIr.id,
+      inputs: cancelledRun.inputs,
+      // Given, so the engine does not evaluate the new revision's key against the old run.
+      ...(cancelledRun.subjectKey === undefined ? {} : { subjectKey: cancelledRun.subjectKey }),
+    });
   }
 
   private async runCycle(database: Database): Promise<void> {
@@ -497,8 +523,8 @@ export class WorkflowV2Engine {
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
     });
-    const outcomes = createLocalDispatchOutcomes();
-    const runner = this.createAgentRunner(database, outcomes);
+    const dispatchErrors: DispatchErrors = new Map();
+    const runner = this.createAgentRunner(database, dispatchErrors, run);
     const scopedEngine = this.createScopedEngine(
       database,
       scopedStore,
@@ -509,7 +535,7 @@ export class WorkflowV2Engine {
 
     if (entry.kind === "whole_run") {
       await scopedEngine.cancel(run.id, "whole_run_timeout");
-      await this.settleLocalOutcomes(database, outcomes);
+      await this.settleDispatchErrors(database, dispatchErrors);
       return;
     }
 
@@ -532,7 +558,7 @@ export class WorkflowV2Engine {
           error: reason,
         });
       }
-      await this.settleLocalOutcomes(database, outcomes);
+      await this.settleDispatchErrors(database, dispatchErrors);
     }
   }
 
@@ -567,8 +593,8 @@ export class WorkflowV2Engine {
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
     });
-    const outcomes = createLocalDispatchOutcomes();
-    const runner = this.createAgentRunner(database, outcomes);
+    const dispatchErrors: DispatchErrors = new Map();
+    const runner = this.createAgentRunner(database, dispatchErrors, run);
 
     if (run.deadlineAt.getTime() <= this.now().getTime()) {
       const scopedEngine = this.createScopedEngine(
@@ -579,7 +605,21 @@ export class WorkflowV2Engine {
         run.organizationId,
       );
       await scopedEngine.cancel(run.id, "whole_run_timeout");
-      await this.settleLocalOutcomes(database, outcomes);
+      await this.settleDispatchErrors(database, dispatchErrors);
+      await database.deleteWorkflowWakeup(run.id);
+      return;
+    }
+
+    if (run.status === "waiting" && (await isParkedOnRunner(scopedStore, run.id))) {
+      const scopedEngine = this.createScopedEngine(
+        database,
+        scopedStore,
+        [workflowIr],
+        runner,
+        run.organizationId,
+      );
+      await scopedEngine.advance(run.id);
+      if (await this.settleDispatchErrors(database, dispatchErrors, run.id)) return;
       await database.deleteWorkflowWakeup(run.id);
       return;
     }
@@ -592,7 +632,7 @@ export class WorkflowV2Engine {
         wakeup,
         scopedStore,
         runner,
-        outcomes,
+        dispatchErrors,
       );
       return;
     }
@@ -605,11 +645,10 @@ export class WorkflowV2Engine {
       workflowIr,
       scopedStore,
       runner,
-      outcomes,
+      dispatchErrors,
       wakeup.leasedBeforeClaim,
     );
-    const hookState = await this.settleWakeupOutcomes(database, run.id, wakeup, outcomes);
-    if (hookState !== "ok") {
+    if (await this.settleDispatchErrors(database, dispatchErrors, run.id)) {
       return;
     }
     if (reconciled) {
@@ -619,8 +658,7 @@ export class WorkflowV2Engine {
 
     // No active running attempt: advance the accepted running run natively via @getpaseo/workflows.
     await this.advanceAcceptedRun(database, run, workflowIr, scopedStore, runner);
-    const advanceState = await this.settleWakeupOutcomes(database, run.id, wakeup, outcomes);
-    if (advanceState !== "ok") {
+    if (await this.settleDispatchErrors(database, dispatchErrors, run.id)) {
       return;
     }
     await database.deleteWorkflowWakeup(run.id);
@@ -633,7 +671,7 @@ export class WorkflowV2Engine {
     wakeup: WorkflowWakeupRecord,
     scopedStore: HubWorkflowStoreContract,
     runner: HubAgentRunner,
-    outcomes: LocalDispatchOutcomes,
+    dispatchErrors: DispatchErrors,
   ): Promise<void> {
     const pendingSignals = await database.peekV2WorkflowSignals(run.id);
     if (pendingSignals.length === 0) {
@@ -678,8 +716,7 @@ export class WorkflowV2Engine {
         processedIds.push(id);
       }
 
-      const hookState = await this.settleWakeupOutcomes(database, run.id, wakeup, outcomes);
-      if (hookState !== "ok") {
+      if (await this.settleDispatchErrors(database, dispatchErrors, run.id)) {
         await database.acknowledgeV2WorkflowSignals(run.id, processedIds, this.now(), {
           preserveWakeup: true,
         });
@@ -697,7 +734,7 @@ export class WorkflowV2Engine {
     workflowIr: WorkflowIR,
     scopedStore: HubWorkflowStoreContract,
     runner: HubAgentRunner,
-    outcomes: LocalDispatchOutcomes,
+    dispatchErrors: DispatchErrors,
     leasedBeforeClaim: boolean,
   ): Promise<boolean> {
     for (const step of steps) {
@@ -720,7 +757,7 @@ export class WorkflowV2Engine {
         workflowIr,
         scopedStore,
         runner,
-        outcomes,
+        dispatchErrors,
         leasedBeforeClaim,
       );
       if (handled) return true;
@@ -736,7 +773,7 @@ export class WorkflowV2Engine {
     workflowIr: WorkflowIR,
     scopedStore: HubWorkflowStoreContract,
     runner: HubAgentRunner,
-    outcomes: LocalDispatchOutcomes,
+    dispatchErrors: DispatchErrors,
     leasedBeforeClaim: boolean,
   ): Promise<boolean> {
     const execution = await database.findAgentExecutionById(agentExecutionId);
@@ -765,7 +802,7 @@ export class WorkflowV2Engine {
         workflowIr,
         scopedStore,
         runner,
-        outcomes,
+        dispatchErrors,
       );
       return true;
     }
@@ -781,7 +818,7 @@ export class WorkflowV2Engine {
     workflowIr: WorkflowIR,
     scopedStore: HubWorkflowStoreContract,
     runner: HubAgentRunner,
-    outcomes: LocalDispatchOutcomes,
+    dispatchErrors: DispatchErrors,
   ): Promise<void> {
     const res = await runner.start({
       runId: run.id,
@@ -791,8 +828,10 @@ export class WorkflowV2Engine {
       executionId: executionIdForEngine,
       prompt: "",
       env: {},
+      // Secrets live only in memory. A persisted intent that needs them fails at launch.
+      secrets: {},
     });
-    if (outcomes.errors.has(run.id) || outcomes.deferred.has(run.id)) {
+    if (dispatchErrors.has(run.id)) {
       return;
     }
     const scopedEngine = this.createScopedEngine(
@@ -931,8 +970,8 @@ export class WorkflowV2Engine {
       remainingDue.map((entry) => entry.runId),
     );
     for (const group of grouped.values()) {
-      const outcomes = createLocalDispatchOutcomes();
-      const runner = this.createAgentRunner(database, outcomes);
+      const dispatchErrors: DispatchErrors = new Map();
+      const runner = this.createAgentRunner(database, dispatchErrors, group.scope);
       const scopedStore = database.workflowStore(group.scope);
       const scopedEngine = this.createScopedEngine(
         database,
@@ -942,7 +981,7 @@ export class WorkflowV2Engine {
         group.scope.organizationId,
       );
       await scopedEngine.tick();
-      await this.settleLocalOutcomes(database, outcomes);
+      await this.settleDispatchErrors(database, dispatchErrors);
     }
   }
 
@@ -989,8 +1028,8 @@ export class WorkflowV2Engine {
       configurationRevisionId: run.configurationRevisionId,
     });
     const runOnlyStore = createSingleRunWaitStore(scopedStore, run.id);
-    const outcomes = createLocalDispatchOutcomes();
-    const runner = this.createAgentRunner(database, outcomes);
+    const dispatchErrors: DispatchErrors = new Map();
+    const runner = this.createAgentRunner(database, dispatchErrors, run);
     const targetIntegrationId = entry.wait.integrationId;
     const targetStepName = entry.wait.stepName;
     const onTimeout = stepSpec.onTimeout;
@@ -1032,103 +1071,24 @@ export class WorkflowV2Engine {
       payload: {},
       occurredAt: this.now(),
     });
-    await this.settleLocalOutcomes(database, outcomes);
+    await this.settleDispatchErrors(database, dispatchErrors);
     return true;
   }
 
-  private async settleWakeupOutcomes(
+  /** Re-wakes every run whose dispatch failed. Returns whether `primaryRunId` was one of them. */
+  private async settleDispatchErrors(
     database: Database,
-    primaryRunId: string,
-    wakeup: WorkflowWakeupRecord,
-    outcomes: LocalDispatchOutcomes,
-  ): Promise<"ok" | "deferred" | "errored"> {
-    const primaryError = outcomes.errors.get(primaryRunId);
-    outcomes.errors.delete(primaryRunId);
-    const primaryDeferred = outcomes.deferred.get(primaryRunId);
-    outcomes.deferred.delete(primaryRunId);
-
-    // Settle any secondary run (e.g. a queued successor dequeued during finalizeRunTerminal)
-    // using that run's own persisted scope and workflow IR.
-    await this.settleLocalOutcomes(database, outcomes);
-
-    if (primaryError !== undefined) {
-      this.report(primaryError, "workflow_v2.wakeup.dispatch", { triggerRunId: primaryRunId });
-      await database.wakeWorkflowRun(primaryRunId, this.now());
-      return "errored";
-    }
-    if (primaryDeferred !== undefined) {
-      await this.revertUnstartedStepForDeferral(
-        database,
-        primaryRunId,
-        primaryDeferred.request.stepId,
-      );
-      const now = this.now();
-      if (wakeup.leaseExpiresAt !== null) {
-        await database.deferWorkflowWakeupForDaemon(primaryRunId, wakeup.leaseExpiresAt, {
-          daemonId: primaryDeferred.daemonId,
-          releasedAt: now,
-          retryAt: new Date(now.getTime() + OFFLINE_DAEMON_RETRY_MS),
-        });
-      } else {
-        await database.wakeWorkflowRun(
-          primaryRunId,
-          new Date(now.getTime() + OFFLINE_DAEMON_RETRY_MS),
-        );
-      }
-      return "deferred";
-    }
-    return "ok";
-  }
-
-  private async settleLocalOutcomes(
-    database: Database,
-    outcomes: LocalDispatchOutcomes,
-  ): Promise<void> {
-    for (const [runId, error] of Array.from(outcomes.errors.entries())) {
-      outcomes.errors.delete(runId);
+    dispatchErrors: DispatchErrors,
+    primaryRunId?: string,
+  ): Promise<boolean> {
+    let primaryFailed = false;
+    for (const [runId, error] of Array.from(dispatchErrors.entries())) {
+      dispatchErrors.delete(runId);
+      primaryFailed ||= runId === primaryRunId;
       this.report(error, "workflow_v2.advance.dispatch", { triggerRunId: runId });
       await database.wakeWorkflowRun(runId, this.now());
     }
-    for (const [runId, deferred] of Array.from(outcomes.deferred.entries())) {
-      outcomes.deferred.delete(runId);
-      await this.revertUnstartedStepForDeferral(database, runId, deferred.request.stepId);
-      const now = this.now();
-      await database.wakeWorkflowRun(runId, new Date(now.getTime() + OFFLINE_DAEMON_RETRY_MS));
-    }
-  }
-
-  private async revertUnstartedStepForDeferral(
-    database: Database,
-    runId: string,
-    stepId: string,
-  ): Promise<void> {
-    const run = await database.findTriggerRunById(runId);
-    if (run === undefined || run.outcome !== "accepted" || run.workflowVersion !== 2) return;
-    const revision = await database.findProjectConfigurationRevision(
-      run.projectId,
-      run.configurationRevisionId,
-    );
-    const workflowIr = revision?.workflowIr ?? null;
-    const scopedStore = database.workflowStore({
-      organizationId: run.organizationId,
-      projectId: run.projectId,
-      configurationRevisionId: run.configurationRevisionId,
-    });
-    const currentSteps = await database.listWorkflowStepRunsForTriggerRun(runId);
-    const unstarted = currentSteps.find(
-      (candidate) =>
-        candidate.stepId === stepId &&
-        candidate.status === "running" &&
-        candidate.agentExecutionId === null,
-    );
-    if (unstarted !== undefined) {
-      const incrementLoop = workflowIr?.states[stepId] !== undefined;
-      await scopedStore.revertUnstartedAttempt(
-        runId,
-        unstarted.id,
-        incrementLoop ? stepId : undefined,
-      );
-    }
+    return primaryFailed;
   }
 
   private async groupRunsByScope(
@@ -1176,9 +1136,14 @@ export class WorkflowV2Engine {
     return groups;
   }
 
-  private createAgentRunner(database: Database, outcomes: LocalDispatchOutcomes): HubAgentRunner {
+  private createAgentRunner(
+    database: Database,
+    dispatchErrors: DispatchErrors,
+    scope: HubAgentRunnerScope,
+  ): HubAgentRunner {
     return new HubAgentRunner({
       database,
+      scope,
       entitlements: this.options.entitlements,
       ...(this.options.executionAuthority === undefined
         ? {}
@@ -1198,11 +1163,8 @@ export class WorkflowV2Engine {
       ...(this.options.onReleaseAuthority === undefined
         ? {}
         : { onReleaseAuthority: this.options.onReleaseAuthority }),
-      onDispatchDeferred: (request, daemonId) => {
-        outcomes.deferred.set(request.runId, { request, daemonId });
-      },
       onDispatchError: (request, error) => {
-        outcomes.errors.set(request.runId, error);
+        dispatchErrors.set(request.runId, error);
       },
       ...(this.options.onWorkflowRunStarted === undefined
         ? {}
@@ -1231,9 +1193,9 @@ export class WorkflowV2Engine {
         currentStepAttempt = attempt.attempt;
         return attempt;
       },
-      suspendStepAttempt: async (attemptId, wait) => {
+      suspendStepAttempt: async (attemptId, wait, now) => {
         currentStepAttempt = undefined;
-        return store.suspendStepAttempt(attemptId, wait);
+        return store.suspendStepAttempt(attemptId, wait, now);
       },
       completeStepAttempt: async (input) => {
         currentStepAttempt = undefined;
@@ -1558,7 +1520,8 @@ function delegateWorkflowStore(
     beginStepAttempt: (input) => store.beginStepAttempt(input),
     setAttemptLeases: (id, leases) => store.setAttemptLeases(id, leases),
     setAttemptExecutionId: (id, execId) => store.setAttemptExecutionId(id, execId),
-    suspendStepAttempt: (id, wait) => store.suspendStepAttempt(id, wait),
+    suspendStepAttempt: (id, wait, now) => store.suspendStepAttempt(id, wait, now),
+    resumeStepAttempt: (id) => store.resumeStepAttempt(id),
     completeStepAttempt: (input) => store.completeStepAttempt(input),
     transitionRun: (input) => store.transitionRun(input),
     listSuspendedWaits: (kind, opts) => store.listSuspendedWaits(kind, opts),
@@ -1571,8 +1534,15 @@ function delegateWorkflowStore(
     resolveGate: (gateId, resolution) => store.resolveGate(gateId, resolution),
     expireGate: (gateId) => store.expireGate(gateId),
     cancelRunGates: (id) => store.cancelRunGates(id),
+    cancelGate: (gateId) => store.cancelGate(gateId),
     ...overrides,
   };
+}
+
+/** Whether the run is waiting for its agent runner to accept a step, not for an outside signal. */
+async function isParkedOnRunner(store: WorkflowStore, runId: string): Promise<boolean> {
+  const parked = await store.listSuspendedWaits("pending");
+  return parked.some((entry) => entry.runId === runId);
 }
 
 function createSingleRunWaitStore(

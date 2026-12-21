@@ -321,7 +321,7 @@ describe("dynamic provider runtime", () => {
       executionId: "execution-1",
     });
     const authority = await github.integration!.githubAuthority!.mint({
-      projectId: "project",
+      organizationId: "organization",
       connectionSlug: "github",
       repositories: ["acme/repository"],
       permissions: { contents: "write" },
@@ -344,7 +344,7 @@ describe("dynamic provider runtime", () => {
     await assert.rejects(
       async () =>
         github.integration!.githubAuthority!.mint({
-          projectId: "project",
+          organizationId: "organization",
           connectionSlug: "github",
           repositories: ["acme/repository"],
           permissions: { contents: "read" },
@@ -410,7 +410,7 @@ describe("dynamic provider runtime", () => {
       executionId: "execution-1",
     });
     const authority = await stable.integration!.githubAuthority!.mint({
-      projectId: "project",
+      organizationId: "organization",
       connectionSlug: "github",
       repositories: ["acme/repository"],
       permissions: { contents: "write" },
