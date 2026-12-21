@@ -21,7 +21,8 @@ const ORGANIZATION_ID = "organization-1";
 /** A memory database in which every project belongs to one organization. */
 function databaseWithProject() {
   return Object.assign(createMemoryDatabase(), {
-    findProjectById: async () => ({ organizationId: ORGANIZATION_ID }),
+    findProjectById: async (projectId: string) =>
+      projectId === "project-1" ? { organizationId: ORGANIZATION_ID } : undefined,
   });
 }
 

@@ -1,15 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, it } from "vitest";
+import { describe, it } from "vitest";
 import { createDaemonModule, type DaemonConnection } from "../daemons/index.js";
-import { createDatabase } from "../db/pg.js";
-import { embeddedDatabaseRuntime } from "../db/runtime/index.js";
+import type { Database } from "../db/types.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
-import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
-import { EntitlementsService } from "../entitlements/service.js";
 import { createExecutionAuthority } from "../execution-authority/index.js";
 import {
   createGitHubWorkflowIntegration,
@@ -17,15 +11,7 @@ import {
 } from "../integrations/github/index.js";
 import type { GitHubAuthorityRegistration } from "../providers/registration.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
-import { OrganizationTriggerStore } from "../triggers/store.js";
-
-const tempDirs: string[] = [];
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    await rm(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
+import { connectGitHub, createWorkflowV2Fixture } from "../test-utils/workflow-v2-fixture.js";
 
 const AUTH_YAML = `version: 2
 name: auth-v2
@@ -56,68 +42,10 @@ states:
 `;
 
 async function createFixture() {
-  const dir = await mkdtemp(join(tmpdir(), "paseo-hub-wf-v2-auth-"));
-  tempDirs.push(dir);
-  const { runtime, locks } = await embeddedDatabaseRuntime(dir);
-  await runtime.migrate();
-  const database = createDatabase(runtime, locks);
-  const entitlements = new EntitlementsService(database, { seats: async () => 0 });
-
-  const organizationId = `org_${randomUUID()}`;
-  const userId = `user_${randomUUID()}`;
-  const daemonId = randomUUID();
-  const machineId = randomUUID();
-
-  await runtime.query(`insert into organization (id, name, slug) values ($1, 'Acme', $2)`, [
-    organizationId,
-    `acme-${randomUUID().slice(0, 8)}`,
-  ]);
-  await runtime.query(
-    `insert into "user" (id, name, email, email_verified) values ($1, 'Alice', $2, true)`,
-    [userId, `${userId}@example.test`],
-  );
-  await runtime.query(
-    `insert into machines (id, org_id, source, status) values ($1, $2, $3, 'alive')`,
-    [machineId, organizationId, JSON.stringify({ kind: "daemon", daemonId })],
-  );
-  await runtime.query(
-    `insert into daemons
-       (id, idempotency_key, enrollment_verifier, slug, machine_id, organization_id,
-        server_id, credential_verifier, scopes, status, presence)
-     values ($1, $2, $3, 'devbox', $4, $5, 'srv-1', 'cred-1', '["hub.execute"]', 'active', 'connected')`,
-    [daemonId, `enroll-${daemonId}`, `ver-${daemonId}`, machineId, organizationId],
-  );
-  await runtime.query(
-    `insert into github_connections
-       (id, organization_id, installation_id, provider_application_id, slug, account_id, account_login, account_type, status)
-     values ($1, $2, 777, 'app-1', 'getpaseo', 'acc-1', 'getpaseo', 'Organization', 'active')`,
-    [randomUUID(), organizationId],
-  );
-  await database.stampOrganizationEntitlements({
-    organizationId,
-    granted: UNLIMITED_TEMPLATE,
-    planId: null,
-    planVersion: "test",
-    source: "provisioning",
-    actor: null,
-    reason: "test",
-  });
-
-  const triggerStore = new OrganizationTriggerStore(database, organizationId, {
-    validateAgentConfiguration: async () => ({ valid: true as const }),
-  });
-  const { trigger } = await triggerStore.save({ yaml: AUTH_YAML, userId });
-
-  return {
-    runtime,
-    database,
-    entitlements,
-    organizationId,
-    daemonId,
-    projectId: trigger.runtimeProjectId,
-    triggerStore,
-    close: () => database.close(),
-  };
+  const fixture = await createWorkflowV2Fixture();
+  await connectGitHub(fixture);
+  const { trigger } = await fixture.triggerStore.save({ yaml: AUTH_YAML, userId: fixture.userId });
+  return { ...fixture, projectId: trigger.runtimeProjectId };
 }
 
 type Fixture = Awaited<ReturnType<typeof createFixture>>;
@@ -457,6 +385,43 @@ describe("v2 workflow step auth.github", () => {
       assert.equal(await runStatus(fx, runId), "failed");
       assert.deepEqual(world.world.revokedTokens, world.world.mintedTokens);
       assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 0);
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("revokes the token of a step Hub stopped before launching", async () => {
+    const fx = await createFixture();
+    const world = createWorld();
+    try {
+      // The first Hub stops for good after recording the lease and before creating the execution.
+      let stopped = (): void => {};
+      const reached = new Promise<void>((resolve) => {
+        stopped = resolve;
+      });
+      const dying = new Proxy<Database>(fx.database, {
+        get: (database, property): unknown =>
+          property === "createWorkflowStepExecution"
+            ? () => {
+                stopped();
+                return new Promise(() => {});
+              }
+            : Reflect.get(database, property),
+      });
+      const first = await startHub({ ...fx, database: dying }, world);
+      void first.run(8);
+      await reached;
+      assert.equal(world.world.mintedTokens.length, 1);
+
+      world.world.now = new Date(world.world.now.getTime() + 10 * 60_000);
+      const second = await startHub(fx, world);
+      await second.reconnectDaemon();
+      await second.stop();
+
+      assert.equal(world.world.mintedTokens.length, 2);
+      assert.deepEqual(world.world.revokedTokens, [world.world.mintedTokens[0]]);
+      assert.equal(world.world.createdAgents[0]?.env["GH_TOKEN"], world.world.mintedTokens[1]);
+      assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 1);
     } finally {
       await fx.close();
     }

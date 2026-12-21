@@ -57,19 +57,11 @@ export interface CompiledWorkflowV2EventBinding {
   readonly filters?: Readonly<Record<string, unknown>>;
 }
 
-export interface CompiledWorkflowV2IntegrationStepBinding {
-  readonly stateId: string;
-  readonly integration: string;
-  readonly step: string;
-  readonly connection?: string;
-  readonly connectionPath: readonly (string | number)[];
-}
-
-/** A connection that a step's `auth` grant needs the organization to have. */
-export interface CompiledWorkflowV2AuthGrant {
-  readonly integration: string;
+/** A GitHub connection a step or its `auth` grant needs the organization to have. */
+export interface CompiledWorkflowV2ConnectionRequirement {
   readonly connection: string;
-  readonly connectionPath: readonly (string | number)[];
+  /** Where the document names it, for reporting one that does not exist. */
+  readonly path: readonly (string | number)[];
 }
 
 export interface CompiledWorkflowV2Document {
@@ -79,8 +71,7 @@ export interface CompiledWorkflowV2Document {
   readonly environments: readonly CompiledEnvironment[];
   readonly agentTargets: readonly CompiledWorkflowV2AgentTarget[];
   readonly eventBindings: readonly CompiledWorkflowV2EventBinding[];
-  readonly integrationSteps: readonly CompiledWorkflowV2IntegrationStepBinding[];
-  readonly authGrants: readonly CompiledWorkflowV2AuthGrant[];
+  readonly githubConnections: readonly CompiledWorkflowV2ConnectionRequirement[];
   readonly authoredHash: string;
 }
 
@@ -120,12 +111,14 @@ export function compileWorkflowV2Document(
     issues.push({ path: ["on"], message: "at least one event is required" });
   }
   collectV2EventBindingIssues(workflowIr.on, issues);
-  const integrationSteps = collectV2IntegrationStepBindingsAndIssues(
-    workflowIr,
-    issues,
-    options.enabledIntegrations ?? DEFAULT_ENABLED_INTEGRATIONS,
-  );
-  const authGrants = collectV2AuthGrantsAndIssues(workflowIr, issues);
+  const githubConnections = [
+    ...collectV2IntegrationStepConnectionsAndIssues(
+      workflowIr,
+      issues,
+      options.enabledIntegrations ?? DEFAULT_ENABLED_INTEGRATIONS,
+    ),
+    ...collectV2AuthConnectionsAndIssues(workflowIr, issues),
+  ];
   if (issues.length > 0) {
     throw new TriggerDocumentError(issues);
   }
@@ -149,8 +142,7 @@ export function compileWorkflowV2Document(
     environments,
     agentTargets,
     eventBindings,
-    integrationSteps,
-    authGrants,
+    githubConnections,
     authoredHash: createHash("sha256").update(yaml).digest("hex"),
   };
 }
@@ -417,29 +409,29 @@ function parseErrorPath(path: string): readonly (string | number)[] {
     .filter((segment) => segment.length > 0);
 }
 
-function collectV2IntegrationStepBindingsAndIssues(
+function collectV2IntegrationStepConnectionsAndIssues(
   workflowIr: WorkflowIR,
   issues: TriggerDocumentIssue[],
   enabledIntegrations: ReadonlySet<string>,
-): CompiledWorkflowV2IntegrationStepBinding[] {
-  const bindings: CompiledWorkflowV2IntegrationStepBinding[] = [];
+): CompiledWorkflowV2ConnectionRequirement[] {
+  const connections: CompiledWorkflowV2ConnectionRequirement[] = [];
 
   for (const [stateId, step] of Object.entries(workflowIr.states)) {
     if (step.kind !== "integration") continue;
-    const binding = validateV2IntegrationStep(stateId, step, issues, enabledIntegrations);
-    if (binding !== undefined) {
-      bindings.push(binding);
+    const required = validateV2IntegrationStep(stateId, step, issues, enabledIntegrations);
+    if (required !== undefined) {
+      connections.push(required);
     }
   }
 
-  return bindings;
+  return connections;
 }
 
-function collectV2AuthGrantsAndIssues(
+function collectV2AuthConnectionsAndIssues(
   workflowIr: WorkflowIR,
   issues: TriggerDocumentIssue[],
-): CompiledWorkflowV2AuthGrant[] {
-  const grants: CompiledWorkflowV2AuthGrant[] = [];
+): CompiledWorkflowV2ConnectionRequirement[] {
+  const connections: CompiledWorkflowV2ConnectionRequirement[] = [];
   for (const [stateId, step] of Object.entries(workflowIr.states)) {
     if (step.kind !== "agent" && step.kind !== "integration") continue;
     for (const [integration, grant] of Object.entries(step.auth ?? {})) {
@@ -458,14 +450,10 @@ function collectV2AuthGrantsAndIssues(
         }
         continue;
       }
-      grants.push({
-        integration,
-        connection: parsed.data.connection,
-        connectionPath: [...path, "connection"],
-      });
+      connections.push({ connection: parsed.data.connection, path: [...path, "connection"] });
     }
   }
-  return grants;
+  return connections;
 }
 
 function validateV2IntegrationStep(
@@ -473,7 +461,7 @@ function validateV2IntegrationStep(
   step: IntegrationStepIR,
   issues: TriggerDocumentIssue[],
   enabledIntegrations: ReadonlySet<string>,
-): CompiledWorkflowV2IntegrationStepBinding | undefined {
+): CompiledWorkflowV2ConnectionRequirement | undefined {
   if (
     step.integration === MOCK_WORKFLOW_INTEGRATION_ID &&
     enabledIntegrations.has(MOCK_WORKFLOW_INTEGRATION_ID)
@@ -482,15 +470,7 @@ function validateV2IntegrationStep(
     for (const issue of mockIssues) {
       issues.push({ path: issue.path, message: issue.message });
     }
-    if (mockIssues.length > 0) {
-      return undefined;
-    }
-    return {
-      stateId,
-      integration: step.integration,
-      step: step.step,
-      connectionPath: ["states", stateId, "input"],
-    };
+    return undefined;
   }
 
   if (step.integration !== GITHUB_WORKFLOW_INTEGRATION_ID) {
@@ -508,16 +488,11 @@ function validateV2IntegrationStep(
   for (const issue of validated.issues) {
     issues.push({ path: issue.path, message: issue.message });
   }
-  if (validated.connection === undefined) {
+  if (validated.connection?.connection === undefined) {
     return undefined;
   }
   return {
-    stateId,
-    integration: step.integration,
-    step: step.step,
-    ...(validated.connection.connection === undefined
-      ? {}
-      : { connection: validated.connection.connection }),
-    connectionPath: validated.connection.connectionPath,
+    connection: validated.connection.connection,
+    path: validated.connection.connectionPath,
   };
 }

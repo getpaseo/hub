@@ -2,8 +2,7 @@ import { parseTriggerDocument } from "../triggers/configuration/index.js";
 import {
   isWorkflowV2Yaml,
   type CompiledWorkflowV2EventBinding,
-  type CompiledWorkflowV2IntegrationStepBinding,
-  type CompiledWorkflowV2AuthGrant,
+  type CompiledWorkflowV2ConnectionRequirement,
 } from "../workflows/v2-compile.js";
 import { dump, load } from "js-yaml";
 import { z } from "zod";
@@ -642,8 +641,7 @@ export async function resolveWorkflowV2ConfigurationForOrganization(
   input: {
     readonly environments: readonly CompiledHubConfig["environments"][number][];
     readonly events: readonly CompiledWorkflowV2EventBinding[];
-    readonly integrationSteps?: readonly CompiledWorkflowV2IntegrationStepBinding[];
-    readonly authGrants?: readonly CompiledWorkflowV2AuthGrant[];
+    readonly githubConnections?: readonly CompiledWorkflowV2ConnectionRequirement[];
   },
 ): Promise<
   | {
@@ -688,15 +686,12 @@ export async function resolveWorkflowV2ConfigurationForOrganization(
     issues.push(...result.issues);
   }
 
-  for (const use of [...(input.integrationSteps ?? []), ...(input.authGrants ?? [])]) {
-    if (use.integration === "github" && use.connection !== undefined) {
-      const matched = usage.github.some((candidate) => candidate.slug === use.connection);
-      if (!matched) {
-        issues.push({
-          path: use.connectionPath,
-          message: `"${use.connection}" does not match any GitHub connection (${formatConnectionCandidates("github", usage.github)})`,
-        });
-      }
+  for (const { connection, path } of input.githubConnections ?? []) {
+    if (!usage.github.some((candidate) => candidate.slug === connection)) {
+      issues.push({
+        path,
+        message: `"${connection}" does not match any GitHub connection (${formatConnectionCandidates("github", usage.github)})`,
+      });
     }
   }
 

@@ -202,14 +202,12 @@ export class DaemonDispatchLifecycle {
     secrets?: Readonly<Record<string, string>>,
   ): Promise<{ execution: AgentExecutionRecord }> {
     const executionId = durableExecutionId(intent);
-    if (secrets !== undefined) this.pendingSecretsByExecution.set(executionId, secrets);
     let prepared: PreparedDaemonDispatch | undefined;
     try {
       prepared = await this.prepareDispatch(intent, executionId);
     } catch (error) {
       if (!isDurablePrelaunchFailure(error)) throw error;
       const failure = await this.claimFailedDurableDispatch(intent, executionId, error.reason);
-      this.pendingSecretsByExecution.delete(executionId);
       this.notifyPrelaunchFailure(failure, this.notifyDispatchAccepted(intent));
       return { execution: failure.execution };
     }
@@ -220,12 +218,27 @@ export class DaemonDispatchLifecycle {
       }
       const resumable = await this.prepareClaimedDurableDispatch(execution);
       if (resumable !== undefined) {
-        this.startDurableDispatch(resumable, this.notifyDispatchAccepted(intent, true));
+        this.startHandoffDispatch(resumable, intent, secrets);
       }
       return { execution };
     }
-    this.startDurableDispatch(prepared, this.notifyDispatchAccepted(intent, true));
+    this.startHandoffDispatch(prepared, intent, secrets);
     return { execution: prepared.execution };
+  }
+
+  /**
+   * Secrets are held in memory from here, once there is a dispatch to use them, until the agent is
+   * created or the execution ends.
+   */
+  private startHandoffDispatch(
+    prepared: PreparedDaemonDispatch,
+    intent: LaunchMachineIntent,
+    secrets: Readonly<Record<string, string>> | undefined,
+  ): void {
+    if (secrets !== undefined) {
+      this.pendingSecretsByExecution.set(prepared.execution.id, secrets);
+    }
+    this.startDurableDispatch(prepared, this.notifyDispatchAccepted(intent, true));
   }
 
   async notifyWorkflowRunAccepted(

@@ -1,5 +1,6 @@
 import {
   createWorkflowEngine,
+  type ActiveAuthLease,
   type IntegrationConnectionRecord,
   type IntegrationConnections,
   type JsonValue as WorkflowJsonValue,
@@ -380,41 +381,48 @@ export class WorkflowV2Engine {
       return false;
     }
     if (accepted.action === "replaced") {
-      await this.releaseSupersededRun(database, workflowIr, scopedStore, accepted.cancelledRun);
+      await this.releaseSupersededRun(database, scopedStore, accepted.cancelledRun);
     }
     await database.wakeWorkflowRun(accepted.run.id, now);
     return false;
   }
 
-  /**
-   * The engine releases a superseded run's execution, credentials and gates while accepting its
-   * replacement. Hub accepts runs without advancing them, so it hands the engine that acceptance.
-   */
+  /** Hub accepts runs without advancing them, so it releases what a superseded run still holds. */
   private async releaseSupersededRun(
     database: Database,
-    workflowIr: WorkflowIR,
     scopedStore: HubWorkflowStoreContract,
     cancelledRun: WorkflowRunSnapshot,
   ): Promise<void> {
     const scope = await database.findTriggerRunById(cancelledRun.id);
     if (scope?.outcome !== "accepted") return;
-    const replayStore = delegateWorkflowStore(scopedStore, {
-      // Naming the cancelled run as the replacement leaves the engine nothing to advance.
-      acceptRun: async () => ({ action: "replaced", run: cancelledRun, cancelledRun }),
-    });
-    const scopedEngine = this.createScopedEngine(
-      database,
-      replayStore,
-      [workflowIr],
-      this.createAgentRunner(database, new Map(), scope),
-      scope.organizationId,
-    );
-    await scopedEngine.start({
-      workflowId: workflowIr.id,
-      inputs: cancelledRun.inputs,
-      // Given, so the engine does not evaluate the new revision's key against the old run.
-      ...(cancelledRun.subjectKey === undefined ? {} : { subjectKey: cancelledRun.subjectKey }),
-    });
+    const runner = this.createAgentRunner(database, new Map(), scope);
+    for (const attempt of cancelledRun.attempts) {
+      if (attempt.status === "running") {
+        await runner.cancel(attempt.executionId, "superseded_by_new_run");
+      }
+      if (attempt.activeLeases.length > 0) {
+        await this.revokeStepLeases(cancelledRun.id, attempt.activeLeases);
+        await scopedStore.setAttemptLeases(attempt.id, []);
+      }
+    }
+    await scopedStore.cancelRunGates(cancelledRun.id);
+  }
+
+  /**
+   * Revokes the credentials of an attempt Hub ends itself. A failed revocation is retried from its
+   * durable lease, so the attempt can be discarded either way.
+   */
+  private async revokeStepLeases(
+    triggerRunId: string,
+    leases: readonly ActiveAuthLease[],
+  ): Promise<void> {
+    for (const { leaseId } of leases) {
+      try {
+        await this.options.executionAuthority?.revokeLease(leaseId);
+      } catch (error) {
+        this.report(error, "workflow_v2.step_auth.revoke", { triggerRunId });
+      }
+    }
   }
 
   private async runCycle(database: Database): Promise<void> {
@@ -741,6 +749,7 @@ export class WorkflowV2Engine {
       if (step.status !== "running") continue;
       if (step.agentExecutionId === null) {
         // Recover an unstarted step attempt left behind by a worker crash before execution creation.
+        await this.revokeStepLeases(run.id, step.activeLeases);
         const incrementLoop = workflowIr.states[step.stepId] !== undefined;
         await scopedStore.revertUnstartedAttempt(
           run.id,
@@ -1541,8 +1550,12 @@ function delegateWorkflowStore(
 
 /** Whether the run is waiting for its agent runner to accept a step, not for an outside signal. */
 async function isParkedOnRunner(store: WorkflowStore, runId: string): Promise<boolean> {
-  const parked = await store.listSuspendedWaits("pending");
-  return parked.some((entry) => entry.runId === runId);
+  const run = await store.loadRun(runId);
+  return (
+    run?.attempts.some(
+      (attempt) => attempt.status === "waiting" && attempt.wait?.kind === "pending",
+    ) ?? false
+  );
 }
 
 function createSingleRunWaitStore(
