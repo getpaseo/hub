@@ -53,12 +53,6 @@ const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_WORKER_INTERVAL_MS = 250;
 const INTERNAL_WAIT_TIMEOUT_EVENT = "__paseo_internal_wait_timeout__";
 
-/** A project configuration revision's runs: one workflow, so one `max_runtime`. */
-type RunScope = Required<
-  Pick<HubWorkflowStoreScope, "organizationId" | "projectId" | "configurationRevisionId">
-> &
-  Pick<HubWorkflowStoreScope, "maxRuntimeMs">;
-
 /** Dispatch errors collected while the engine runs, by run id. */
 type DispatchErrors = Map<string, unknown>;
 
@@ -200,7 +194,7 @@ export class WorkflowV2Engine {
       scopedStore,
       workflowIr,
       normalized,
-      {},
+      resolveInputsWithDefaults(workflowIr, {}),
       event.providerEventReceiptId,
     );
     return { providerEventReceiptId: event.providerEventReceiptId };
@@ -372,10 +366,9 @@ export class WorkflowV2Engine {
     scopedStore: HubWorkflowStoreContract,
     workflowIr: WorkflowIR,
     event: NormalizedIntegrationEvent,
-    providedInputs: Readonly<Record<string, WorkflowJsonValue>>,
+    inputs: Readonly<Record<string, WorkflowJsonValue>>,
     providerEventReceiptId: string,
   ): Promise<boolean> {
-    const inputs = resolveInputsWithDefaults(workflowIr, providedInputs);
     const subjectData = event.subject?.data ?? {};
     const subjectKey = resolveSubjectKey(workflowIr, event, inputs, subjectData);
     const now = this.now();
@@ -533,7 +526,6 @@ export class WorkflowV2Engine {
     if (workflowIr === null) return;
 
     const scopedStore = database.workflowStore({
-      ...workflowStoreScopeFor(workflowIr),
       organizationId: run.organizationId,
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
@@ -604,7 +596,6 @@ export class WorkflowV2Engine {
     }
 
     const scopedStore = database.workflowStore({
-      ...workflowStoreScopeFor(workflowIr),
       organizationId: run.organizationId,
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
@@ -1056,7 +1047,6 @@ export class WorkflowV2Engine {
     }
 
     const scopedStore = database.workflowStore({
-      ...workflowStoreScopeFor(revision.workflowIr),
       organizationId: run.organizationId,
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
@@ -1132,7 +1122,7 @@ export class WorkflowV2Engine {
     Map<
       string,
       {
-        scope: RunScope;
+        scope: { organizationId: string; projectId: string; configurationRevisionId: string };
         workflows: Map<string, WorkflowIR>;
       }
     >
@@ -1140,7 +1130,7 @@ export class WorkflowV2Engine {
     const groups = new Map<
       string,
       {
-        scope: RunScope;
+        scope: { organizationId: string; projectId: string; configurationRevisionId: string };
         workflows: Map<string, WorkflowIR>;
       }
     >();
@@ -1157,7 +1147,6 @@ export class WorkflowV2Engine {
       if (group === undefined) {
         group = {
           scope: {
-            ...workflowStoreScopeFor(revision.workflowIr),
             organizationId: run.organizationId,
             projectId: run.projectId,
             configurationRevisionId: run.configurationRevisionId,
@@ -1302,7 +1291,7 @@ export class WorkflowV2Engine {
   }
 }
 
-/** The store scope fields that follow from a workflow: its `max_runtime` bounds each run. */
+/** The store scope fields that follow from a workflow: its `max_runtime` bounds each run it accepts. */
 function workflowStoreScopeFor(workflow: WorkflowIR): Pick<HubWorkflowStoreScope, "maxRuntimeMs"> {
   return workflow.maxRuntimeMs === undefined ? {} : { maxRuntimeMs: workflow.maxRuntimeMs };
 }
@@ -1318,7 +1307,10 @@ type ManualInvocation =
  */
 function resolveManualInvocation(workflow: WorkflowIR, input: unknown): ManualInvocation {
   if (isRecord(input)) {
-    return { status: "accepted", inputs: toWorkflowJsonObject(input) };
+    return {
+      status: "accepted",
+      inputs: resolveInputsWithDefaults(workflow, toWorkflowJsonObject(input)),
+    };
   }
   const parsed = parseInvocation(typeof input === "string" ? input : "", workflow.inputs ?? {});
   if (parsed.status === "rejected") return parsed;

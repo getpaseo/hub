@@ -39,8 +39,8 @@ import { inputContext } from "./step-context.js";
 const DEFAULT_RUN_DEADLINE_MS = 24 * 60 * 60_000;
 
 /** When a run started at `now` must finish: its workflow's `max_runtime`, else 24 hours. */
-export function runDeadlineAt(scope: HubWorkflowStoreScope, now: Date): Date {
-  return new Date(now.getTime() + (scope.maxRuntimeMs ?? DEFAULT_RUN_DEADLINE_MS));
+export function runDeadlineAt(maxRuntimeMs: number | undefined, now: Date): Date {
+  return new Date(now.getTime() + (maxRuntimeMs ?? DEFAULT_RUN_DEADLINE_MS));
 }
 const VALID_RECEIPT_PROVIDERS = new Set([
   "github",
@@ -58,7 +58,7 @@ export interface HubWorkflowStoreScope {
   readonly configurationRevisionId?: string;
   readonly defaultReceiptId?: string;
   readonly outputScopeId?: string;
-  /** The scope's workflow's `max_runtime`; without one a run gets the 24 hour default. */
+  /** The `max_runtime` of the workflow whose runs this store accepts; recorded on each run. */
   readonly maxRuntimeMs?: number;
   readonly triggerContext?: unknown;
   readonly outputContext?: unknown;
@@ -172,6 +172,8 @@ interface WorkflowOutputRow extends QueryRow {
 
 interface StoredStateData {
   workflowId?: string;
+  /** The workflow's `max_runtime` when the run was accepted, so promotion can bound it too. */
+  maxRuntimeMs?: number;
   subjectData?: JsonObject;
   event?: SerializedNormalizedEvent;
   pausedFromStatus?: "running" | "waiting";
@@ -376,7 +378,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       if (queued === undefined) return undefined;
 
       const nextData = updateStateData(queued.state_data, { updatedAt: now.toISOString() });
-      const nextDeadlineAt = runDeadlineAt(this.scope, now);
+      const nextDeadlineAt = runDeadlineAt(readStateData(queued.state_data).maxRuntimeMs, now);
       const updated = await tx.query<TriggerRunRow>(
         `update trigger_runs
          set status = 'running', state_data = $2, deadline_at = $3
@@ -1209,8 +1211,8 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     },
     status: "running" | "queued",
   ): Promise<{ row: TriggerRunRow; inserted: boolean }> {
-    const deadlineAt = runDeadlineAt(this.scope, input.now);
-    const stateData = buildInitialStateData(input);
+    const deadlineAt = runDeadlineAt(this.scope.maxRuntimeMs, input.now);
+    const stateData = buildInitialStateData(input, this.scope.maxRuntimeMs);
     const triggerContext = this.scope.triggerContext ?? input.event?.payload ?? {};
     const outputContext = this.scope.outputContext ?? {};
     const conversation = this.scope.conversation ?? null;
@@ -1308,9 +1310,13 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
   }
 }
 
-function buildInitialStateData(input: AcceptWorkflowRunInput): StoredStateData {
+function buildInitialStateData(
+  input: AcceptWorkflowRunInput,
+  maxRuntimeMs: number | undefined,
+): StoredStateData {
   return {
     workflowId: input.workflowId,
+    ...(maxRuntimeMs === undefined ? {} : { maxRuntimeMs }),
     subjectData: input.subjectData,
     ...(input.event === undefined ? {} : { event: serializeEvent(input.event) }),
     updatedAt: input.now.toISOString(),

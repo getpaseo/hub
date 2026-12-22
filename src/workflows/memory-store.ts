@@ -55,6 +55,7 @@ export interface MemoryWorkflowStoreBacking {
 
 interface StoredStateData {
   workflowId?: string;
+  maxRuntimeMs?: number;
   subjectData?: JsonObject;
   event?: ReturnType<typeof serializeEvent>;
   pausedFromStatus?: "running" | "waiting";
@@ -254,7 +255,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     const updated: AcceptedTriggerRunRecord = {
       ...next,
       status: "running",
-      deadlineAt: runDeadlineAt(this.scope, now),
+      deadlineAt: runDeadlineAt(state.maxRuntimeMs, now),
       stateData: toHubJsonRecord(state),
     };
     this.backing.triggerRuns.set(next.id, updated);
@@ -763,6 +764,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
   ): AcceptedTriggerRunRecord {
     const stateData: StoredStateData = {
       workflowId: input.workflowId,
+      ...(this.scope.maxRuntimeMs === undefined ? {} : { maxRuntimeMs: this.scope.maxRuntimeMs }),
       subjectData: structuredClone(input.subjectData),
       ...(input.event === undefined ? {} : { event: serializeEvent(input.event) }),
       updatedAt: now.toISOString(),
@@ -784,7 +786,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       values: {},
       triggerContext: this.scope.triggerContext ?? input.event?.payload ?? {},
       outputContext: this.scope.outputContext ?? {},
-      deadlineAt: runDeadlineAt(this.scope, now),
+      deadlineAt: runDeadlineAt(this.scope.maxRuntimeMs, now),
       deadlineKind: null,
       failureReason: null,
       reactionState: null,

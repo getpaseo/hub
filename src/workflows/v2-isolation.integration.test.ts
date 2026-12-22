@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { describe, it } from "vitest";
+import { describe, it, onTestFinished } from "vitest";
 import { activityQuery } from "../activity/query-contract.js";
 import { parseProjectConfiguration, ProjectConfigurationStore } from "../configuration/store.js";
 import { createDaemonModule, type DaemonConnection } from "../daemons/index.js";
@@ -1768,6 +1768,7 @@ states:
 
     async function dispatchManualRun(input: unknown) {
       const fx = await createPGliteFixture();
+      onTestFinished(() => fx.close());
       const { trigger } = await fx.triggerStore.save({
         yaml: MANUAL_INPUTS_YAML,
         userId: fx.userId,
@@ -1782,8 +1783,9 @@ states:
         now: () => currentTime,
         dispatchLaunchMachineIntent: async (intent) => {
           launched.push(intent);
+          assert.ok(intent.workflowStepRunId !== undefined);
           const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-            intent.workflowStepRunId!,
+            intent.workflowStepRunId,
           );
           return { execution };
         },
@@ -1815,47 +1817,35 @@ states:
     }
 
     it("parses the CLI's invocation string into typed inputs, values, subject, and prompt", async () => {
-      const { fx, run, launched } = await dispatchManualRun("issue_number=14346");
-      try {
-        assert.ok(run.outcome === "accepted");
-        assert.deepEqual(run.inputs, { issue_number: 14346, dry_run: false });
-        assert.equal(run.subjectKey, "issue-14346");
-        assert.equal(
-          launched[0]?.prompt,
-          "#14346 (14346) issue-14346 dry_run=false text=issue_number=14346",
-        );
-        assert.equal(run.deadlineAt.getTime(), run.createdAt.getTime() + 60 * 60_000);
-      } finally {
-        await fx.close();
-      }
+      const { run, launched } = await dispatchManualRun("issue_number=14346");
+      assert.ok(run.outcome === "accepted");
+      assert.deepEqual(run.inputs, { issue_number: 14346, dry_run: false });
+      assert.equal(run.subjectKey, "issue-14346");
+      assert.equal(
+        launched[0]?.prompt,
+        "#14346 (14346) issue-14346 dry_run=false text=issue_number=14346",
+      );
+      assert.equal(run.deadlineAt.getTime(), run.createdAt.getTime() + 60 * 60_000);
     });
 
     it("reads flags and the free text that follows them", async () => {
-      const { fx, run, launched } = await dispatchManualRun(
+      const { run, launched } = await dispatchManualRun(
         "issue_number=7 dry_run=true look at the logs",
       );
-      try {
-        assert.ok(run.outcome === "accepted");
-        assert.deepEqual(run.inputs, { issue_number: 7, dry_run: true });
-        assert.equal(
-          launched[0]?.prompt,
-          "#7 (7) issue-7 dry_run=true text=issue_number=7 dry_run=true look at the logs",
-        );
-      } finally {
-        await fx.close();
-      }
+      assert.ok(run.outcome === "accepted");
+      assert.deepEqual(run.inputs, { issue_number: 7, dry_run: true });
+      assert.equal(
+        launched[0]?.prompt,
+        "#7 (7) issue-7 dry_run=true text=issue_number=7 dry_run=true look at the logs",
+      );
     });
 
     it("keeps accepting an input object from direct API callers", async () => {
-      const { fx, run, launched } = await dispatchManualRun({ issue_number: 9 });
-      try {
-        assert.ok(run.outcome === "accepted");
-        assert.deepEqual(run.inputs, { issue_number: 9, dry_run: false });
-        assert.equal(run.subjectKey, "issue-9");
-        assert.equal(launched.length, 1);
-      } finally {
-        await fx.close();
-      }
+      const { run, launched } = await dispatchManualRun({ issue_number: 9 });
+      assert.ok(run.outcome === "accepted");
+      assert.deepEqual(run.inputs, { issue_number: 9, dry_run: false });
+      assert.equal(run.subjectKey, "issue-9");
+      assert.equal(launched.length, 1);
     });
 
     it.each([
@@ -1863,33 +1853,22 @@ states:
       ["a missing required input", "dry_run=true", "missing_required"],
       ["no input at all", undefined, "missing_required"],
     ])("rejects %s and starts nothing", async (_label, input, code) => {
-      const { fx, run, launched } = await dispatchManualRun(input);
-      try {
-        assert.ok(run.outcome === "rejected");
-        assert.equal(run.rejection.code, code);
-        assert.equal(run.configuredTriggerName, "manual-inputs-v2");
-        assert.equal(launched.length, 0);
-      } finally {
-        await fx.close();
-      }
+      const { run, launched } = await dispatchManualRun(input);
+      assert.ok(run.outcome === "rejected");
+      assert.equal(run.rejection.code, code);
+      assert.equal(run.configuredTriggerName, "manual-inputs-v2");
+      assert.equal(launched.length, 0);
     });
 
     it("cancels a v2 run at its max_runtime instead of the 24h default", async () => {
       const { fx, run, launched, v2Engine, advanceByMs } =
         await dispatchManualRun("issue_number=5");
-      try {
-        assert.equal(launched.length, 1);
-        advanceByMs(61 * 60_000);
-        await v2Engine.processAvailable();
-        const after = await fx.database.findTriggerRunById(run.id);
-        assert.equal(after?.status, "cancelled");
-        assert.equal(
-          after?.outcome === "accepted" ? after.failureReason : null,
-          "whole_run_timeout",
-        );
-      } finally {
-        await fx.close();
-      }
+      assert.equal(launched.length, 1);
+      advanceByMs(61 * 60_000);
+      await v2Engine.processAvailable();
+      const after = await fx.database.findTriggerRunById(run.id);
+      assert.equal(after?.status, "cancelled");
+      assert.equal(after?.outcome === "accepted" ? after.failureReason : null, "whole_run_timeout");
     });
   });
 });
