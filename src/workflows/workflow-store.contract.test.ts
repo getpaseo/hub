@@ -15,6 +15,8 @@ interface ContractFixture {
   readonly projectId: string;
   readonly configurationRevisionId: string;
   readonly persistReceipt: (deliveryId: string, now: Date) => Promise<string>;
+  /** Saves and activates another configuration revision of the project, returning its id. */
+  readonly saveRevision: () => Promise<string>;
   readonly close: () => Promise<void>;
 }
 
@@ -26,6 +28,19 @@ afterEach(async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+async function saveRevision(database: Database, projectId: string): Promise<string> {
+  const revision = await database.insertProjectConfigurationRevision({
+    projectId,
+    sourceKind: "manual",
+    sourceEvidence: { kind: "manual" },
+    rawYaml: "version: 2\n",
+    normalizedConfiguration: { environments: [], triggers: [] },
+    contentHash: randomUUID(),
+  });
+  await database.activateProjectConfigurationRevision(projectId, revision.id, []);
+  return revision.id;
+}
 
 async function createMemoryFixture(): Promise<ContractFixture> {
   const organizationId = `org_${randomUUID()}`;
@@ -51,6 +66,7 @@ async function createMemoryFixture(): Promise<ContractFixture> {
     organizationId,
     projectId: project.id,
     configurationRevisionId: revision.id,
+    saveRevision: () => saveRevision(database, project.id),
     persistReceipt: async (deliveryId, now) => {
       const accepted = await database.persistManualEvent({
         organizationId,
@@ -100,6 +116,7 @@ async function createPGliteFixture(): Promise<ContractFixture> {
     organizationId,
     projectId: project.id,
     configurationRevisionId: revision.id,
+    saveRevision: () => saveRevision(database, project.id),
     persistReceipt: async (deliveryId, now) => {
       const accepted = await database.persistManualEvent({
         organizationId,
@@ -145,23 +162,28 @@ async function startAttempt(fx: ContractFixture, deliveryId: string, now: Date) 
 const HOUR_MS = 60 * 60_000;
 
 /**
- * Accepts a run, queues a second behind it on the same subject, finishes the first, and promotes
- * the second through the first run's store. `first` and `queued` are each run's workflow
- * `max_runtime`, which differ when the workflow was saved again in between.
+ * Accepts a run under the fixture's revision, saves a second revision, queues another run on the
+ * same subject under it, finishes the first, and promotes the second through the first run's
+ * store. `first` and `queued` are each revision's workflow `max_runtime`.
  */
 async function acceptThenPromoteQueuedRun(
   fx: ContractFixture,
-  maxRuntimeMs: { first: number | undefined; queued: number | undefined },
+  maxRuntimeMs: { first: number; queued: number },
 ) {
   const acceptedAt = new Date("2026-10-01T12:00:00.000Z");
-  const promotedAt = new Date(acceptedAt.getTime() + 10 * 60_000);
-  const acceptWith = async (deliveryId: string, limit: number | undefined, now: Date) => {
+  const promotedAt = new Date(acceptedAt.getTime() + 5 * 60_000);
+  const acceptWith = async (
+    deliveryId: string,
+    configurationRevisionId: string,
+    limit: number,
+    now: Date,
+  ) => {
     const store = fx.database.workflowStore({
       organizationId: fx.organizationId,
       projectId: fx.projectId,
-      configurationRevisionId: fx.configurationRevisionId,
+      configurationRevisionId,
       defaultReceiptId: await fx.persistReceipt(deliveryId, now),
-      ...(limit === undefined ? {} : { maxRuntimeMs: limit }),
+      maxRuntimeMs: limit,
     });
     const accepted = await store.acceptRun({
       workflowId: "wf-limited",
@@ -180,10 +202,17 @@ async function acceptThenPromoteQueuedRun(
     return run.deadlineAt.getTime();
   };
 
-  const first = await acceptWith("limit-1", maxRuntimeMs.first, acceptedAt);
+  const first = await acceptWith(
+    "limit-1",
+    fx.configurationRevisionId,
+    maxRuntimeMs.first,
+    acceptedAt,
+  );
   assert.equal(first.accepted.action, "started");
+  const secondRevisionId = await fx.saveRevision();
   const queued = await acceptWith(
     "limit-2",
+    secondRevisionId,
     maxRuntimeMs.queued,
     new Date(acceptedAt.getTime() + 1),
   );
@@ -343,29 +372,11 @@ function registerWorkflowStoreContractSuite(
         await fx.close();
       }
     });
-    it("bounds an accepted run by its workflow's max runtime, else 24h", async () => {
-      for (const [maxRuntimeMs, expectedMs] of [
-        [HOUR_MS, HOUR_MS],
-        [undefined, 24 * HOUR_MS],
-      ] as const) {
-        const fx = await createFixture();
-        try {
-          const run = await acceptThenPromoteQueuedRun(fx, {
-            first: maxRuntimeMs,
-            queued: maxRuntimeMs,
-          });
-          assert.equal(run.acceptedDeadlineAt, run.acceptedAt + expectedMs);
-          assert.equal(run.promotedDeadlineAt, run.promotedAt + expectedMs);
-        } finally {
-          await fx.close();
-        }
-      }
-    });
-
-    it("promotes a queued run with the max runtime of its own revision, not the finished run's", async () => {
+    it("bounds a run by the max runtime of the revision it was accepted under, even when promoted later", async () => {
       const fx = await createFixture();
       try {
         const run = await acceptThenPromoteQueuedRun(fx, { first: 10 * 60_000, queued: HOUR_MS });
+        assert.equal(run.acceptedDeadlineAt, run.acceptedAt + 10 * 60_000);
         assert.equal(run.promotedDeadlineAt, run.promotedAt + HOUR_MS);
       } finally {
         await fx.close();

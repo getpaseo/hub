@@ -28,12 +28,9 @@ import {
   type WorkflowStepRunRecord,
   type WorkflowWakeupRecord,
 } from "../db/types.js";
-import {
-  runDeadlineAt,
-  type HubWorkflowStoreContract,
-  type HubWorkflowStoreScope,
-} from "./hub-store.js";
+import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
+import { recordRuntime, runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
 import { inputContext } from "./step-context.js";
 
 export interface MemoryWorkflowStoreBacking {
@@ -53,9 +50,8 @@ export interface MemoryWorkflowStoreBacking {
   readonly now?: () => Date;
 }
 
-interface StoredStateData {
+interface StoredStateData extends RecordedRuntime {
   workflowId?: string;
-  maxRuntimeMs?: number;
   subjectData?: JsonObject;
   event?: ReturnType<typeof serializeEvent>;
   pausedFromStatus?: "running" | "waiting";
@@ -255,7 +251,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     const updated: AcceptedTriggerRunRecord = {
       ...next,
       status: "running",
-      deadlineAt: runDeadlineAt(state.maxRuntimeMs, now),
+      deadlineAt: runDeadlineAt(state, now),
       stateData: toHubJsonRecord(state),
     };
     this.backing.triggerRuns.set(next.id, updated);
@@ -762,9 +758,10 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     status: "queued" | "running",
     now: Date,
   ): AcceptedTriggerRunRecord {
+    const runtime = recordRuntime(this.scope.maxRuntimeMs);
     const stateData: StoredStateData = {
       workflowId: input.workflowId,
-      ...(this.scope.maxRuntimeMs === undefined ? {} : { maxRuntimeMs: this.scope.maxRuntimeMs }),
+      ...runtime,
       subjectData: structuredClone(input.subjectData),
       ...(input.event === undefined ? {} : { event: serializeEvent(input.event) }),
       updatedAt: now.toISOString(),
@@ -786,7 +783,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       values: {},
       triggerContext: this.scope.triggerContext ?? input.event?.payload ?? {},
       outputContext: this.scope.outputContext ?? {},
-      deadlineAt: runDeadlineAt(this.scope.maxRuntimeMs, now),
+      deadlineAt: runDeadlineAt(runtime, now),
       deadlineKind: null,
       failureReason: null,
       reactionState: null,
