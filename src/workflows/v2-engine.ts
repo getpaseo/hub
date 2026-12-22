@@ -34,6 +34,7 @@ import { GITHUB_WORKFLOW_INTEGRATION_ID } from "../integrations/github/index.js"
 import type { HubIntegrationStepSpec, HubWorkflowIntegration } from "./integration-contract.js";
 import { logger as defaultLogger } from "../logger.js";
 import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
+import { parseInvocation, type InvocationParseResult } from "../triggers/invocation.js";
 import { classifyGitHubEvent } from "../triggers/github/classification.js";
 import { matchTriggers } from "../triggers/github/match.js";
 import type { TriggerDispatchOutcome } from "../triggers/index.js";
@@ -51,6 +52,12 @@ import { V2GitHubTriggerFilterSchema } from "./v2-compile.js";
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_WORKER_INTERVAL_MS = 250;
 const INTERNAL_WAIT_TIMEOUT_EVENT = "__paseo_internal_wait_timeout__";
+
+/** A project configuration revision's runs: one workflow, so one `max_runtime`. */
+type RunScope = Required<
+  Pick<HubWorkflowStoreScope, "organizationId" | "projectId" | "configurationRevisionId">
+> &
+  Pick<HubWorkflowStoreScope, "maxRuntimeMs">;
 
 /** Dispatch errors collected while the engine runs, by run id. */
 type DispatchErrors = Map<string, unknown>;
@@ -170,6 +177,7 @@ export class WorkflowV2Engine {
 
     const provider = event.source.split(".", 1)[0] ?? "manual";
     const scopedStore = database.workflowStore({
+      ...workflowStoreScopeFor(workflowIr),
       organizationId: event.organizationId,
       projectId: event.projectId,
       configurationRevisionId: event.configurationRevisionId,
@@ -314,25 +322,43 @@ export class WorkflowV2Engine {
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
-    const rawInputs = isRecord(payload["input"]) ? toWorkflowJsonObject(payload["input"]) : {};
+    const invocation = resolveManualInvocation(workflowIr, payload["input"]);
+    const triggerContext = {
+      provider: "manual" as const,
+      deliveryId: event.deliveryId,
+      event: payload,
+    };
+    if (invocation.status === "rejected") {
+      await database.createRejectedTriggerRun({
+        organizationId: event.organizationId,
+        projectId: event.projectId,
+        configurationRevisionId: event.configurationRevisionId,
+        providerEventReceiptId: event.providerEventReceiptId,
+        configuredTriggerName: workflowIr.id,
+        prompt: invocation.prompt,
+        inputs: invocation.inputs,
+        triggerContext,
+        outputContext: { provider: "manual" },
+        rejection: invocation.rejection,
+        createdAt: this.now(),
+      });
+      return { providerEventReceiptId: event.providerEventReceiptId };
+    }
     const scopedStore = database.workflowStore({
+      ...workflowStoreScopeFor(workflowIr),
       organizationId: event.organizationId,
       projectId: event.projectId,
       configurationRevisionId: event.configurationRevisionId,
       defaultReceiptId: event.providerEventReceiptId,
-      triggerContext: {
-        provider: "manual",
-        deliveryId: event.deliveryId,
-        event: payload,
-      },
+      triggerContext,
       outputContext: { provider: "manual" },
     });
     const ignored = await this.acceptAndEnqueueRun(
       database,
       scopedStore,
       workflowIr,
-      normalized,
-      rawInputs,
+      invocation.prompt === undefined ? normalized : { ...normalized, prompt: invocation.prompt },
+      invocation.inputs,
       event.providerEventReceiptId,
     );
     return {
@@ -507,6 +533,7 @@ export class WorkflowV2Engine {
     if (workflowIr === null) return;
 
     const scopedStore = database.workflowStore({
+      ...workflowStoreScopeFor(workflowIr),
       organizationId: run.organizationId,
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
@@ -577,6 +604,7 @@ export class WorkflowV2Engine {
     }
 
     const scopedStore = database.workflowStore({
+      ...workflowStoreScopeFor(workflowIr),
       organizationId: run.organizationId,
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
@@ -1028,6 +1056,7 @@ export class WorkflowV2Engine {
     }
 
     const scopedStore = database.workflowStore({
+      ...workflowStoreScopeFor(revision.workflowIr),
       organizationId: run.organizationId,
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
@@ -1103,7 +1132,7 @@ export class WorkflowV2Engine {
     Map<
       string,
       {
-        scope: { organizationId: string; projectId: string; configurationRevisionId: string };
+        scope: RunScope;
         workflows: Map<string, WorkflowIR>;
       }
     >
@@ -1111,7 +1140,7 @@ export class WorkflowV2Engine {
     const groups = new Map<
       string,
       {
-        scope: { organizationId: string; projectId: string; configurationRevisionId: string };
+        scope: RunScope;
         workflows: Map<string, WorkflowIR>;
       }
     >();
@@ -1128,6 +1157,7 @@ export class WorkflowV2Engine {
       if (group === undefined) {
         group = {
           scope: {
+            ...workflowStoreScopeFor(revision.workflowIr),
             organizationId: run.organizationId,
             projectId: run.projectId,
             configurationRevisionId: run.configurationRevisionId,
@@ -1270,6 +1300,29 @@ export class WorkflowV2Engine {
   private report(error: unknown, operation: string, context?: Record<string, unknown>): void {
     reportFailure(error, { component: "workflows", operation, ...context });
   }
+}
+
+/** The store scope fields that follow from a workflow: its `max_runtime` bounds each run. */
+function workflowStoreScopeFor(workflow: WorkflowIR): Pick<HubWorkflowStoreScope, "maxRuntimeMs"> {
+  return workflow.maxRuntimeMs === undefined ? {} : { maxRuntimeMs: workflow.maxRuntimeMs };
+}
+
+type ManualInvocation =
+  | { status: "accepted"; inputs: Readonly<Record<string, WorkflowJsonValue>>; prompt?: string }
+  | Extract<InvocationParseResult, { status: "rejected" }>;
+
+/**
+ * Reads a manual run's `input`: an object from a direct API caller, or the invocation string
+ * `paseo hub run` sends (`name=value` flags followed by free text), parsed against the workflow's
+ * declared inputs the way Hub parses a chat invocation.
+ */
+function resolveManualInvocation(workflow: WorkflowIR, input: unknown): ManualInvocation {
+  if (isRecord(input)) {
+    return { status: "accepted", inputs: toWorkflowJsonObject(input) };
+  }
+  const parsed = parseInvocation(typeof input === "string" ? input : "", workflow.inputs ?? {});
+  if (parsed.status === "rejected") return parsed;
+  return { status: "accepted", inputs: parsed.inputs, prompt: parsed.prompt };
 }
 
 function resolveInputsWithDefaults(

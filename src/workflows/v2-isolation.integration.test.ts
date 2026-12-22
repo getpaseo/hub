@@ -1732,4 +1732,164 @@ states:
       await fx.close();
     }
   });
+
+  describe("manual.run input", () => {
+    const MANUAL_INPUTS_YAML = `version: 2
+name: manual-inputs-v2
+max_runtime: 1h
+on:
+  manual.run: {}
+inputs:
+  issue_number:
+    type: number
+    required: true
+  dry_run:
+    type: boolean
+    default: false
+values:
+  issue: "\${{ inputs.issue_number }}"
+subject:
+  key: "issue-\${{ values.issue }}"
+  on_conflict: ignore
+initial: triage
+states:
+  triage:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "#\${{ inputs.issue_number }} (\${{ values.issue }}) \${{ subject.key }} dry_run=\${{ inputs.dry_run }} text=\${{ paseo.prompt }}"
+    on:
+      ok:
+        terminal: done
+`;
+
+    async function dispatchManualRun(input: unknown) {
+      const fx = await createPGliteFixture();
+      const { trigger } = await fx.triggerStore.save({
+        yaml: MANUAL_INPUTS_YAML,
+        userId: fx.userId,
+      });
+      const launched: LaunchMachineIntent[] = [];
+      let currentTime = new Date("2026-10-01T12:00:00.000Z");
+      const startedAt = currentTime;
+      const { handler, v2Engine } = createDispatcherWithEngine({
+        database: fx.database,
+        entitlements: fx.entitlements,
+        dispatchableDaemonIds: () => [fx.daemonId],
+        now: () => currentTime,
+        dispatchLaunchMachineIntent: async (intent) => {
+          launched.push(intent);
+          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
+            intent.workflowStepRunId!,
+          );
+          return { execution };
+        },
+      });
+      const persisted = await fx.database.persistManualEvent({
+        organizationId: fx.organizationId,
+        projectId: trigger.runtimeProjectId,
+        deliveryId: randomUUID(),
+        source: "manual.run",
+        payload: { trigger: "manual-inputs-v2", actor: "mo", input },
+        receivedAt: startedAt,
+      });
+      assert.equal(persisted.status, "accepted");
+      await handler(persisted.event);
+      await v2Engine.processAvailable();
+      const [run] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+        persisted.event.providerEventReceiptId,
+      );
+      assert.ok(run !== undefined);
+      return {
+        fx,
+        run,
+        launched,
+        v2Engine,
+        advanceByMs: (ms: number) => {
+          currentTime = new Date(currentTime.getTime() + ms);
+        },
+      };
+    }
+
+    it("parses the CLI's invocation string into typed inputs, values, subject, and prompt", async () => {
+      const { fx, run, launched } = await dispatchManualRun("issue_number=14346");
+      try {
+        assert.ok(run.outcome === "accepted");
+        assert.deepEqual(run.inputs, { issue_number: 14346, dry_run: false });
+        assert.equal(run.subjectKey, "issue-14346");
+        assert.equal(
+          launched[0]?.prompt,
+          "#14346 (14346) issue-14346 dry_run=false text=issue_number=14346",
+        );
+        assert.equal(run.deadlineAt.getTime(), run.createdAt.getTime() + 60 * 60_000);
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("reads flags and the free text that follows them", async () => {
+      const { fx, run, launched } = await dispatchManualRun(
+        "issue_number=7 dry_run=true look at the logs",
+      );
+      try {
+        assert.ok(run.outcome === "accepted");
+        assert.deepEqual(run.inputs, { issue_number: 7, dry_run: true });
+        assert.equal(
+          launched[0]?.prompt,
+          "#7 (7) issue-7 dry_run=true text=issue_number=7 dry_run=true look at the logs",
+        );
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("keeps accepting an input object from direct API callers", async () => {
+      const { fx, run, launched } = await dispatchManualRun({ issue_number: 9 });
+      try {
+        assert.ok(run.outcome === "accepted");
+        assert.deepEqual(run.inputs, { issue_number: 9, dry_run: false });
+        assert.equal(run.subjectKey, "issue-9");
+        assert.equal(launched.length, 1);
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it.each([
+      ["a value of the wrong type", "issue_number=abc", "invalid_type"],
+      ["a missing required input", "dry_run=true", "missing_required"],
+      ["no input at all", undefined, "missing_required"],
+    ])("rejects %s and starts nothing", async (_label, input, code) => {
+      const { fx, run, launched } = await dispatchManualRun(input);
+      try {
+        assert.ok(run.outcome === "rejected");
+        assert.equal(run.rejection.code, code);
+        assert.equal(run.configuredTriggerName, "manual-inputs-v2");
+        assert.equal(launched.length, 0);
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("cancels a v2 run at its max_runtime instead of the 24h default", async () => {
+      const { fx, run, launched, v2Engine, advanceByMs } =
+        await dispatchManualRun("issue_number=5");
+      try {
+        assert.equal(launched.length, 1);
+        advanceByMs(61 * 60_000);
+        await v2Engine.processAvailable();
+        const after = await fx.database.findTriggerRunById(run.id);
+        assert.equal(after?.status, "cancelled");
+        assert.equal(
+          after?.outcome === "accepted" ? after.failureReason : null,
+          "whole_run_timeout",
+        );
+      } finally {
+        await fx.close();
+      }
+    });
+  });
 });

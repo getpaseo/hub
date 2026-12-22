@@ -282,6 +282,66 @@ function registerWorkflowStoreContractSuite(
         await fx.close();
       }
     });
+    it("gives accepted and dequeued runs the workflow's max runtime, defaulting to 24h", async () => {
+      const fx = await createFixture();
+      try {
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const hour = 60 * 60_000;
+        const acceptAt = async (workflowId: string, deliveryId: string, now: Date) => {
+          const store = fx.database.workflowStore({
+            organizationId: fx.organizationId,
+            projectId: fx.projectId,
+            configurationRevisionId: fx.configurationRevisionId,
+            defaultReceiptId: await fx.persistReceipt(deliveryId, now),
+            ...(workflowId === "wf-limited" ? { maxRuntimeMs: hour } : {}),
+          });
+          const accepted = await store.acceptRun({
+            workflowId,
+            initialState: "step_a",
+            subjectKey: "issue-1",
+            subjectData: {},
+            onConflict: "queue",
+            inputs: {},
+            now,
+          });
+          return { store, accepted };
+        };
+        const deadlineOf = async (runId: string) => {
+          const run = await fx.database.findTriggerRunById(runId);
+          assert.ok(run?.outcome === "accepted");
+          return run.deadlineAt.getTime();
+        };
+
+        for (const [workflowId, expectedMs] of [
+          ["wf-limited", hour],
+          ["wf-unlimited", 24 * hour],
+        ] as const) {
+          const first = await acceptAt(workflowId, `${workflowId}-1`, t0);
+          assert.equal(first.accepted.action, "started");
+          assert.equal(await deadlineOf(first.accepted.run.id), t0.getTime() + expectedMs);
+
+          const second = await acceptAt(workflowId, `${workflowId}-2`, new Date(t0.getTime() + 1));
+          assert.equal(second.accepted.action, "queued");
+          const t1 = new Date(t0.getTime() + 10 * 60_000);
+          await first.store.transitionRun({
+            runId: first.accepted.run.id,
+            status: "done",
+            now: t1,
+          });
+          const dequeued = await second.store.dequeueNextRun(workflowId, "issue-1", t1);
+          assert.equal(dequeued?.id, second.accepted.run.id);
+          assert.equal(await deadlineOf(second.accepted.run.id), t1.getTime() + expectedMs);
+          await second.store.transitionRun({
+            runId: second.accepted.run.id,
+            status: "done",
+            now: t1,
+          });
+        }
+      } finally {
+        await fx.close();
+      }
+    });
+
     it("suspends and resumes an attempt and its run together", async () => {
       const fx = await createFixture();
       try {

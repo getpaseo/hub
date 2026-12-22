@@ -28,11 +28,13 @@ import {
   type WorkflowStepRunRecord,
   type WorkflowWakeupRecord,
 } from "../db/types.js";
-import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
+import {
+  runDeadlineAt,
+  type HubWorkflowStoreContract,
+  type HubWorkflowStoreScope,
+} from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { inputContext } from "./step-context.js";
-
-const DEFAULT_RUN_DEADLINE_MS = 24 * 60 * 60_000;
 
 export interface MemoryWorkflowStoreBacking {
   readonly triggerRuns: Map<string, TriggerRunRecord>;
@@ -252,7 +254,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     const updated: AcceptedTriggerRunRecord = {
       ...next,
       status: "running",
-      deadlineAt: new Date(now.getTime() + DEFAULT_RUN_DEADLINE_MS),
+      deadlineAt: runDeadlineAt(this.scope, now),
       stateData: toHubJsonRecord(state),
     };
     this.backing.triggerRuns.set(next.id, updated);
@@ -782,7 +784,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       values: {},
       triggerContext: this.scope.triggerContext ?? input.event?.payload ?? {},
       outputContext: this.scope.outputContext ?? {},
-      deadlineAt: new Date(now.getTime() + DEFAULT_RUN_DEADLINE_MS),
+      deadlineAt: runDeadlineAt(this.scope, now),
       deadlineKind: null,
       failureReason: null,
       reactionState: null,
