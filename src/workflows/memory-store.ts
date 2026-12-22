@@ -30,7 +30,7 @@ import {
 } from "../db/types.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
-import { recordRuntime, runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
+import { runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
 import { inputContext } from "./step-context.js";
 
 export interface MemoryWorkflowStoreBacking {
@@ -758,7 +758,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     status: "queued" | "running",
     now: Date,
   ): AcceptedTriggerRunRecord {
-    const runtime = recordRuntime(this.scope.maxRuntimeMs);
+    const runtime = this.scope.runtime ?? {};
     const stateData: StoredStateData = {
       workflowId: input.workflowId,
       ...runtime,

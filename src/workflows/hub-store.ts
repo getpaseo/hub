@@ -34,7 +34,7 @@ import type {
 import type { Locks } from "../db/runtime/locks/index.js";
 import { isTerminalTriggerRunStatus } from "../db/types.js";
 import type { Conversation } from "../triggers/continuation.js";
-import { recordRuntime, runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
+import { runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
 import { inputContext } from "./step-context.js";
 
 const VALID_RECEIPT_PROVIDERS = new Set([
@@ -53,8 +53,8 @@ export interface HubWorkflowStoreScope {
   readonly configurationRevisionId?: string;
   readonly defaultReceiptId?: string;
   readonly outputScopeId?: string;
-  /** The `max_runtime` of the workflow whose runs this store accepts; recorded on each run. */
-  readonly maxRuntimeMs?: number;
+  /** The runtime limit of the workflow whose runs this store accepts; recorded on each run. */
+  readonly runtime?: RecordedRuntime;
   readonly triggerContext?: unknown;
   readonly outputContext?: unknown;
   readonly conversation?: Conversation | null;
@@ -1204,7 +1204,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     },
     status: "running" | "queued",
   ): Promise<{ row: TriggerRunRow; inserted: boolean }> {
-    const runtime = recordRuntime(this.scope.maxRuntimeMs);
+    const runtime = this.scope.runtime ?? {};
     const deadlineAt = runDeadlineAt(runtime, input.now);
     const stateData = buildInitialStateData(input, runtime);
     const triggerContext = this.scope.triggerContext ?? input.event?.payload ?? {};

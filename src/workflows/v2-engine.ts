@@ -47,6 +47,7 @@ import { HubGateSink } from "./hub-gate-sink.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { isRecord, isRecoverablePreHandoffExecution, readFailureReason } from "./step-context.js";
+import { recordRuntime } from "./run-deadline.js";
 import { V2GitHubTriggerFilterSchema } from "./v2-compile.js";
 
 const DEFAULT_LEASE_MS = 30_000;
@@ -171,7 +172,7 @@ export class WorkflowV2Engine {
 
     const provider = event.source.split(".", 1)[0] ?? "manual";
     const scopedStore = database.workflowStore({
-      ...workflowStoreScopeFor(workflowIr),
+      runtime: recordRuntime(workflowIr.maxRuntimeMs),
       organizationId: event.organizationId,
       projectId: event.projectId,
       configurationRevisionId: event.configurationRevisionId,
@@ -339,7 +340,7 @@ export class WorkflowV2Engine {
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
     const scopedStore = database.workflowStore({
-      ...workflowStoreScopeFor(workflowIr),
+      runtime: recordRuntime(workflowIr.maxRuntimeMs),
       organizationId: event.organizationId,
       projectId: event.projectId,
       configurationRevisionId: event.configurationRevisionId,
@@ -1289,11 +1290,6 @@ export class WorkflowV2Engine {
   private report(error: unknown, operation: string, context?: Record<string, unknown>): void {
     reportFailure(error, { component: "workflows", operation, ...context });
   }
-}
-
-/** The store scope fields that follow from a workflow: its `max_runtime` bounds each run it accepts. */
-function workflowStoreScopeFor(workflow: WorkflowIR): Pick<HubWorkflowStoreScope, "maxRuntimeMs"> {
-  return workflow.maxRuntimeMs === undefined ? {} : { maxRuntimeMs: workflow.maxRuntimeMs };
 }
 
 type ManualInvocation =

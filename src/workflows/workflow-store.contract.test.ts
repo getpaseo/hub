@@ -51,21 +51,13 @@ async function createMemoryFixture(): Promise<ContractFixture> {
     slug: "mem-project",
     createdByUserId: null,
   });
-  const revision = await database.insertProjectConfigurationRevision({
-    projectId: project.id,
-    sourceKind: "manual",
-    sourceEvidence: { kind: "manual" },
-    rawYaml: "version: 2\n",
-    normalizedConfiguration: { environments: [], triggers: [] },
-    contentHash: randomUUID(),
-  });
-  await database.activateProjectConfigurationRevision(project.id, revision.id, []);
+  const configurationRevisionId = await saveRevision(database, project.id);
 
   return {
     database,
     organizationId,
     projectId: project.id,
-    configurationRevisionId: revision.id,
+    configurationRevisionId,
     saveRevision: () => saveRevision(database, project.id),
     persistReceipt: async (deliveryId, now) => {
       const accepted = await database.persistManualEvent({
@@ -101,21 +93,13 @@ async function createPGliteFixture(): Promise<ContractFixture> {
     slug: "pg-project",
     createdByUserId: null,
   });
-  const revision = await database.insertProjectConfigurationRevision({
-    projectId: project.id,
-    sourceKind: "manual",
-    sourceEvidence: { kind: "manual" },
-    rawYaml: "version: 2\n",
-    normalizedConfiguration: { environments: [], triggers: [] },
-    contentHash: randomUUID(),
-  });
-  await database.activateProjectConfigurationRevision(project.id, revision.id, []);
+  const configurationRevisionId = await saveRevision(database, project.id);
 
   return {
     database,
     organizationId,
     projectId: project.id,
-    configurationRevisionId: revision.id,
+    configurationRevisionId,
     saveRevision: () => saveRevision(database, project.id),
     persistReceipt: async (deliveryId, now) => {
       const accepted = await database.persistManualEvent({
@@ -183,7 +167,7 @@ async function acceptThenPromoteQueuedRun(
       projectId: fx.projectId,
       configurationRevisionId,
       defaultReceiptId: await fx.persistReceipt(deliveryId, now),
-      maxRuntimeMs: limit,
+      runtime: { maxRuntimeMs: limit },
     });
     const accepted = await store.acceptRun({
       workflowId: "wf-limited",
