@@ -171,28 +171,26 @@ export class WorkflowV2Engine {
     }
 
     const provider = event.source.split(".", 1)[0] ?? "manual";
-    const scopedStore = database.workflowStore({
-      runtime: recordRuntime(workflowIr.maxRuntimeMs),
-      organizationId: event.organizationId,
-      projectId: event.projectId,
-      configurationRevisionId: event.configurationRevisionId,
-      defaultReceiptId: event.providerEventReceiptId,
-      triggerContext: {
-        provider,
-        deliveryId: event.deliveryId,
-        connectionId: event.connectionId,
-        resourceId: event.resourceId,
-        event: event.payload,
-      },
-      outputContext: {
-        provider,
-        connectionId: event.connectionId,
-        resourceId: event.resourceId,
-      },
-    });
     await this.acceptAndEnqueueRun(
       database,
-      scopedStore,
+      {
+        organizationId: event.organizationId,
+        projectId: event.projectId,
+        configurationRevisionId: event.configurationRevisionId,
+        defaultReceiptId: event.providerEventReceiptId,
+        triggerContext: {
+          provider,
+          deliveryId: event.deliveryId,
+          connectionId: event.connectionId,
+          resourceId: event.resourceId,
+          event: event.payload,
+        },
+        outputContext: {
+          provider,
+          connectionId: event.connectionId,
+          resourceId: event.resourceId,
+        },
+      },
       workflowIr,
       normalized,
       resolveInputsWithDefaults(workflowIr, {}),
@@ -339,18 +337,16 @@ export class WorkflowV2Engine {
       });
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
-    const scopedStore = database.workflowStore({
-      runtime: recordRuntime(workflowIr.maxRuntimeMs),
-      organizationId: event.organizationId,
-      projectId: event.projectId,
-      configurationRevisionId: event.configurationRevisionId,
-      defaultReceiptId: event.providerEventReceiptId,
-      triggerContext,
-      outputContext: { provider: "manual" },
-    });
     const ignored = await this.acceptAndEnqueueRun(
       database,
-      scopedStore,
+      {
+        organizationId: event.organizationId,
+        projectId: event.projectId,
+        configurationRevisionId: event.configurationRevisionId,
+        defaultReceiptId: event.providerEventReceiptId,
+        triggerContext,
+        outputContext: { provider: "manual" },
+      },
       workflowIr,
       invocation.prompt === undefined ? normalized : { ...normalized, prompt: invocation.prompt },
       invocation.inputs,
@@ -362,14 +358,19 @@ export class WorkflowV2Engine {
     };
   }
 
+  /** Accepts a run of `workflowIr` under `scope`, which this method bounds by the workflow's `max_runtime`. */
   private async acceptAndEnqueueRun(
     database: Database,
-    scopedStore: HubWorkflowStoreContract,
+    scope: HubWorkflowStoreScope,
     workflowIr: WorkflowIR,
     event: NormalizedIntegrationEvent,
     inputs: Readonly<Record<string, WorkflowJsonValue>>,
     providerEventReceiptId: string,
   ): Promise<boolean> {
+    const scopedStore = database.workflowStore({
+      ...scope,
+      runtime: recordRuntime(workflowIr.maxRuntimeMs),
+    });
     const subjectData = event.subject?.data ?? {};
     const subjectKey = resolveSubjectKey(workflowIr, event, inputs, subjectData);
     const now = this.now();
