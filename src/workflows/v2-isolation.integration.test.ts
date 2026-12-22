@@ -1792,7 +1792,6 @@ states:
         launched[0]?.prompt,
         "#14346 (14346) issue-14346 dry_run=false text=issue_number=14346",
       );
-      assert.equal(run.deadlineAt.getTime(), run.createdAt.getTime() + 60 * 60_000);
     });
 
     it("reads flags and the free text that follows them", async () => {
@@ -1830,6 +1829,8 @@ states:
     it("cancels a v2 run at its max_runtime instead of the 24h default", async () => {
       const { fx, run, launched, v2Engine, advanceByMs } =
         await dispatchManualRun("issue_number=5");
+      assert.ok(run.outcome === "accepted");
+      assert.equal(run.deadlineAt.getTime(), run.createdAt.getTime() + 60 * 60_000);
       assert.equal(launched.length, 1);
       advanceByMs(61 * 60_000);
       await v2Engine.processAvailable();
