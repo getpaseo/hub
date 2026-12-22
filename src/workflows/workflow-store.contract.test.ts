@@ -15,6 +15,8 @@ interface ContractFixture {
   readonly projectId: string;
   readonly configurationRevisionId: string;
   readonly persistReceipt: (deliveryId: string, now: Date) => Promise<string>;
+  /** Saves and activates another configuration revision of the project, returning its id. */
+  readonly saveRevision: () => Promise<string>;
   readonly close: () => Promise<void>;
 }
 
@@ -27,6 +29,19 @@ afterEach(async () => {
   }
 });
 
+async function saveRevision(database: Database, projectId: string): Promise<string> {
+  const revision = await database.insertProjectConfigurationRevision({
+    projectId,
+    sourceKind: "manual",
+    sourceEvidence: { kind: "manual" },
+    rawYaml: "version: 2\n",
+    normalizedConfiguration: { environments: [], triggers: [] },
+    contentHash: randomUUID(),
+  });
+  await database.activateProjectConfigurationRevision(projectId, revision.id, []);
+  return revision.id;
+}
+
 async function createMemoryFixture(): Promise<ContractFixture> {
   const organizationId = `org_${randomUUID()}`;
   const database = createMemoryDatabase({ organizationIds: [organizationId] });
@@ -36,21 +51,14 @@ async function createMemoryFixture(): Promise<ContractFixture> {
     slug: "mem-project",
     createdByUserId: null,
   });
-  const revision = await database.insertProjectConfigurationRevision({
-    projectId: project.id,
-    sourceKind: "manual",
-    sourceEvidence: { kind: "manual" },
-    rawYaml: "version: 2\n",
-    normalizedConfiguration: { environments: [], triggers: [] },
-    contentHash: randomUUID(),
-  });
-  await database.activateProjectConfigurationRevision(project.id, revision.id, []);
+  const configurationRevisionId = await saveRevision(database, project.id);
 
   return {
     database,
     organizationId,
     projectId: project.id,
-    configurationRevisionId: revision.id,
+    configurationRevisionId,
+    saveRevision: () => saveRevision(database, project.id),
     persistReceipt: async (deliveryId, now) => {
       const accepted = await database.persistManualEvent({
         organizationId,
@@ -85,21 +93,14 @@ async function createPGliteFixture(): Promise<ContractFixture> {
     slug: "pg-project",
     createdByUserId: null,
   });
-  const revision = await database.insertProjectConfigurationRevision({
-    projectId: project.id,
-    sourceKind: "manual",
-    sourceEvidence: { kind: "manual" },
-    rawYaml: "version: 2\n",
-    normalizedConfiguration: { environments: [], triggers: [] },
-    contentHash: randomUUID(),
-  });
-  await database.activateProjectConfigurationRevision(project.id, revision.id, []);
+  const configurationRevisionId = await saveRevision(database, project.id);
 
   return {
     database,
     organizationId,
     projectId: project.id,
-    configurationRevisionId: revision.id,
+    configurationRevisionId,
+    saveRevision: () => saveRevision(database, project.id),
     persistReceipt: async (deliveryId, now) => {
       const accepted = await database.persistManualEvent({
         organizationId,
@@ -140,6 +141,79 @@ async function startAttempt(fx: ContractFixture, deliveryId: string, now: Date) 
     now,
   });
   return { store, runId: accepted.run.id, attempt };
+}
+
+const HOUR_MS = 60 * 60_000;
+
+/**
+ * Accepts a run under the fixture's revision, saves a second revision, queues another run on the
+ * same subject under it, finishes the first, and promotes the second through the first run's
+ * store. `first` and `queued` are each revision's workflow `max_runtime`.
+ */
+async function acceptThenPromoteQueuedRun(
+  fx: ContractFixture,
+  maxRuntimeMs: { first: number; queued: number },
+) {
+  const acceptedAt = new Date("2026-10-01T12:00:00.000Z");
+  const promotedAt = new Date(acceptedAt.getTime() + 5 * 60_000);
+  const acceptWith = async (
+    deliveryId: string,
+    configurationRevisionId: string,
+    limit: number,
+    now: Date,
+  ) => {
+    const store = fx.database.workflowStore({
+      organizationId: fx.organizationId,
+      projectId: fx.projectId,
+      configurationRevisionId,
+      defaultReceiptId: await fx.persistReceipt(deliveryId, now),
+      runtime: { maxRuntimeMs: limit },
+    });
+    const accepted = await store.acceptRun({
+      workflowId: "wf-limited",
+      initialState: "step_a",
+      subjectKey: "issue-1",
+      subjectData: {},
+      onConflict: "queue",
+      inputs: {},
+      now,
+    });
+    return { store, accepted };
+  };
+  const deadlineOf = async (runId: string) => {
+    const run = await fx.database.findTriggerRunById(runId);
+    assert.ok(run?.outcome === "accepted");
+    return run.deadlineAt.getTime();
+  };
+
+  const first = await acceptWith(
+    "limit-1",
+    fx.configurationRevisionId,
+    maxRuntimeMs.first,
+    acceptedAt,
+  );
+  assert.equal(first.accepted.action, "started");
+  const secondRevisionId = await fx.saveRevision();
+  const queued = await acceptWith(
+    "limit-2",
+    secondRevisionId,
+    maxRuntimeMs.queued,
+    new Date(acceptedAt.getTime() + 1),
+  );
+  assert.equal(queued.accepted.action, "queued");
+  await first.store.transitionRun({
+    runId: first.accepted.run.id,
+    status: "done",
+    now: promotedAt,
+  });
+  const promoted = await first.store.dequeueNextRun("wf-limited", "issue-1", promotedAt);
+  assert.equal(promoted?.id, queued.accepted.run.id);
+  return {
+    acceptedAt: acceptedAt.getTime(),
+    promotedAt: promotedAt.getTime(),
+    acceptedDeadlineAt: await deadlineOf(first.accepted.run.id),
+    promotedDeadlineAt: await deadlineOf(queued.accepted.run.id),
+  };
 }
 
 function registerWorkflowStoreContractSuite(
@@ -282,6 +356,17 @@ function registerWorkflowStoreContractSuite(
         await fx.close();
       }
     });
+    it("bounds a run by the max runtime of the revision it was accepted under, even when promoted later", async () => {
+      const fx = await createFixture();
+      try {
+        const run = await acceptThenPromoteQueuedRun(fx, { first: 10 * 60_000, queued: HOUR_MS });
+        assert.equal(run.acceptedDeadlineAt, run.acceptedAt + 10 * 60_000);
+        assert.equal(run.promotedDeadlineAt, run.promotedAt + HOUR_MS);
+      } finally {
+        await fx.close();
+      }
+    });
+
     it("suspends and resumes an attempt and its run together", async () => {
       const fx = await createFixture();
       try {

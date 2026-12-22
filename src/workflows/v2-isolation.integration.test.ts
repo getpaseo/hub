@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { describe, it } from "vitest";
+import { describe, it, onTestFinished } from "vitest";
 import { activityQuery } from "../activity/query-contract.js";
 import { parseProjectConfiguration, ProjectConfigurationStore } from "../configuration/store.js";
 import { createDaemonModule, type DaemonConnection } from "../daemons/index.js";
@@ -10,7 +10,26 @@ import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
 import { createManualRunProvider } from "../triggers/manual/provider.js";
 import { configuredTriggerEvents } from "../triggers/store.js";
-import { createWorkflowV2Fixture } from "../test-utils/workflow-v2-fixture.js";
+import {
+  createWorkflowV2Fixture,
+  type WorkflowV2Fixture,
+} from "../test-utils/workflow-v2-fixture.js";
+
+/** Answers each machine launch with the fixture's execution for that step and keeps the intents. */
+function recordLaunches(fx: WorkflowV2Fixture) {
+  const launched: LaunchMachineIntent[] = [];
+  return {
+    launched,
+    dispatchLaunchMachineIntent: async (intent: LaunchMachineIntent) => {
+      assert.ok(intent.workflowStepRunId !== undefined);
+      launched.push(intent);
+      const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
+        intent.workflowStepRunId,
+      );
+      return { execution };
+    },
+  };
+}
 
 async function createPGliteFixture() {
   return { ...(await createWorkflowV2Fixture()), now: new Date("2026-10-01T12:00:00.000Z") };
@@ -90,20 +109,14 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
       assert.deepEqual(parsedConfig.triggers, []);
       assert.equal(parsedConfig.environments.length, 1);
 
-      const launched: LaunchMachineIntent[] = [];
+      const { launched, dispatchLaunchMachineIntent } = recordLaunches(fx);
       let currentTime = new Date("2026-10-01T12:00:00.000Z");
       const { handler, v2Engine } = createDispatcherWithEngine({
         database: fx.database,
         entitlements: fx.entitlements,
         dispatchableDaemonIds: () => [fx.daemonId],
         now: () => currentTime,
-        dispatchLaunchMachineIntent: async (intent) => {
-          launched.push(intent);
-          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-            intent.workflowStepRunId!,
-          );
-          return { execution };
-        },
+        dispatchLaunchMachineIntent,
       });
 
       const persisted = await fx.database.persistManualEvent({
@@ -282,12 +295,7 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
         onReleaseAuthority: async (executionId) => {
           releasedAuthority.push(executionId);
         },
-        dispatchLaunchMachineIntent: async (intent) => {
-          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-            intent.workflowStepRunId!,
-          );
-          return { execution };
-        },
+        dispatchLaunchMachineIntent: recordLaunches(fx).dispatchLaunchMachineIntent,
       });
 
       // Start a v1 run and a v2 run concurrently.
@@ -470,12 +478,7 @@ states:
         onCancelExecution: async (exec) => {
           cancelledExecutions.push(exec.id);
         },
-        dispatchLaunchMachineIntent: async (intent) => {
-          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-            intent.workflowStepRunId!,
-          );
-          return { execution };
-        },
+        dispatchLaunchMachineIntent: recordLaunches(fx).dispatchLaunchMachineIntent,
       });
 
       // 1. max_loops = 2: attempt 1 -> retry -> attempt 2 -> retry -> max_loops_exceeded
@@ -1010,20 +1013,14 @@ states:
       });
       assert.equal(trigger.format, "workflow_v2");
 
-      const launched: LaunchMachineIntent[] = [];
+      const { launched, dispatchLaunchMachineIntent } = recordLaunches(fx);
       let currentTime = new Date("2026-10-01T14:00:00.000Z");
       const { handler, v2Engine } = createDispatcherWithEngine({
         database: fx.database,
         entitlements: fx.entitlements,
         dispatchableDaemonIds: () => [fx.daemonId],
         now: () => currentTime,
-        dispatchLaunchMachineIntent: async (intent) => {
-          launched.push(intent);
-          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-            intent.workflowStepRunId!,
-          );
-          return { execution };
-        },
+        dispatchLaunchMachineIntent,
       });
 
       // Matching label + allowed actor starts v2; closed-by-default trigger rejects the actor.
@@ -1148,20 +1145,14 @@ states:
         userId: fx.userId,
       });
 
-      const launched: LaunchMachineIntent[] = [];
+      const { launched, dispatchLaunchMachineIntent } = recordLaunches(fx);
       const currentTime = new Date("2026-10-01T14:30:00.000Z");
       const { handler, v2Engine } = createDispatcherWithEngine({
         database: fx.database,
         entitlements: fx.entitlements,
         dispatchableDaemonIds: () => [fx.daemonId],
         now: () => currentTime,
-        dispatchLaunchMachineIntent: async (intent) => {
-          launched.push(intent);
-          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-            intent.workflowStepRunId!,
-          );
-          return { execution };
-        },
+        dispatchLaunchMachineIntent,
       });
 
       const makeWebhookEnvelope = (deliveryId: string, senderLogin: string) => ({
@@ -1444,20 +1435,14 @@ states:
 `;
       const { trigger } = await fx.triggerStore.save({ yaml: cancelYaml, userId: fx.userId });
 
-      const launched: LaunchMachineIntent[] = [];
+      const { launched, dispatchLaunchMachineIntent } = recordLaunches(fx);
       const currentTime = new Date("2026-10-01T16:00:00.000Z");
       const { handler, v2Engine } = createDispatcherWithEngine({
         database: fx.database,
         entitlements: fx.entitlements,
         dispatchableDaemonIds: () => [fx.daemonId],
         now: () => currentTime,
-        dispatchLaunchMachineIntent: async (intent) => {
-          launched.push(intent);
-          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-            intent.workflowStepRunId!,
-          );
-          return { execution };
-        },
+        dispatchLaunchMachineIntent,
       });
 
       const persisted = await fx.database.persistManualEvent({
@@ -1534,12 +1519,7 @@ states:
         entitlements: fx.entitlements,
         dispatchableDaemonIds: () => [fx.daemonId],
         now: () => currentTime,
-        dispatchLaunchMachineIntent: async (intent) => {
-          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-            intent.workflowStepRunId!,
-          );
-          return { execution };
-        },
+        dispatchLaunchMachineIntent: recordLaunches(fx).dispatchLaunchMachineIntent,
       });
 
       const ev1 = await fx.database.persistManualEvent({
@@ -1632,7 +1612,7 @@ states:
 `;
       const { trigger } = await fx.triggerStore.save({ yaml: queueYaml, userId: fx.userId });
 
-      const launched: LaunchMachineIntent[] = [];
+      const { launched, dispatchLaunchMachineIntent } = recordLaunches(fx);
       const cancelledExecutions: string[] = [];
       let currentTime = new Date("2026-10-01T18:00:00.000Z");
       const { handler, v2Engine } = createDispatcherWithEngine({
@@ -1643,13 +1623,7 @@ states:
         onCancelExecution: async (exec) => {
           cancelledExecutions.push(exec.id);
         },
-        dispatchLaunchMachineIntent: async (intent) => {
-          launched.push(intent);
-          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-            intent.workflowStepRunId!,
-          );
-          return { execution };
-        },
+        dispatchLaunchMachineIntent,
       });
 
       const enqueueTaggedRun = async (deliveryId: string, tag: string, receivedAt: Date) => {
@@ -1731,5 +1705,138 @@ states:
     } finally {
       await fx.close();
     }
+  });
+
+  describe("manual.run input", () => {
+    const MANUAL_INPUTS_YAML = `version: 2
+name: manual-inputs-v2
+max_runtime: 1h
+on:
+  manual.run: {}
+inputs:
+  issue_number:
+    type: number
+    required: true
+  dry_run:
+    type: boolean
+    default: false
+values:
+  issue: "\${{ inputs.issue_number }}"
+subject:
+  key: "issue-\${{ values.issue }}"
+  on_conflict: ignore
+initial: triage
+states:
+  triage:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "#\${{ inputs.issue_number }} (\${{ values.issue }}) \${{ subject.key }} dry_run=\${{ inputs.dry_run }} text=\${{ paseo.prompt }}"
+    on:
+      ok:
+        terminal: done
+`;
+
+    async function dispatchManualRun(input: unknown) {
+      const fx = await createPGliteFixture();
+      onTestFinished(() => fx.close());
+      const { trigger } = await fx.triggerStore.save({
+        yaml: MANUAL_INPUTS_YAML,
+        userId: fx.userId,
+      });
+      const { launched, dispatchLaunchMachineIntent } = recordLaunches(fx);
+      let currentTime = new Date("2026-10-01T12:00:00.000Z");
+      const startedAt = currentTime;
+      const { handler, v2Engine } = createDispatcherWithEngine({
+        database: fx.database,
+        entitlements: fx.entitlements,
+        dispatchableDaemonIds: () => [fx.daemonId],
+        now: () => currentTime,
+        dispatchLaunchMachineIntent,
+      });
+      const persisted = await fx.database.persistManualEvent({
+        organizationId: fx.organizationId,
+        projectId: trigger.runtimeProjectId,
+        deliveryId: randomUUID(),
+        source: "manual.run",
+        payload: { trigger: "manual-inputs-v2", actor: "mo", input },
+        receivedAt: startedAt,
+      });
+      assert.equal(persisted.status, "accepted");
+      await handler(persisted.event);
+      await v2Engine.processAvailable();
+      const [run] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+        persisted.event.providerEventReceiptId,
+      );
+      assert.ok(run !== undefined);
+      return {
+        fx,
+        run,
+        launched,
+        v2Engine,
+        advanceByMs: (ms: number) => {
+          currentTime = new Date(currentTime.getTime() + ms);
+        },
+      };
+    }
+
+    it("parses the CLI's invocation string into typed inputs, values, subject, and prompt", async () => {
+      const { run, launched } = await dispatchManualRun("issue_number=14346");
+      assert.ok(run.outcome === "accepted");
+      assert.deepEqual(run.inputs, { issue_number: 14346, dry_run: false });
+      assert.equal(run.subjectKey, "issue-14346");
+      assert.equal(
+        launched[0]?.prompt,
+        "#14346 (14346) issue-14346 dry_run=false text=issue_number=14346",
+      );
+    });
+
+    it("reads flags and the free text that follows them", async () => {
+      const { run, launched } = await dispatchManualRun(
+        "issue_number=7 dry_run=true look at the logs",
+      );
+      assert.ok(run.outcome === "accepted");
+      assert.deepEqual(run.inputs, { issue_number: 7, dry_run: true });
+      assert.equal(
+        launched[0]?.prompt,
+        "#7 (7) issue-7 dry_run=true text=issue_number=7 dry_run=true look at the logs",
+      );
+    });
+
+    it("keeps accepting an input object from direct API callers", async () => {
+      const { run, launched } = await dispatchManualRun({ issue_number: 9 });
+      assert.ok(run.outcome === "accepted");
+      assert.deepEqual(run.inputs, { issue_number: 9, dry_run: false });
+      assert.equal(run.subjectKey, "issue-9");
+      assert.equal(launched.length, 1);
+    });
+
+    it.each([
+      ["a value of the wrong type", "issue_number=abc", "invalid_type"],
+      ["a missing required input", "dry_run=true", "missing_required"],
+      ["no input at all", undefined, "missing_required"],
+    ])("rejects %s and starts nothing", async (_label, input, code) => {
+      const { run, launched } = await dispatchManualRun(input);
+      assert.ok(run.outcome === "rejected");
+      assert.equal(run.rejection.code, code);
+      assert.equal(run.configuredTriggerName, "manual-inputs-v2");
+      assert.equal(launched.length, 0);
+    });
+
+    it("cancels a v2 run at its max_runtime instead of the 24h default", async () => {
+      const { fx, run, launched, v2Engine, advanceByMs } =
+        await dispatchManualRun("issue_number=5");
+      assert.ok(run.outcome === "accepted");
+      assert.equal(run.deadlineAt.getTime(), run.createdAt.getTime() + 60 * 60_000);
+      assert.equal(launched.length, 1);
+      advanceByMs(61 * 60_000);
+      await v2Engine.processAvailable();
+      const after = await fx.database.findTriggerRunById(run.id);
+      assert.equal(after?.status, "cancelled");
+      assert.equal(after?.outcome === "accepted" ? after.failureReason : null, "whole_run_timeout");
+    });
   });
 });

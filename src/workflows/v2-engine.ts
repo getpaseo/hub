@@ -34,6 +34,7 @@ import { GITHUB_WORKFLOW_INTEGRATION_ID } from "../integrations/github/index.js"
 import type { HubIntegrationStepSpec, HubWorkflowIntegration } from "./integration-contract.js";
 import { logger as defaultLogger } from "../logger.js";
 import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
+import { parseInvocation, type InvocationParseResult } from "../triggers/invocation.js";
 import { classifyGitHubEvent } from "../triggers/github/classification.js";
 import { matchTriggers } from "../triggers/github/match.js";
 import type { TriggerDispatchOutcome } from "../triggers/index.js";
@@ -46,6 +47,7 @@ import { HubGateSink } from "./hub-gate-sink.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { isRecord, isRecoverablePreHandoffExecution, readFailureReason } from "./step-context.js";
+import { recordRuntime } from "./run-deadline.js";
 import { V2GitHubTriggerFilterSchema } from "./v2-compile.js";
 
 const DEFAULT_LEASE_MS = 30_000;
@@ -169,30 +171,29 @@ export class WorkflowV2Engine {
     }
 
     const provider = event.source.split(".", 1)[0] ?? "manual";
-    const scopedStore = database.workflowStore({
-      organizationId: event.organizationId,
-      projectId: event.projectId,
-      configurationRevisionId: event.configurationRevisionId,
-      defaultReceiptId: event.providerEventReceiptId,
-      triggerContext: {
-        provider,
-        deliveryId: event.deliveryId,
-        connectionId: event.connectionId,
-        resourceId: event.resourceId,
-        event: event.payload,
-      },
-      outputContext: {
-        provider,
-        connectionId: event.connectionId,
-        resourceId: event.resourceId,
-      },
-    });
     await this.acceptAndEnqueueRun(
       database,
-      scopedStore,
+      {
+        organizationId: event.organizationId,
+        projectId: event.projectId,
+        configurationRevisionId: event.configurationRevisionId,
+        defaultReceiptId: event.providerEventReceiptId,
+        triggerContext: {
+          provider,
+          deliveryId: event.deliveryId,
+          connectionId: event.connectionId,
+          resourceId: event.resourceId,
+          event: event.payload,
+        },
+        outputContext: {
+          provider,
+          connectionId: event.connectionId,
+          resourceId: event.resourceId,
+        },
+      },
       workflowIr,
       normalized,
-      {},
+      resolveInputsWithDefaults(workflowIr, {}),
       event.providerEventReceiptId,
     );
     return { providerEventReceiptId: event.providerEventReceiptId };
@@ -314,25 +315,41 @@ export class WorkflowV2Engine {
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
-    const rawInputs = isRecord(payload["input"]) ? toWorkflowJsonObject(payload["input"]) : {};
-    const scopedStore = database.workflowStore({
-      organizationId: event.organizationId,
-      projectId: event.projectId,
-      configurationRevisionId: event.configurationRevisionId,
-      defaultReceiptId: event.providerEventReceiptId,
-      triggerContext: {
-        provider: "manual",
-        deliveryId: event.deliveryId,
-        event: payload,
-      },
-      outputContext: { provider: "manual" },
-    });
+    const invocation = resolveManualInvocation(workflowIr, payload["input"]);
+    const triggerContext = {
+      provider: "manual" as const,
+      deliveryId: event.deliveryId,
+      event: payload,
+    };
+    if (invocation.status === "rejected") {
+      await database.createRejectedTriggerRun({
+        organizationId: event.organizationId,
+        projectId: event.projectId,
+        configurationRevisionId: event.configurationRevisionId,
+        providerEventReceiptId: event.providerEventReceiptId,
+        configuredTriggerName: workflowIr.id,
+        prompt: invocation.prompt,
+        inputs: invocation.inputs,
+        triggerContext,
+        outputContext: { provider: "manual" },
+        rejection: invocation.rejection,
+        createdAt: this.now(),
+      });
+      return { providerEventReceiptId: event.providerEventReceiptId };
+    }
     const ignored = await this.acceptAndEnqueueRun(
       database,
-      scopedStore,
+      {
+        organizationId: event.organizationId,
+        projectId: event.projectId,
+        configurationRevisionId: event.configurationRevisionId,
+        defaultReceiptId: event.providerEventReceiptId,
+        triggerContext,
+        outputContext: { provider: "manual" },
+      },
       workflowIr,
-      normalized,
-      rawInputs,
+      invocation.prompt === undefined ? normalized : { ...normalized, prompt: invocation.prompt },
+      invocation.inputs,
       event.providerEventReceiptId,
     );
     return {
@@ -341,15 +358,19 @@ export class WorkflowV2Engine {
     };
   }
 
+  /** Accepts a run of `workflowIr` under `scope`, which this method bounds by the workflow's `max_runtime`. */
   private async acceptAndEnqueueRun(
     database: Database,
-    scopedStore: HubWorkflowStoreContract,
+    scope: HubWorkflowStoreScope,
     workflowIr: WorkflowIR,
     event: NormalizedIntegrationEvent,
-    providedInputs: Readonly<Record<string, WorkflowJsonValue>>,
+    inputs: Readonly<Record<string, WorkflowJsonValue>>,
     providerEventReceiptId: string,
   ): Promise<boolean> {
-    const inputs = resolveInputsWithDefaults(workflowIr, providedInputs);
+    const scopedStore = database.workflowStore({
+      ...scope,
+      runtime: recordRuntime(workflowIr.maxRuntimeMs),
+    });
     const subjectData = event.subject?.data ?? {};
     const subjectKey = resolveSubjectKey(workflowIr, event, inputs, subjectData);
     const now = this.now();
@@ -1270,6 +1291,27 @@ export class WorkflowV2Engine {
   private report(error: unknown, operation: string, context?: Record<string, unknown>): void {
     reportFailure(error, { component: "workflows", operation, ...context });
   }
+}
+
+type ManualInvocation =
+  | { status: "accepted"; inputs: Readonly<Record<string, WorkflowJsonValue>>; prompt?: string }
+  | Extract<InvocationParseResult, { status: "rejected" }>;
+
+/**
+ * Reads a manual run's `input`: an object from a direct API caller, or the invocation string
+ * `paseo hub run` sends (`name=value` flags followed by free text), parsed against the workflow's
+ * declared inputs the way Hub parses a chat invocation.
+ */
+function resolveManualInvocation(workflow: WorkflowIR, input: unknown): ManualInvocation {
+  if (isRecord(input)) {
+    return {
+      status: "accepted",
+      inputs: resolveInputsWithDefaults(workflow, toWorkflowJsonObject(input)),
+    };
+  }
+  const parsed = parseInvocation(typeof input === "string" ? input : "", workflow.inputs ?? {});
+  if (parsed.status === "rejected") return parsed;
+  return { status: "accepted", inputs: parsed.inputs, prompt: parsed.prompt };
 }
 
 function resolveInputsWithDefaults(

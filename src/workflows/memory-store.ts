@@ -30,9 +30,8 @@ import {
 } from "../db/types.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
+import { runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
 import { inputContext } from "./step-context.js";
-
-const DEFAULT_RUN_DEADLINE_MS = 24 * 60 * 60_000;
 
 export interface MemoryWorkflowStoreBacking {
   readonly triggerRuns: Map<string, TriggerRunRecord>;
@@ -51,7 +50,7 @@ export interface MemoryWorkflowStoreBacking {
   readonly now?: () => Date;
 }
 
-interface StoredStateData {
+interface StoredStateData extends RecordedRuntime {
   workflowId?: string;
   subjectData?: JsonObject;
   event?: ReturnType<typeof serializeEvent>;
@@ -252,7 +251,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     const updated: AcceptedTriggerRunRecord = {
       ...next,
       status: "running",
-      deadlineAt: new Date(now.getTime() + DEFAULT_RUN_DEADLINE_MS),
+      deadlineAt: runDeadlineAt(state, now),
       stateData: toHubJsonRecord(state),
     };
     this.backing.triggerRuns.set(next.id, updated);
@@ -759,8 +758,10 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     status: "queued" | "running",
     now: Date,
   ): AcceptedTriggerRunRecord {
+    const runtime = this.scope.runtime ?? {};
     const stateData: StoredStateData = {
       workflowId: input.workflowId,
+      ...runtime,
       subjectData: structuredClone(input.subjectData),
       ...(input.event === undefined ? {} : { event: serializeEvent(input.event) }),
       updatedAt: now.toISOString(),
@@ -782,7 +783,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       values: {},
       triggerContext: this.scope.triggerContext ?? input.event?.payload ?? {},
       outputContext: this.scope.outputContext ?? {},
-      deadlineAt: new Date(now.getTime() + DEFAULT_RUN_DEADLINE_MS),
+      deadlineAt: runDeadlineAt(runtime, now),
       deadlineKind: null,
       failureReason: null,
       reactionState: null,
