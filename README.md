@@ -130,7 +130,8 @@ Set `app`, `primary_region`, and `PASEO_HUB_APP_URL` to match your Fly app.
 
 Behind a proxy such as Cloudflare, you can set `PASEO_HUB_ORIGIN_SECRET` and have the proxy send the same
 value in an `x-paseo-origin-secret` request header. Hub then answers `403` to any request or daemon
-WebSocket upgrade without it, except `/health`. Leave it unset to accept every request. Set
+WebSocket upgrade without it, except `/health`, and logs refusals as rate-limited `http.origin_gate`
+warnings. Leave it unset to accept every request. Set
 `PASEO_HUB_TRUSTED_CLIENT_IP_HEADER` (for example `cf-connecting-ip`) to the header your proxy uses for the
 client address, together with the origin secret so that header always comes from the proxy.
 

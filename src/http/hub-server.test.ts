@@ -4,7 +4,9 @@ import { connect, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { afterEach, describe, it } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
-import { createHubServer, type HubServer } from "./hub-server.js";
+import { z } from "zod";
+import { createLogger } from "../logger.js";
+import { createHubServer, type HubServer, type HubServerOptions } from "./hub-server.js";
 
 /**
  * Stands in for the application runtime at the server boundary: accepts daemon WebSockets on
@@ -51,7 +53,7 @@ afterEach(async () => {
 async function startHubServer(
   runtime: FakeRuntime,
   fetch: (request: Request) => Promise<Response> = async () => new Response("ok"),
-  options: { drainTimeoutMs?: number; originSecret?: string } = {},
+  options: Partial<Pick<HubServerOptions, "drainTimeoutMs" | "originSecret" | "logger">> = {},
 ) {
   const server = createHubServer({
     fetch,
@@ -257,6 +259,8 @@ describe("origin secret", () => {
   const header = "x-paseo-origin-secret";
 
   async function start(originSecret?: string) {
+    const lines: string[] = [];
+    const logger = createLogger({ write: (line) => void lines.push(line) });
     const reached: string[] = [];
     const started = await startHubServer(
       new FakeRuntime(),
@@ -264,9 +268,9 @@ describe("origin secret", () => {
         reached.push(new URL(request.url).pathname);
         return new Response("ok");
       },
-      originSecret === undefined ? {} : { originSecret },
+      { logger, ...(originSecret === undefined ? {} : { originSecret }) },
     );
-    return { ...started, reached };
+    return { ...started, reached, lines };
   }
 
   async function status(origin: string, path: string, headers: Record<string, string> = {}) {
@@ -335,6 +339,31 @@ describe("origin secret", () => {
     assert.equal(await upgradeStatus(origin, {}), 403);
     assert.equal(await upgradeStatus(origin, { [header]: "wrong" }), 403);
     assert.equal(await upgradeStatus(origin, { [header]: secret }), 101);
+  });
+
+  it("logs each refusal without the query string or any presented value", async () => {
+    const { origin, lines } = await start(secret);
+    await status(origin, "/api/projects?key=query-value", { [header]: "presented-value" });
+    await upgradeStatus(origin, { authorization: "Bearer other-value" });
+    await status(origin, "/api/projects", { [header]: secret });
+    await status(origin, "/health");
+
+    const entry = z.object({
+      level: z.number(),
+      operation: z.string(),
+      component: z.string(),
+      status: z.number(),
+      method: z.string(),
+      path: z.string(),
+      upgrade: z.boolean(),
+    });
+    const logged = lines.map((line) => entry.parse(JSON.parse(line)));
+    const refusal = { level: 40, operation: "http.origin_gate", component: "http", status: 403 };
+    assert.deepEqual(logged, [
+      { ...refusal, method: "GET", path: "/api/projects", upgrade: false },
+      { ...refusal, method: "GET", path: "/api/daemons/socket", upgrade: true },
+    ]);
+    assert.doesNotMatch(lines.join(""), /-value|\?/u);
   });
 });
 
