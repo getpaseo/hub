@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import type { Duplex } from "node:stream";
+import { logger as defaultLogger } from "../logger.js";
 import {
   createFetchRequestListener,
   type FetchHandler,
@@ -48,7 +49,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
     ...requestOptions
   } = options;
   const forward = createFetchRequestListener(fetch, requestOptions);
-  const admitsOrigin = createOriginGate(originSecret);
+  const admitsOrigin = createOriginGate(originSecret, requestOptions.logger ?? defaultLogger);
   const inFlight = new Set<ServerResponse>();
   const upgraded = new Set<Duplex>();
   let closing: Promise<void> | undefined;
@@ -56,7 +57,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
   // Once shutdown starts nothing reaches the runtime again: its entry points start a runtime when
   // none is running, which would reopen the database mid-shutdown.
   const server = createServer((request, response) => {
-    if (!admitsOrigin(request)) {
+    if (!admitsOrigin(request, { upgrade: false })) {
       response.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
       response.end("Forbidden");
       return;
@@ -70,7 +71,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
     forward(request, response);
   });
   server.on("upgrade", (request: IncomingMessage, socket: Duplex, head: Buffer) => {
-    if (!admitsOrigin(request)) {
+    if (!admitsOrigin(request, { upgrade: true })) {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       return;
     }
