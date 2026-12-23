@@ -261,6 +261,7 @@ describe("origin secret", () => {
   async function start(originSecret?: string) {
     const lines: string[] = [];
     const logger = createLogger({ write: (line) => void lines.push(line) });
+    logger.level = "warn";
     const reached: string[] = [];
     const started = await startHubServer(
       new FakeRuntime(),
@@ -345,7 +346,7 @@ describe("origin secret", () => {
     const { origin, lines } = await start(secret);
     await status(origin, "/api/projects?key=query-value", { [header]: "presented-value" });
     await upgradeStatus(origin, { authorization: "Bearer other-value" });
-    await status(origin, "/api/projects", { [header]: secret });
+    await status(origin, "/api/admitted", { [header]: secret });
     await status(origin, "/health");
 
     const entry = z.object({

@@ -20,8 +20,9 @@ interface Window {
 /**
  * Logs refused requests at most once a minute per method, path, and upgrade, so a flood cannot
  * amplify into the logs while a misconfigured caller still shows up at once. Once too many keys are
- * tracked, new ones share a single `overflow` window. `suppressed` counts the refusals left out
- * since that window's previous entry.
+ * tracked, new ones share a single `overflow` window; a key that later gets its own window can log
+ * once more within the minute. `suppressed` counts the refusals left out since that window's
+ * previous entry.
  */
 export function createOriginRejectionLog(
   logger: Pick<Logger, "warn">,
