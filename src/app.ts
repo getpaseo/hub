@@ -39,7 +39,7 @@ import type {
   ExecutionDeadlineClock,
 } from "./daemons/lifecycle.js";
 import type { TriggerProviderFactory, TriggerProviderResources } from "./providers/registration.js";
-import type { TriggerProvider, TriggerSource } from "./triggers/index.js";
+import type { TriggerProvider, TriggerSource, TriggerSourceControls } from "./triggers/index.js";
 import {
   createManualTriggerSource,
   dispatchManualTrigger,
@@ -286,7 +286,21 @@ export function createHubApplication(options: HubRuntimeOptions): HubApplication
         ...(scheduleSource === undefined ? [] : [scheduleSource]),
         ...sources,
       ];
-      await Promise.all(activeSources.map(async (source) => source.start(workflowDispatcher)));
+      const controls: TriggerSourceControls | undefined =
+        daemonModule === null || daemonModule === undefined
+          ? undefined
+          : {
+              stopRunsForOutput: async (outputContext, reason) =>
+                (
+                  await daemonModule.lifecycle.stopAgentExecutions({
+                    reason,
+                    matches: (work) => outputContextContains(work.outputContext, outputContext),
+                  })
+                ).executions.length,
+            };
+      await Promise.all(
+        activeSources.map(async (source) => source.start(workflowDispatcher, controls)),
+      );
     },
     async stop() {
       try {
@@ -628,4 +642,12 @@ function buildAppDispatcherOptions(
             daemonModule.lifecycle.notifyWorkflowRunTerminal(run),
         }),
   };
+}
+
+function outputContextContains(
+  stored: unknown,
+  expected: Readonly<Record<string, string>>,
+): boolean {
+  if (typeof stored !== "object" || stored === null) return false;
+  return Object.entries(expected).every(([key, value]) => Reflect.get(stored, key) === value);
 }

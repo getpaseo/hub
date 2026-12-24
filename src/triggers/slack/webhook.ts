@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { ProviderEventAcceptance } from "../../db/types.js";
 import { reportFailure } from "../../failures/index.js";
 import { readBoundedRequestBody } from "../../http/request-body.js";
-import type { TriggerHandler, TriggerSource } from "../index.js";
+import type { TriggerHandler, TriggerSource, TriggerSourceControls } from "../index.js";
 import type { ProviderEventDropReasonCode } from "../drop-reason.js";
 import { intakeSlackEvent, SlackEventIntakeValidationError } from "./source/internal/intake.js";
 import { SlackUrlVerificationSchema } from "./events.js";
@@ -38,18 +38,21 @@ interface VerifiedSlackRequest {
 
 export function createSlackWebhookSource(options: SlackWebhookSourceOptions): SlackWebhookEndpoint {
   const handlers = new Set<TriggerHandler>();
+  let controls: TriggerSourceControls | undefined;
 
   return {
     async handle(request) {
       const verified = await verifySlackRequest(request, options);
       if (verified instanceof Response) return verified;
-      return handleVerifiedSlackRequest(verified, handlers, options);
+      return handleVerifiedSlackRequest(verified, handlers, options, controls);
     },
-    async start(handler) {
+    async start(handler, sourceControls) {
       handlers.add(handler);
+      controls = sourceControls;
     },
     async stop() {
       handlers.clear();
+      controls = undefined;
     },
   };
 }
@@ -91,6 +94,7 @@ async function handleVerifiedSlackRequest(
   verified: VerifiedSlackRequest,
   handlers: Set<TriggerHandler>,
   options: SlackWebhookSourceOptions,
+  controls: TriggerSourceControls | undefined,
 ): Promise<Response> {
   const envelopeType = SlackEnvelopeTypeSchema.safeParse(verified.payload);
   if (!envelopeType.success) {
@@ -111,7 +115,7 @@ async function handleVerifiedSlackRequest(
     return new Response("OK", { status: 200 });
   }
   try {
-    await intakeSlackEvent(verified.payload, verified.signatureHash, handlers, options);
+    await intakeSlackEvent(verified.payload, verified.signatureHash, handlers, options, controls);
     return new Response("OK", { status: 200 });
   } catch (error) {
     if (error instanceof SlackEventIntakeValidationError) {
