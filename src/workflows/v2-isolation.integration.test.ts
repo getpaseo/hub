@@ -3,13 +3,13 @@ import { randomUUID } from "node:crypto";
 import { describe, it, onTestFinished } from "vitest";
 import { activityQuery } from "../activity/query-contract.js";
 import { parseProjectConfiguration, ProjectConfigurationStore } from "../configuration/store.js";
-import { createDaemonModule, type DaemonConnection } from "../daemons/index.js";
+import { createDaemonModule } from "../daemons/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
-import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
 import { createManualRunProvider } from "../triggers/manual/provider.js";
 import { configuredTriggerEvents } from "../triggers/store.js";
+import { authorityWithoutCredentials, fakeDaemonConnection } from "../test-utils/fake-daemon.js";
 import {
   createWorkflowV2Fixture,
   type WorkflowV2Fixture,
@@ -403,6 +403,7 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
         executionStatus: "failed",
         stepStatus: "failed",
         result: { status: "failed", reason: "agent_crashed" },
+        stepOutput: { status: "failed", reason: "agent_crashed" },
         failureReason: "agent_crashed",
         observedAt: currentTime,
       });
@@ -1255,7 +1256,6 @@ states:
       const interruptedCalls: { agentId: string; workspaceId: string; action: string }[] = [];
       const releasedAuthorities: string[] = [];
       const failedNotifications: string[] = [];
-      let agentSeq = 0;
       const watchedResolvers = new Map<string, () => void>();
       const waitForAgentWatched = (agentId: string) =>
         new Promise<void>((resolve) => {
@@ -1264,55 +1264,21 @@ states:
       const agent1Started = waitForAgentWatched("agent-1");
       const agent2Started = waitForAgentWatched("agent-2");
 
-      const fakeDaemonConnection: DaemonConnection = {
-        agents: {
-          create: async () => {
-            agentSeq += 1;
-            return {
-              id: `agent-${String(agentSeq)}`,
-              workspaceId: `ws-${String(agentSeq)}`,
-              status: "running",
-            };
-          },
-          get: async (agentId) => ({ id: agentId, workspaceId: "ws-1", status: "running" }),
-          send: async () => {},
-          restore: async () => true,
-          control: async (agentId, workspaceId, action) => {
-            interruptedCalls.push({ agentId, workspaceId, action });
-          },
-          watch: async (agentId) => {
-            watchedResolvers.get(agentId)?.();
-            return () => {};
-          },
+      const daemonConnection = fakeDaemonConnection({
+        watched: (agentId) => watchedResolvers.get(agentId)?.(),
+        controlled: (agentId, workspaceId, action) => {
+          interruptedCalls.push({ agentId, workspaceId, action });
         },
-        getProviderSnapshot: async () => ({
-          requestId: "req-1",
-          entries: [],
-          generatedAt: currentTime.toISOString(),
-        }),
-        refreshProviderSnapshot: async () => {},
-        listProjects: async () => [],
-        validateAgentConfiguration: async () => ({ valid: true }),
-      };
-
-      const fakeAuthority: ExecutionAuthority = {
-        leaseGitHubToken: () => Promise.reject(new Error("unused")),
-        revokeLease: async () => {},
-        materialize: async () => ({ env: {} }),
-        canResume: async () => true,
-        onExecutionTerminal: async (executionId) => {
-          releasedAuthorities.push(executionId);
-        },
-        recover: async () => {},
-        resourceCounts: () => ({ executionStates: 0, leases: 0, pendingMaterializations: 0 }),
-        stop: async () => {},
-      };
+      });
+      const fakeAuthority = authorityWithoutCredentials((executionId) => {
+        releasedAuthorities.push(executionId);
+      });
 
       let currentTime = new Date("2026-10-01T15:00:00.000Z");
       const daemonModule = createDaemonModule({
         database: fx.database,
         connectionForDaemon: (daemonId) =>
-          daemonId === fx.daemonId ? fakeDaemonConnection : undefined,
+          daemonId === fx.daemonId ? daemonConnection : undefined,
         executionAuthority: fakeAuthority,
         publicBaseUrl: "https://hub.test",
         completionTokenSecret: "test-completion-secret",

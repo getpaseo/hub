@@ -915,7 +915,8 @@ export interface WorkflowAgentCompletionInput {
   result?: unknown;
   /** The outcome the agent reported. Absent for a step that declares none. */
   outcome?: string;
-  stepOutput?: unknown;
+  /** What later steps read as this step's output. Never derived from `result`. */
+  stepOutput: unknown;
   failureReason?: string;
   deadlineKind?: WorkflowDeadlineKind;
   observedAt?: Date;

@@ -555,6 +555,7 @@ describe("agent execution PostgreSQL repository", () => {
         executionStatus: "succeeded",
         stepStatus: "succeeded",
         result: { status: "succeeded" },
+        stepOutput: { status: "succeeded" },
         observedAt: now,
       });
       assert.equal(completion.deadlineKind, "step_hard");

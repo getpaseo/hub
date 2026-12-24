@@ -1180,9 +1180,7 @@ export class DaemonDispatchLifecycle {
       {
         stepStatus: "succeeded",
         ...outcome,
-        // A step's output falls back to its result, which would carry the outcome into it.
-        stepOutput:
-          structuredOutput ?? (options.outcome === undefined ? undefined : { status: "succeeded" }),
+        stepOutput: structuredOutput ?? { status: "succeeded" },
       },
     );
     if (!transition.transitioned) {

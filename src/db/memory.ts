@@ -991,7 +991,7 @@ class MemoryDatabase implements Database {
     if (step.status !== "running") return;
     const updatedStep: WorkflowStepRunRecord = {
       ...step,
-      output: freezeEvidence(input.stepOutput !== undefined ? input.stepOutput : input.result),
+      output: freezeEvidence(input.stepOutput),
       outcome: input.outcome ?? null,
       failureReason: input.failureReason ?? null,
       deadlineKind: input.deadlineKind ?? step.deadlineKind,
@@ -1025,7 +1025,7 @@ class MemoryDatabase implements Database {
     const updatedStep: WorkflowStepRunRecord = {
       ...step,
       status: input.stepStatus,
-      output: freezeEvidence(input.stepOutput !== undefined ? input.stepOutput : input.result),
+      output: freezeEvidence(input.stepOutput),
       failureReason: input.failureReason ?? null,
       deadlineKind: input.deadlineKind ?? step.deadlineKind,
       completedAt: now,

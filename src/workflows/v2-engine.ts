@@ -1,4 +1,5 @@
 import {
+  type ActiveAuthLease,
   createWorkflowEngine,
   type IntegrationConnectionRecord,
   type IntegrationConnections,
@@ -624,6 +625,7 @@ export class WorkflowV2Engine {
     for (const attempt of snapshot.attempts) {
       if (attempt.status !== "running" && attempt.status !== "waiting") continue;
       if (attempt.status === "running") await runner.cancel(attempt.executionId, reason);
+      await this.revokeAuthLeases(run, attempt.activeLeases);
       await store.completeStepAttempt({
         runId: run.id,
         attemptId: attempt.id,
@@ -637,6 +639,23 @@ export class WorkflowV2Engine {
     if (snapshot.subjectKey === undefined) return;
     const next = await store.dequeueNextRun(snapshot.workflowId, snapshot.subjectKey, now);
     if (next !== undefined) await database.wakeWorkflowRun(next.id, now);
+  }
+
+  /**
+   * The engine does this when it cancels a run. Every workflow auth lease comes from the execution
+   * authority, which keeps retrying a revocation that fails here.
+   */
+  private async revokeAuthLeases(
+    run: AcceptedTriggerRunRecord,
+    leases: readonly ActiveAuthLease[],
+  ): Promise<void> {
+    for (const { leaseId } of leases) {
+      try {
+        await this.options.executionAuthority?.revokeLease(leaseId);
+      } catch (error) {
+        this.report(error, "workflow_v2.stored_workflow.revoke_auth", { triggerRunId: run.id });
+      }
+    }
   }
 
   private async processWakeup(database: Database, wakeup: WorkflowWakeupRecord): Promise<void> {

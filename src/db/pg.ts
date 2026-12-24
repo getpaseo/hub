@@ -5911,7 +5911,7 @@ async function finishWorkflowStepAndRun(
        returning id`,
       [
         step.id,
-        input.stepOutput !== undefined ? input.stepOutput : (input.result ?? null),
+        input.stepOutput ?? null,
         input.outcome ?? null,
         input.failureReason ?? null,
         input.deadlineKind ?? null,
@@ -5931,7 +5931,7 @@ async function finishWorkflowStepAndRun(
     [
       step.id,
       input.stepStatus,
-      input.stepOutput !== undefined ? input.stepOutput : (input.result ?? null),
+      input.stepOutput ?? null,
       input.failureReason ?? null,
       completedAt,
       input.deadlineKind ?? null,

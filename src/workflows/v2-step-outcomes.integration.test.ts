@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { describe, it, onTestFinished, vi } from "vitest";
+import { describe, it, onTestFinished } from "vitest";
 import { z } from "zod";
 import { deriveAgentExecutionCompletionToken } from "../agent-executions/completion-token.js";
-import { createDaemonModule, type DaemonConnection } from "../daemons/index.js";
+import { createDaemonModule } from "../daemons/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
-import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { OutputExecutorRegistry } from "../execution-capabilities/outputs.js";
 import { createExecutionCapabilityServer } from "../execution-capabilities/server.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
+import { authorityWithoutCredentials, fakeDaemonConnection } from "../test-utils/fake-daemon.js";
 import { readMcpMessage } from "../test-utils/mcp-response.js";
 import {
   addOrganization,
@@ -33,41 +33,23 @@ async function startRun(yaml: string) {
   const fx = await createWorkflowV2Fixture();
   onTestFinished(() => fx.close());
   const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
-  let agents = 0;
-  const prompts: string[] = [];
-  const connection: DaemonConnection = {
-    agents: {
-      create: async () => {
-        agents += 1;
-        return { id: `agent-${agents}`, workspaceId: `ws-${agents}`, status: "running" };
-      },
-      get: async (agentId) => ({ id: agentId, workspaceId: "ws-1", status: "running" }),
-      send: async (_agentId, _messageId, text) => {
-        prompts.push(text);
-      },
-      restore: async () => true,
-      control: async () => {},
-      watch: async () => () => {},
-    },
-    getProviderSnapshot: async () => ({
-      requestId: "req-1",
-      entries: [],
-      generatedAt: new Date().toISOString(),
-    }),
-    refreshProviderSnapshot: async () => {},
-    listProjects: async () => [],
-    validateAgentConfiguration: async () => ({ valid: true }),
+  const prompts = new Map<string, { sent: Promise<string>; send: (prompt: string) => void }>();
+  const promptTo = (agentId: string) => {
+    let entry = prompts.get(agentId);
+    if (entry === undefined) {
+      let send!: (prompt: string) => void;
+      const sent = new Promise<string>((resolve) => {
+        send = resolve;
+      });
+      entry = { sent, send };
+      prompts.set(agentId, entry);
+    }
+    return entry;
   };
-  const executionAuthority: ExecutionAuthority = {
-    leaseGitHubToken: () => Promise.reject(new Error("unused")),
-    revokeLease: async () => {},
-    materialize: async () => ({ env: {} }),
-    canResume: async () => true,
-    onExecutionTerminal: async () => {},
-    recover: async () => {},
-    resourceCounts: () => ({ executionStates: 0, leases: 0, pendingMaterializations: 0 }),
-    stop: async () => {},
-  };
+  const connection = fakeDaemonConnection({
+    prompted: (agentId, prompt) => promptTo(agentId).send(prompt),
+  });
+  const executionAuthority = authorityWithoutCredentials();
   const daemons = createDaemonModule({
     database: fx.database,
     connectionForDaemon: () => connection,
@@ -123,7 +105,7 @@ async function startRun(yaml: string) {
 
   return {
     fx,
-    prompts,
+    promptTo: (agentId: string) => promptTo(agentId).sent,
     steps,
     process,
     run: () => fx.database.findTriggerRunById(accepted.id),
@@ -232,8 +214,7 @@ describe("version 2 step outcomes", () => {
       outcome: "triaged_bug",
       output: { summary: "a bug" },
     });
-    // The launch resolves before the prompt reaches the daemon.
-    await vi.waitFor(() => assert.equal(triage.prompts.at(-1), "triaged_bug: a bug"));
+    assert.equal(await triage.promptTo("agent-2"), "triaged_bug: a bug");
   });
 
   it("reports ok for a step that declares none, whatever its output says", async () => {
