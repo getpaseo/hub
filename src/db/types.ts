@@ -913,6 +913,8 @@ export interface WorkflowAgentCompletionInput {
   executionStatus: "succeeded" | "failed";
   stepStatus: "succeeded" | "failed" | "timed_out";
   result?: unknown;
+  /** The outcome the agent reported. Absent for a step that declares none. */
+  outcome?: string;
   stepOutput?: unknown;
   failureReason?: string;
   deadlineKind?: WorkflowDeadlineKind;

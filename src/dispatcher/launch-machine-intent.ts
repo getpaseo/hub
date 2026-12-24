@@ -1,3 +1,4 @@
+import type { OutcomeIR } from "@getpaseo/workflows";
 import type { IntegrationToolGrants } from "../integration-tools/grants.js";
 import type { AllowedOutput } from "../execution-capabilities/outputs.js";
 import type { TriggerAgentConfig } from "../triggers/index.js";
@@ -56,6 +57,8 @@ export interface LaunchMachineIntent {
   triggerContext: unknown;
   outputContext: unknown;
   outputSchema?: JsonValue;
+  /** The names the agent picks from when it finishes. Absent means it is not asked for one. */
+  outcomes?: readonly OutcomeIR[];
   configurationRevisionId: string;
   deadlineAt?: Date;
 }

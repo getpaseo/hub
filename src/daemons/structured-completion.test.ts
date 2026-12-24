@@ -101,6 +101,7 @@ describe("structured daemon completion", () => {
       output: { repo: "hub" },
     });
     assert.equal(completed.status, "succeeded");
+    assert.deepEqual(completed.result, { status: "succeeded", output: { repo: "hub" } });
     assert.deepEqual((await database.findWorkflowStepRunById(step.id))?.output, { repo: "hub" });
     assert.equal((await database.findTriggerRunById(createdRun.run.id))?.status, "running");
 

@@ -24,6 +24,7 @@ import {
   type OutputExecutorRegistry,
   type OutputToolSchema,
 } from "./outputs.js";
+import { outcomeRefusal } from "../workflows/step-outcome.js";
 
 type JsonSchema = OutputToolSchema;
 
@@ -41,6 +42,7 @@ interface ExecutionCapabilityOptions {
   completeExecution(input: {
     executionId: string;
     token: string;
+    outcome?: string;
     output?: unknown;
   }): Promise<AgentExecutionRecord>;
   now?: () => Date;
@@ -220,7 +222,7 @@ function createExecutionMcpServer(
     { capabilities: { tools: {} } },
   );
   const tools = executionToolDefinitions(
-    execution.launchIntent?.outputSchema,
+    execution.launchIntent ?? {},
     materializedOutputs,
     execution.launchIntent?.tools,
   );
@@ -264,11 +266,16 @@ async function callExecutionTool(
     });
     return toolFailure(withReference("The integration request failed.", failure.requestId));
   }
-  const tool = executionToolDefinitions(
-    execution.launchIntent?.outputSchema,
-    materializedOutputs,
-  ).find((candidate) => candidate.name === toolName);
+  const tool = executionToolDefinitions(execution.launchIntent ?? {}, materializedOutputs).find(
+    (candidate) => candidate.name === toolName,
+  );
   if (!tool) return toolFailure(`Tool ${toolName} not found`);
+  // Before the schema, whose message for a wrong or missing name does not list the names.
+  const outcomes = execution.launchIntent?.outcomes;
+  if (toolName === finishExecutionToolName && outcomes !== undefined) {
+    const refusal = outcomeRefusal(outcomes, args["outcome"]);
+    if (refusal !== undefined) return toolFailure(refusal);
+  }
   const contract =
     toolName === finishExecutionToolName
       ? finishExecutionContract(tool.inputSchema)
@@ -305,9 +312,12 @@ async function finishExecutionCall(
       return toolFailure(requiredOutputsGuidance(missingOutputs));
     }
     const output = Object.hasOwn(args, "output") ? args["output"] : undefined;
+    // Validated above: a string for a step with declared outcomes, absent otherwise.
+    const outcome = typeof args["outcome"] === "string" ? args["outcome"] : undefined;
     const completed = await options.completeExecution({
       executionId: execution.id,
       token,
+      ...(outcome === undefined ? {} : { outcome }),
       ...(output === undefined ? {} : { output }),
     });
     if (completed.status !== "succeeded") {

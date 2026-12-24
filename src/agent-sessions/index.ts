@@ -82,7 +82,7 @@ export class AgentSessions {
         : undefined;
     const dispatched = await this.database.withAdvisoryLock(`agent-session:${lockId}`, async () => {
       const tools = executionToolDefinitions(
-        input.intent.outputSchema,
+        input.intent,
         this.outputs.materialize(input.intent.allowOutputs, input.intent.outputContext),
         input.intent.tools,
       );

@@ -1,3 +1,4 @@
+import type { OutcomeIR } from "@getpaseo/workflows";
 import { Ajv, type ErrorObject, type ValidateFunction } from "ajv";
 import type { JsonValue } from "../config/compiler.js";
 
@@ -19,26 +20,44 @@ export function compileJsonSchema(schema: JsonValue): CompiledJsonSchema {
 
 export function compileFinishExecutionArguments(
   outputSchema: JsonValue | undefined,
+  outcomes: readonly OutcomeIR[] | undefined,
 ): CompiledJsonSchema {
-  return compileJsonSchema(
-    outputSchema === undefined
-      ? { type: "object", properties: {}, additionalProperties: false }
-      : finishExecutionArgumentsSchema(outputSchema),
-  );
+  return compileJsonSchema(finishExecutionArgumentsSchema(outputSchema, outcomes));
 }
 
-function finishExecutionArgumentsSchema(outputSchema: JsonValue): JsonValue {
+// Persistent agent sessions fingerprint this schema, so its shape for a step without outcomes,
+// which includes every single-step trigger, must not move.
+function finishExecutionArgumentsSchema(
+  outputSchema: JsonValue | undefined,
+  outcomes: readonly OutcomeIR[] | undefined,
+): JsonValue {
+  const output = outputSchema === undefined ? undefined : embeddedOutputSchema(outputSchema);
+  if (outcomes === undefined) {
+    return output === undefined
+      ? { type: "object", properties: {}, additionalProperties: false }
+      : {
+          type: "object",
+          required: ["output"],
+          properties: { output },
+          additionalProperties: false,
+        };
+  }
+  const outcome = { type: "string", enum: outcomes.map(({ id }) => id) };
+  return {
+    type: "object",
+    required: output === undefined ? ["outcome"] : ["outcome", "output"],
+    properties: output === undefined ? { outcome } : { outcome, output },
+    additionalProperties: false,
+  };
+}
+
+function embeddedOutputSchema(outputSchema: JsonValue): JsonValue {
   if (!isRecord(outputSchema)) throw new Error("JSON Schema must be an object");
   const embeddedOutput = { ...outputSchema };
   if (embeddedOutput["$id"] === undefined) {
     embeddedOutput["$id"] = FINISH_EXECUTION_OUTPUT_ID;
   }
-  return {
-    type: "object",
-    required: ["output"],
-    properties: { output: embeddedOutput },
-    additionalProperties: false,
-  };
+  return embeddedOutput;
 }
 
 export function formatJsonSchemaErrors(

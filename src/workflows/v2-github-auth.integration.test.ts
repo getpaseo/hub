@@ -229,8 +229,8 @@ async function startHub(
         executionId: step!.agentExecutionId!,
         executionStatus: status,
         stepStatus: status,
-        result: { output: { outcome: "ok" } },
-        stepOutput: { outcome: "ok" },
+        result: { output: {} },
+        stepOutput: {},
         observedAt: world.now,
       });
       await v2Engine.processAvailable();

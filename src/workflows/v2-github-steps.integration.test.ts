@@ -116,9 +116,9 @@ states:
     on:
       ok:
         next: wait_ci
-      max_loops_exceeded:
-        terminal: failed
-        reason: max_loops_exceeded
+    on_max_loops_exceeded:
+      terminal: failed
+      reason: max_loops_exceeded
   wait_ci:
     kind: github.wait_ci
     max_loops: 5
@@ -135,12 +135,12 @@ states:
         next: fix
       dirty_or_behind:
         next: fix
-      timeout:
-        terminal: failed
-        reason: ci_timeout
-      max_loops_exceeded:
-        terminal: failed
-        reason: ci_loops_exceeded
+    on_timeout:
+      terminal: failed
+      reason: ci_timeout
+    on_max_loops_exceeded:
+      terminal: failed
+      reason: ci_loops_exceeded
   merge:
     kind: github.merge_pr
     input:
@@ -263,9 +263,9 @@ describe("Workflows v2 GitHub steps (github.wait_ci, github.merge_pr) & webhook 
         executionStatus: "succeeded",
         stepStatus: "succeeded",
         result: {
-          output: { outcome: "ok", pr_number: 42, head_sha: "sha-attempt-1" },
+          output: { pr_number: 42, head_sha: "sha-attempt-1" },
         },
-        stepOutput: { outcome: "ok", pr_number: 42, head_sha: "sha-attempt-1" },
+        stepOutput: { pr_number: 42, head_sha: "sha-attempt-1" },
         observedAt: currentTime,
       });
       await v2Engine.processAvailable();
@@ -359,9 +359,9 @@ describe("Workflows v2 GitHub steps (github.wait_ci, github.merge_pr) & webhook 
         executionStatus: "succeeded",
         stepStatus: "succeeded",
         result: {
-          output: { outcome: "ok", pr_number: 42, head_sha: "sha-attempt-2" },
+          output: { pr_number: 42, head_sha: "sha-attempt-2" },
         },
-        stepOutput: { outcome: "ok", pr_number: 42, head_sha: "sha-attempt-2" },
+        stepOutput: { pr_number: 42, head_sha: "sha-attempt-2" },
         observedAt: currentTime,
       });
       await v2Engine.processAvailable();
@@ -473,9 +473,9 @@ states:
       dirty_or_behind:
         terminal: failed
         reason: pr_dirty_or_behind
-      timeout:
-        terminal: failed
-        reason: ci_timeout
+    on_timeout:
+      terminal: failed
+      reason: ci_timeout
   merge:
     kind: github.merge_pr
     input:
@@ -702,9 +702,9 @@ states:
       dirty_or_behind:
         terminal: failed
         reason: dirty
-      timeout:
-        terminal: failed
-        reason: timeout
+    on_timeout:
+      terminal: failed
+      reason: timeout
   merge:
     kind: github.merge_pr
     input:
@@ -1025,8 +1025,8 @@ states:
         terminal: failed
       dirty_or_behind:
         terminal: failed
-      timeout:
-        terminal: failed
+    on_timeout:
+      terminal: failed
 `;
       const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
 
@@ -1196,6 +1196,8 @@ states:
     on:
       green:
         terminal: done
+      "*":
+        terminal: failed
 `);
       assert.ok(
         err2.issues.some((i) =>
@@ -1223,6 +1225,8 @@ states:
     on:
       merged:
         terminal: done
+      "*":
+        terminal: failed
 `);
       assert.ok(
         err3.issues.some(
@@ -1257,6 +1261,8 @@ states:
     on:
       merged:
         terminal: done
+      "*":
+        terminal: failed
 `);
       assert.ok(err4.issues.some((i) => i.path.join(".") === "states.s1.input.repo"));
       assert.ok(err4.issues.some((i) => i.path.join(".") === "states.s1.input.method"));
@@ -1284,6 +1290,8 @@ states:
     on:
       merged:
         terminal: done
+      "*":
+        terminal: failed
 `);
       assert.ok(
         err5.issues.some(
@@ -1325,8 +1333,8 @@ states:
         terminal: failed
       dirty_or_behind:
         terminal: failed
-      timeout:
-        terminal: failed
+    on_timeout:
+      terminal: failed
 `;
       const deployed = await fx.triggerStore.save({
         yaml: v1LabelYaml,
@@ -1413,8 +1421,8 @@ states:
         terminal: failed
       dirty_or_behind:
         terminal: failed
-      timeout:
-        terminal: failed
+    on_timeout:
+      terminal: failed
 `,
         userId: fx.userId,
       });

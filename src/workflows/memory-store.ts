@@ -103,7 +103,6 @@ function mapWorkflowStatusToDb(status: WorkflowRunStatus): AcceptedTriggerRunRec
 
 function mapStepStatusToAttempt(status: WorkflowStepRunRecord["status"]): StepAttemptStatus {
   if (status === "succeeded") return "completed";
-  if (status === "timed_out") return "failed";
   if (status === "pending") return "running";
   return status;
 }

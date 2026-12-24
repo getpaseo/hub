@@ -24,7 +24,7 @@ import {
 } from "./schemas.js";
 import { buildWaitCiKey, matchesWaitCiEvent } from "./webhook-match.js";
 
-export const WAIT_CI_OUTCOMES = ["green", "red", "dirty_or_behind", "timeout"] as const;
+export const WAIT_CI_OUTCOMES = ["green", "red", "dirty_or_behind"] as const;
 
 const PASSING_CHECK_CONCLUSIONS = new Set(["success", "neutral", "skipped", "stale"]);
 

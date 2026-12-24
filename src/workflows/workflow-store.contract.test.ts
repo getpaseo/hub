@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createWorkflowEngine } from "@getpaseo/workflows";
+import { compileWorkflowObject } from "@getpaseo/workflows/yaml";
 import { afterEach, describe, it } from "vitest";
 import { createMemoryDatabase } from "../db/memory.js";
 import { createDatabase } from "../db/pg.js";
@@ -216,11 +218,142 @@ async function acceptThenPromoteQueuedRun(
   };
 }
 
+/** A gate whose timeout ends the run `done`; a `failed` run means the timeout was misread. */
+const TIMED_GATE = compileWorkflowObject({
+  name: "wf-timed",
+  on: { "manual.run": {} },
+  initial: "step_a",
+  states: {
+    step_a: {
+      kind: "gate",
+      title: "Approve?",
+      choices: [{ id: "yes", label: "Yes" }],
+      timeout: "1h",
+      on: { yes: { terminal: "failed" } },
+      on_timeout: { terminal: "done" },
+    },
+  },
+});
+
+/** A step whose condition never holds, so the engine records it as skipped. */
+const SKIPPED_STEP = compileWorkflowObject({
+  name: "wf-skipped",
+  on: { "manual.run": {} },
+  initial: "step_a",
+  states: {
+    step_a: {
+      kind: "gate",
+      title: "Approve?",
+      choices: [{ id: "yes", label: "Yes" }],
+      when: "false",
+      on: { yes: { terminal: "failed" } },
+      on_skipped: { terminal: "done" },
+    },
+  },
+});
+
 function registerWorkflowStoreContractSuite(
   name: string,
   createFixture: () => Promise<ContractFixture>,
 ) {
   describe(`WorkflowStore contract (${name})`, () => {
+    it("reads a timed-out attempt back as timed_out, so resuming takes the timeout route", async () => {
+      const fx = await createFixture();
+      try {
+        const now = new Date("2026-10-01T12:00:00.000Z");
+        const receipt = await fx.persistReceipt("contract-timeout", now);
+        const store = fx.database.workflowStore({
+          organizationId: fx.organizationId,
+          projectId: fx.projectId,
+          configurationRevisionId: fx.configurationRevisionId,
+          defaultReceiptId: receipt,
+        });
+        const accepted = await store.acceptRun({
+          workflowId: TIMED_GATE.id,
+          initialState: "step_a",
+          subjectData: {},
+          onConflict: "ignore",
+          inputs: {},
+          now,
+        });
+        assert.equal(accepted.action, "started");
+        const runId = accepted.run.id;
+        const attempt = await store.beginStepAttempt({
+          runId,
+          stepId: "step_a",
+          incrementLoop: false,
+          now,
+        });
+        // The process stopped after the timeout was recorded and before the run moved on.
+        await store.completeStepAttempt({
+          runId,
+          attemptId: attempt.id,
+          status: "timed_out",
+          now,
+        });
+        await store.transitionRun({
+          runId,
+          status: "paused",
+          pausedFromStatus: "waiting",
+          now,
+        });
+        const [stored] = (await store.loadRun(runId))?.attempts ?? [];
+        assert.equal(stored?.status, "timed_out");
+        assert.equal(stored?.outcome, undefined);
+
+        const engine = createWorkflowEngine({
+          store,
+          runner: {
+            start: () => Promise.reject(new Error("no agent step")),
+            cancel: async () => {},
+          },
+          gates: { onGateOpened: async () => {} },
+          integrations: [],
+          clock: { now: () => now },
+          workflows: [TIMED_GATE],
+        });
+        const resumed = await engine.resume(runId);
+
+        assert.equal(resumed.status, "done");
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("stores a skipped attempt without an outcome", async () => {
+      const fx = await createFixture();
+      try {
+        const now = new Date("2026-10-01T12:00:00.000Z");
+        const receipt = await fx.persistReceipt("contract-skip", now);
+        const store = fx.database.workflowStore({
+          organizationId: fx.organizationId,
+          projectId: fx.projectId,
+          configurationRevisionId: fx.configurationRevisionId,
+          defaultReceiptId: receipt,
+        });
+        const engine = createWorkflowEngine({
+          store,
+          runner: {
+            start: () => Promise.reject(new Error("no agent step")),
+            cancel: async () => {},
+          },
+          gates: { onGateOpened: async () => {} },
+          integrations: [],
+          clock: { now: () => now },
+          workflows: [SKIPPED_STEP],
+        });
+
+        const run = await engine.start({ workflowId: SKIPPED_STEP.id });
+
+        assert.equal(run.status, "done");
+        const [stored] = (await store.loadRun(run.id))?.attempts ?? [];
+        assert.equal(stored?.status, "skipped");
+        assert.equal(stored?.outcome, undefined);
+      } finally {
+        await fx.close();
+      }
+    });
+
     it("enforces idempotent receipt acceptance, indexed receipt lookup, and subject conflict policies", async () => {
       const fx = await createFixture();
       try {

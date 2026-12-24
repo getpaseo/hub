@@ -10,6 +10,7 @@ import {
   JsonObjectSchema,
   MOCK_OUTPUT_JSON_SCHEMA,
   MOCK_WAIT_INPUT_JSON_SCHEMA,
+  MOCK_WAIT_OUTCOMES,
   MockWaitInputSchema,
   type MockSignalRequest,
 } from "./schemas.js";
@@ -46,7 +47,7 @@ export function createMockWaitStep(): HubIntegrationStepSpec {
   return {
     inputSchema: MOCK_WAIT_INPUT_JSON_SCHEMA,
     outputSchema: MOCK_OUTPUT_JSON_SCHEMA,
-    outcomes: ["timeout"],
+    outcomes: MOCK_WAIT_OUTCOMES,
     matchesWaitEvent: matchesMockWaitEvent,
 
     async execute(rawInput: JsonObject): Promise<IntegrationStepExecuteResult> {
@@ -77,15 +78,6 @@ export function createMockWaitStep(): HubIntegrationStepSpec {
         status: "completed",
         outcome: rawOutcome,
         output,
-      };
-    },
-
-    onTimeout(rawInput: JsonObject): IntegrationStepEventResult {
-      const input = MockWaitInputSchema.parse(rawInput);
-      return {
-        status: "completed",
-        outcome: input.timeout_outcome ?? "timeout",
-        output: { timed_out: true },
       };
     },
   };

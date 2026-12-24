@@ -67,6 +67,26 @@ export interface CreateGitHubWorkflowIntegrationOptions {
   readonly credentials?: GitHubWorkflowCredentials;
 }
 
+const UNCONFIGURED_CLIENT: GitHubWorkflowApiClient = {
+  getPullRequest: rejectUnconfigured,
+  listCheckRuns: rejectUnconfigured,
+  getCombinedStatus: rejectUnconfigured,
+  mergePullRequest: rejectUnconfigured,
+  deleteBranch: rejectUnconfigured,
+};
+
+function rejectUnconfigured(): Promise<never> {
+  return Promise.reject(new Error("GitHub is not configured on this Hub"));
+}
+
+/**
+ * The integration as deploy validation reads it: the same steps and outcomes, on a Hub with or
+ * without GitHub configured. Its steps cannot run.
+ */
+export function describeGitHubWorkflowIntegration(): HubWorkflowIntegration {
+  return createGitHubWorkflowIntegration({ client: UNCONFIGURED_CLIENT });
+}
+
 /**
  * First-party GitHub workflow integration implementing `@getpaseo/workflows`'s
  * `WorkflowIntegration` contract (`github.wait_ci` and `github.merge_pr`).

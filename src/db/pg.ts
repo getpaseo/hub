@@ -10,10 +10,7 @@ import {
   type HubWorkflowStoreScope,
   type SerializedNormalizedEvent,
 } from "../workflows/hub-store.js";
-import {
-  extractWorkflowStepOutcome,
-  isTerminalWorkflowStepStatus,
-} from "../workflows/step-context.js";
+import { isTerminalWorkflowStepStatus } from "../workflows/step-context.js";
 import { acceptWorkflowRun } from "./workflow-intake.js";
 import { randomUUID } from "node:crypto";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
@@ -5906,7 +5903,6 @@ async function finishWorkflowStepAndRun(
   if (run.workflow_version === 2) {
     // Keep workflow_step_runs.status = 'running' so @getpaseo/workflows's completeAgentStep
     // reconciles the completion natively against real DB state without wrapper hacks.
-    const outcome = extractWorkflowStepOutcome(input);
     const updated = await client.query<{ id: string }>(
       `update workflow_step_runs
        set output = $2, outcome = $3, failure_reason = $4,
@@ -5916,7 +5912,7 @@ async function finishWorkflowStepAndRun(
       [
         step.id,
         input.stepOutput !== undefined ? input.stepOutput : (input.result ?? null),
-        outcome,
+        input.outcome ?? null,
         input.failureReason ?? null,
         input.deadlineKind ?? null,
       ],

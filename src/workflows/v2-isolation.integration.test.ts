@@ -160,8 +160,8 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
         executionId: planStep.agentExecutionId,
         executionStatus: "succeeded",
         stepStatus: "succeeded",
-        result: { output: { outcome: "ok", summary: "built plan A", pr_number: 42 } },
-        stepOutput: { outcome: "ok", summary: "built plan A", pr_number: 42 },
+        result: { output: { summary: "built plan A", pr_number: 42 } },
+        stepOutput: { summary: "built plan A", pr_number: 42 },
         observedAt: currentTime,
       });
 
@@ -194,8 +194,8 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
         executionId: implStep.agentExecutionId,
         executionStatus: "succeeded",
         stepStatus: "succeeded",
-        result: { output: { outcome: "ok" } },
-        stepOutput: { outcome: "ok" },
+        result: { output: {} },
+        stepOutput: {},
         observedAt: currentTime,
       });
 
@@ -250,8 +250,8 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
         executionId: badPrSteps[0]!.agentExecutionId!,
         executionStatus: "succeeded",
         stepStatus: "succeeded",
-        result: { output: { outcome: "ok", summary: "no pr number" } },
-        stepOutput: { outcome: "ok", summary: "no pr number" },
+        result: { output: { summary: "no pr number" } },
+        stepOutput: { summary: "no pr number" },
         observedAt: currentTime,
       });
       await v2Engine.processAvailable();
@@ -454,14 +454,15 @@ states:
     agent:
       provider: codex
     prompt: "Fix attempt"
+    outcomes: [retry, ok]
     on:
       retry:
         next: fix
-      max_loops_exceeded:
-        terminal: failed
-        reason: max_loops_reached
       ok:
         terminal: done
+    on_max_loops_exceeded:
+      terminal: failed
+      reason: max_loops_reached
 `;
       const { trigger: loopTrigger } = await fx.triggerStore.save({
         yaml: loopingYaml,
@@ -507,8 +508,9 @@ states:
           executionId: latest.agentExecutionId!,
           executionStatus: "succeeded",
           stepStatus: "succeeded",
-          result: { output: { outcome: "retry" } },
-          stepOutput: { outcome: "retry" },
+          outcome: "retry",
+          result: { outcome: "retry" },
+          stepOutput: {},
           observedAt: currentTime,
         });
         await v2Engine.processAvailable();
@@ -612,8 +614,8 @@ states:
         executionId: q1Steps[0]!.agentExecutionId!,
         executionStatus: "succeeded",
         stepStatus: "succeeded",
-        result: { output: { outcome: "ok" } },
-        stepOutput: { outcome: "ok" },
+        result: { output: {} },
+        stepOutput: {},
         observedAt: currentTime,
       });
       await v2Engine.processAvailable();
@@ -1564,7 +1566,7 @@ states:
         attemptId: step1.id,
         status: "completed",
         outcome: "ok",
-        output: { outcome: "ok" },
+        output: {},
         now: currentTime,
       });
       assert.equal(afterComplete.status, "cancelled");
@@ -1690,8 +1692,8 @@ states:
         executionId: step2!.agentExecutionId!,
         executionStatus: "succeeded",
         stepStatus: "succeeded",
-        result: { output: { outcome: "ok" } },
-        stepOutput: { outcome: "ok" },
+        result: { output: {} },
+        stepOutput: {},
         observedAt: currentTime,
       });
       // Run 2 was NOT terminated outside v2-engine; wakeup drives clean engine cancel + dequeue Run 3.
