@@ -1180,7 +1180,8 @@ export class DaemonDispatchLifecycle {
       {
         stepStatus: "succeeded",
         ...outcome,
-        stepOutput: structuredOutput ?? { status: "succeeded" },
+        // `null` is output the agent supplied.
+        stepOutput: structuredOutput === undefined ? { status: "succeeded" } : structuredOutput,
       },
     );
     if (!transition.transitioned) {

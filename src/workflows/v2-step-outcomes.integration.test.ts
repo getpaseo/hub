@@ -254,6 +254,31 @@ ${AGENT_TARGET}
     assert.deepEqual(step?.output, { status: "succeeded" });
     assert.equal((await verdict.run())?.status, "succeeded");
   });
+
+  it("keeps a null output the agent supplied", async () => {
+    const lookup = await startRun(`version: 2
+name: nullable-output
+on:
+  manual.run: {}
+initial: lookup
+states:
+  lookup:
+    kind: agent
+${AGENT_TARGET}
+    prompt: Look up
+    output:
+      type: [object, "null"]
+    on:
+      ok:
+        terminal: done
+`);
+
+    await lookup.finish({ output: null });
+
+    const [step] = await lookup.steps();
+    assert.equal(step?.output, null);
+    assert.equal((await lookup.run())?.status, "succeeded");
+  });
 });
 
 function githubWorkflow(routes: { waitCi: string; merge: string }) {
