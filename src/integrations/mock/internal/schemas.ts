@@ -21,6 +21,11 @@ const NonEmptyStringSchema = z
   .string()
   .refine((value) => value.trim().length > 0, "must be a non-empty string");
 
+// An integration lists what it can report, so a script picks from the outcomes of the steps the
+// mock stands in for: `github.merge_pr` for `mock.step`, `github.wait_ci` for `mock.wait`.
+export const MOCK_STEP_OUTCOMES = ["ok", "merged", "head_moved", "conflict"] as const;
+export const MOCK_WAIT_OUTCOMES = ["green", "red", "dirty_or_behind"] as const;
+
 const AttemptNumberSchema = z.union([
   z.number().int().positive(),
   z
@@ -31,8 +36,8 @@ const AttemptNumberSchema = z.union([
 
 export const MockStepInputSchema = z
   .object({
-    outcome: NonEmptyStringSchema.optional(),
-    outcomes_by_attempt: z.array(NonEmptyStringSchema).optional(),
+    outcome: z.enum(MOCK_STEP_OUTCOMES).optional(),
+    outcomes_by_attempt: z.array(z.enum(MOCK_STEP_OUTCOMES)).optional(),
     output: JsonObjectSchema.optional(),
     outputs_by_attempt: z.array(JsonObjectSchema).optional(),
     attempt: AttemptNumberSchema.optional(),
@@ -44,7 +49,6 @@ export type MockStepInput = z.infer<typeof MockStepInputSchema>;
 export const MockWaitInputSchema = z
   .object({
     wait_key: NonEmptyStringSchema,
-    timeout_outcome: NonEmptyStringSchema.optional(),
   })
   .strict();
 
@@ -53,7 +57,7 @@ export type MockWaitInput = z.infer<typeof MockWaitInputSchema>;
 export const MockSignalRequestSchema = z
   .object({
     waitKey: NonEmptyStringSchema,
-    outcome: NonEmptyStringSchema,
+    outcome: z.enum(MOCK_WAIT_OUTCOMES),
     output: JsonObjectSchema.optional(),
   })
   .strict();
@@ -64,10 +68,10 @@ export const MOCK_STEP_INPUT_JSON_SCHEMA: JsonSchema = {
   type: "object",
   additionalProperties: false,
   properties: {
-    outcome: { type: "string", minLength: 1 },
+    outcome: { type: "string", enum: [...MOCK_STEP_OUTCOMES] },
     outcomes_by_attempt: {
       type: "array",
-      items: { type: "string", minLength: 1 },
+      items: { type: "string", enum: [...MOCK_STEP_OUTCOMES] },
     },
     output: { type: "object" },
     outputs_by_attempt: {
@@ -89,7 +93,6 @@ export const MOCK_WAIT_INPUT_JSON_SCHEMA: JsonSchema = {
   required: ["wait_key"],
   properties: {
     wait_key: { type: "string", minLength: 1 },
-    timeout_outcome: { type: "string", minLength: 1 },
   },
 };
 

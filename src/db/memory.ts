@@ -10,10 +10,7 @@ import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js
 import { linearConnectionRequiresReauthorization } from "../providers/linear/client.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "../workflows/hub-store.js";
 import { MemoryWorkflowStore } from "../workflows/memory-store.js";
-import {
-  extractWorkflowStepOutcome,
-  isTerminalWorkflowStepStatus,
-} from "../workflows/step-context.js";
+import { isTerminalWorkflowStepStatus } from "../workflows/step-context.js";
 import type {
   AgentExecutionRecord,
   AgentExecutionOutputAttempt,
@@ -994,8 +991,8 @@ class MemoryDatabase implements Database {
     if (step.status !== "running") return;
     const updatedStep: WorkflowStepRunRecord = {
       ...step,
-      output: freezeEvidence(input.stepOutput !== undefined ? input.stepOutput : input.result),
-      outcome: extractWorkflowStepOutcome(input),
+      output: freezeEvidence(input.stepOutput),
+      outcome: input.outcome ?? null,
       failureReason: input.failureReason ?? null,
       deadlineKind: input.deadlineKind ?? step.deadlineKind,
     };
@@ -1028,7 +1025,7 @@ class MemoryDatabase implements Database {
     const updatedStep: WorkflowStepRunRecord = {
       ...step,
       status: input.stepStatus,
-      output: freezeEvidence(input.stepOutput !== undefined ? input.stepOutput : input.result),
+      output: freezeEvidence(input.stepOutput),
       failureReason: input.failureReason ?? null,
       deadlineKind: input.deadlineKind ?? step.deadlineKind,
       completedAt: now,

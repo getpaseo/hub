@@ -1,6 +1,7 @@
 import { integrationToolDefinitions } from "../integration-tools/index.js";
 import type { IntegrationToolGrants } from "../integration-tools/grants.js";
 import type { JsonValue } from "../config/compiler.js";
+import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { compileFinishExecutionArguments } from "../workflows/json-schema.js";
 
 export interface AllowedOutput {
@@ -51,7 +52,15 @@ export interface MaterializedOutputCapability {
 
 export const finishExecutionToolName = "finish_execution" as const;
 
-function finishExecutionToolDescription(outputSchema: JsonValue | undefined): string {
+/** What the finish call of one execution asks for. */
+export type FinishContract = Pick<LaunchMachineIntent, "outputSchema" | "outcomes">;
+
+function finishExecutionToolDescription({ outputSchema, outcomes }: FinishContract): string {
+  if (outcomes !== undefined) {
+    return outputSchema === undefined
+      ? "Completes this execution with one of the declared outcomes."
+      : "Completes this execution with one of the declared outcomes and records the configured structured output.";
+  }
   return outputSchema === undefined
     ? "Completes this execution and records its optional structured output."
     : "Completes this execution and records the configured structured output.";
@@ -154,15 +163,17 @@ export class OutputExecutorRegistry {
 }
 
 export function executionToolDefinitions(
-  outputSchema: JsonValue | undefined,
+  finish: FinishContract,
   materializedOutputs: readonly MaterializedOutputCapability[],
   grants?: IntegrationToolGrants,
 ): readonly OutputToolDefinition[] {
   return [
     {
       name: finishExecutionToolName,
-      description: finishExecutionToolDescription(outputSchema),
-      inputSchema: toolSchema(compileFinishExecutionArguments(outputSchema).schema),
+      description: finishExecutionToolDescription(finish),
+      inputSchema: toolSchema(
+        compileFinishExecutionArguments(finish.outputSchema, finish.outcomes).schema,
+      ),
     },
     ...materializedOutputs.map(({ declaration, capability }) => ({
       name: capability.tool.name,

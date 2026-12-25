@@ -36,6 +36,7 @@ import {
   isRecoverablePreHandoffExecution,
   readFailureReason,
 } from "./step-context.js";
+import { reportedOutcome } from "./step-outcome.js";
 
 const DEFAULT_STEP_MAX_RUNTIME_MS = 60 * 60_000;
 const DEFAULT_STEP_IDLE_TIMEOUT_MS = 10 * 60_000;
@@ -617,6 +618,7 @@ function assembleLaunchMachineIntent(input: {
     ...(secretEnvKeys.length === 0 ? {} : { secretEnvKeys }),
     workflowStepRunId: stepRun.id,
     ...(outputSchema === undefined ? {} : { outputSchema }),
+    ...(request.outcomes === undefined ? {} : { outcomes: request.outcomes }),
     deadlineAt,
   };
 }
@@ -766,11 +768,10 @@ function completedResultFromExecution(
     resultObj !== undefined && isRecord(resultObj["output"])
       ? toWorkflowJsonObject(resultObj["output"])
       : undefined;
-  const outcome =
-    output !== undefined && typeof output["outcome"] === "string" ? output["outcome"] : "ok";
+  const outcome = reportedOutcome(execution.result);
   return {
     status: "completed",
-    outcome,
+    ...(outcome === undefined ? {} : { outcome }),
     ...(output === undefined ? {} : { output }),
   };
 }

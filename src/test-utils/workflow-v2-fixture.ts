@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onTestFinished } from "vitest";
 import { createDatabase } from "../db/pg.js";
-import { embeddedDatabaseRuntime } from "../db/runtime/index.js";
+import { type DatabaseRuntime, embeddedDatabaseRuntime } from "../db/runtime/index.js";
 import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
 import { EntitlementsService } from "../entitlements/service.js";
 import { OrganizationTriggerStore } from "../triggers/store.js";
@@ -27,6 +27,24 @@ export async function createWorkflowV2Fixture({
   const database = createDatabase(runtime, locks);
   const entitlements = new EntitlementsService(database, { seats: async () => 0 });
 
+  const seeded = await addOrganization({ runtime, database }, daemonCredentialVerifier);
+
+  return {
+    runtime,
+    database,
+    entitlements,
+    ...seeded,
+    close: () => database.close(),
+  };
+}
+
+/**
+ * Another organization in the same database, with its own member and `devbox` daemon.
+ */
+export async function addOrganization(
+  { runtime, database }: { runtime: DatabaseRuntime; database: ReturnType<typeof createDatabase> },
+  daemonCredentialVerifier = `cred-${randomUUID()}`,
+) {
   const organizationId = `org_${randomUUID()}`;
   const userId = `user_${randomUUID()}`;
   const daemonId = randomUUID();
@@ -72,16 +90,7 @@ export async function createWorkflowV2Fixture({
     validateAgentConfiguration: async () => ({ valid: true as const }),
   });
 
-  return {
-    runtime,
-    database,
-    entitlements,
-    triggerStore,
-    organizationId,
-    userId,
-    daemonId,
-    close: () => database.close(),
-  };
+  return { organizationId, userId, daemonId, triggerStore };
 }
 
 export type WorkflowV2Fixture = Awaited<ReturnType<typeof createWorkflowV2Fixture>>;

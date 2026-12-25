@@ -6,6 +6,7 @@ import type {
 import {
   MOCK_OUTPUT_JSON_SCHEMA,
   MOCK_STEP_INPUT_JSON_SCHEMA,
+  MOCK_STEP_OUTCOMES,
   MockStepInputSchema,
 } from "./schemas.js";
 
@@ -13,7 +14,7 @@ export function createMockStep(): HubIntegrationStepSpec {
   return {
     inputSchema: MOCK_STEP_INPUT_JSON_SCHEMA,
     outputSchema: MOCK_OUTPUT_JSON_SCHEMA,
-    outcomes: ["ok"],
+    outcomes: MOCK_STEP_OUTCOMES,
 
     async execute(
       rawInput: JsonObject,

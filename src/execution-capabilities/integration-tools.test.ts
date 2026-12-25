@@ -189,7 +189,7 @@ describe("Scoped integration tools through Hub MCP", () => {
           toolPolicy: { preapproved: [] },
         },
         capabilityTokenHash: tokenHash,
-        tools: executionToolDefinitions(undefined, [], grants),
+        tools: executionToolDefinitions({}, [], grants),
       });
       await database.attachExecutionToSession(executionId, sessionId);
       await database.attachExecutionToSession(readOnlyId, sessionId);

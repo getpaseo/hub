@@ -176,42 +176,47 @@ states:
     on:
       ok:
         next: fix
+      "*":
+        terminal: failed
   fix:
     kind: mock.step
     max_loops: 3
     input:
-      outcomes_by_attempt: [draft, ready]
+      outcomes_by_attempt: [conflict, ok]
       output:
         repo: getpaseo/paseo
       outputs_by_attempt:
         - sha: sha-attempt-1
         - sha: sha-attempt-2
     on:
-      draft:
+      conflict:
         next: wait_ci
-      ready:
+      ok:
         next: wait_ci
-      max_loops_exceeded:
+      "*":
         terminal: failed
-        reason: max_loops_exceeded
+    on_max_loops_exceeded:
+      terminal: failed
+      reason: max_loops_exceeded
   wait_ci:
     kind: mock.wait
     max_loops: 5
     timeout: 30m
     input:
       wait_key: "ci:pr-\${{ inputs.pr }}"
-      timeout_outcome: ci_timed_out
     on:
       red:
         next: fix
       green:
         next: cooldown
-      ci_timed_out:
-        terminal: failed
-        reason: ci_timed_out
-      max_loops_exceeded:
-        terminal: failed
-        reason: wait_loops_exceeded
+      dirty_or_behind:
+        next: fix
+    on_timeout:
+      terminal: failed
+      reason: ci_timed_out
+    on_max_loops_exceeded:
+      terminal: failed
+      reason: wait_loops_exceeded
   cooldown:
     kind: sleep
     duration: 1s
@@ -227,6 +232,8 @@ states:
     on:
       merged:
         terminal: done
+      "*":
+        terminal: failed
 `;
 
 async function expectTriggerDocumentError(
@@ -403,9 +410,9 @@ describe("Workflows v2 mock integration (PGlite)", () => {
         })),
         [
           { stepId: "triage", attempt: 1, status: "succeeded", outcome: "ok" },
-          { stepId: "fix", attempt: 1, status: "succeeded", outcome: "draft" },
+          { stepId: "fix", attempt: 1, status: "succeeded", outcome: "conflict" },
           { stepId: "wait_ci", attempt: 1, status: "succeeded", outcome: "red" },
-          { stepId: "fix", attempt: 2, status: "succeeded", outcome: "ready" },
+          { stepId: "fix", attempt: 2, status: "succeeded", outcome: "ok" },
           { stepId: "wait_ci", attempt: 2, status: "succeeded", outcome: "green" },
           { stepId: "cooldown", attempt: 1, status: "succeeded", outcome: "done" },
           { stepId: "merge", attempt: 1, status: "succeeded", outcome: "merged" },
@@ -464,7 +471,7 @@ describe("Workflows v2 mock integration (PGlite)", () => {
     }
   });
 
-  it("completes mock.wait with timeout_outcome and { timed_out: true } on real timeout", async () => {
+  it("stores a timed-out mock.wait as timed_out, with no outcome, and takes on_timeout", async () => {
     const fx = await createMockIntegrationHarness({ enableTestWorkflowIntegration: true });
     try {
       await fx.installFactory();
@@ -486,8 +493,8 @@ describe("Workflows v2 mock integration (PGlite)", () => {
 
       const steps = await fx.database.listWorkflowStepRunsForTriggerRun(triggerRunId);
       const waitStep = steps.find((s) => s.stepId === "wait_ci");
-      assert.equal(waitStep?.outcome, "ci_timed_out");
-      assert.deepEqual(waitStep?.output, { timed_out: true });
+      assert.equal(waitStep?.status, "timed_out");
+      assert.equal(waitStep?.outcome, null);
     } finally {
       await fx.close();
     }
@@ -508,7 +515,7 @@ states:
       github:
         connection: gh
     on:
-      ok: done
+      "*": done
 `;
       const authError = await expectTriggerDocumentError(fx.triggerStoreA.validate(badAuthYaml));
       assert.ok(
@@ -617,8 +624,8 @@ states:
       const r2Fix1 = (await fx.database.listWorkflowStepRunsForTriggerRun(r2.id)).find(
         (s) => s.stepId === "fix" && s.attempt === 1,
       );
-      assert.equal(r1Fix2?.outcome, "ready");
-      assert.equal(r2Fix1?.outcome, "draft");
+      assert.equal(r1Fix2?.outcome, "ok");
+      assert.equal(r2Fix1?.outcome, "conflict");
     } finally {
       await fx.close();
     }

@@ -1,9 +1,5 @@
 import type { JsonPrimitive } from "../config/compiler.js";
-import type {
-  AgentExecutionRecord,
-  WorkflowAgentCompletionInput,
-  WorkflowStepRunRecord,
-} from "../db/types.js";
+import type { AgentExecutionRecord, WorkflowStepRunRecord } from "../db/types.js";
 
 /** Narrow runtime object check excluding `null` and arrays. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -52,18 +48,4 @@ export function isTerminalWorkflowStepStatus(status: WorkflowStepRunRecord["stat
     status === "cancelled" ||
     status === "skipped"
   );
-}
-
-/** Extract the explicit step outcome string from step completion output, defaulting to `"ok"`. */
-export function extractWorkflowStepOutcome(
-  input: Pick<WorkflowAgentCompletionInput, "stepStatus" | "stepOutput" | "result">,
-): string | null {
-  if (input.stepStatus !== "succeeded") return null;
-  for (const candidate of [input.stepOutput, input.result]) {
-    if (isRecord(candidate)) {
-      const outcome = candidate["outcome"];
-      if (typeof outcome === "string" && outcome.length > 0) return outcome;
-    }
-  }
-  return "ok";
 }

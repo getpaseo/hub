@@ -32,6 +32,12 @@ const RpcResponseSchema = z
   })
   .passthrough();
 const ToolResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
+function toolText(result: unknown): { isError: boolean; text: string } {
+  const parsed = ToolResultSchema.extend({
+    content: z.array(z.object({ text: z.string() })),
+  }).parse(result);
+  return { isError: parsed.isError === true, text: parsed.content[0]?.text ?? "" };
+}
 const ToolsListSchema = z
   .object({
     tools: z.array(z.object({ name: z.string(), inputSchema: z.unknown() }).passthrough()),
@@ -184,20 +190,14 @@ describe("execution capability MCP boundary", () => {
   );
 
   it("advertises only granted integration actions beside existing Hub tools", async () => {
-    const fixture = await capabilityFixture(
-      undefined,
-      "succeeded",
-      1,
-      undefined,
-      false,
-      [],
-      replyOutputTool,
-      [],
-      {
-        slack: { connection: "workspace-slack", actions: ["post"], channels: ["CALLOWED"] },
-        discord: { connection: "community-discord", actions: ["read"], channels: ["123"] },
+    const fixture = await capabilityFixture({
+      declared: {
+        tools: {
+          slack: { connection: "workspace-slack", actions: ["post"], channels: ["CALLOWED"] },
+          discord: { connection: "community-discord", actions: ["read"], channels: ["123"] },
+        },
       },
-    );
+    });
     const response = await fixture.call("tools/list");
     assert.deepEqual(
       ToolsListSchema.parse(response.result).tools.map(({ name }) => name),
@@ -218,7 +218,7 @@ describe("execution capability MCP boundary", () => {
   });
 
   it("allows an event-native reply to be sent repeatedly without a synthetic cap", async () => {
-    const fixture = await capabilityFixture(undefined, "succeeded", null);
+    const fixture = await capabilityFixture({ maxReplies: null });
 
     for (const content of ["Starting.", "Still working.", "Done."]) {
       const response = await fixture.call("tools/call", {
@@ -236,11 +236,13 @@ describe("execution capability MCP boundary", () => {
   });
 
   it("renders the structured execution MCP contract exposed by the server", async () => {
-    const fixture = await capabilityFixture(undefined, "succeeded", 1, {
-      type: "object",
-      additionalProperties: false,
-      required: ["repo"],
-      properties: { repo: { type: "string", enum: ["paseo", "hub"] } },
+    const fixture = await capabilityFixture({
+      outputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["repo"],
+        properties: { repo: { type: "string", enum: ["paseo", "hub"] } },
+      },
     });
     const endpoint = await serveFixture(fixture);
     const client = new Client({ name: "paseo-hub-test", version: "1.0.0" });
@@ -293,7 +295,7 @@ describe("execution capability MCP boundary", () => {
 
   it("flushes a successful MCP response without reconciling the pending archive", async () => {
     let responseFinished = false;
-    const fixture = await capabilityFixture(undefined, "succeeded", 1, undefined, true);
+    const fixture = await capabilityFixture({ autoArchive: true });
     const endpoint = await serveFixture(fixture);
     const observeFinish = (_request: IncomingMessage, response: ServerResponse) => {
       response.once("finish", () => {
@@ -331,7 +333,7 @@ describe("execution capability MCP boundary", () => {
   });
 
   it("closes the MCP server on response abort while leaving the archive pending", async () => {
-    const fixture = await capabilityFixture(undefined, "succeeded", 1, undefined, true);
+    const fixture = await capabilityFixture({ autoArchive: true });
     let releaseBody!: () => void;
     const bodyRelease = new Promise<void>((resolve) => {
       releaseBody = resolve;
@@ -437,7 +439,9 @@ describe("execution capability MCP boundary", () => {
         },
       },
     };
-    const fixture = await capabilityFixture(() => Promise.resolve(), "succeeded", 1, schema);
+    const fixture = await capabilityFixture({
+      outputSchema: schema,
+    });
     const tools = await fixture.call("tools/list");
     const tool = ToolsListSchema.parse(tools.result).tools.find(
       (candidate) => candidate.name === "finish_execution",
@@ -546,8 +550,139 @@ describe("execution capability MCP boundary", () => {
     ]);
   });
 
+  // A step without declared outcomes, which is every single-step trigger, is served the same bytes
+  // it was before steps could declare outcomes. Change these strings only to change that contract.
+  it.each([
+    {
+      name: "without an output schema",
+      schema: undefined,
+      tool: '{"name":"finish_execution","description":"Completes this execution and records its optional structured output.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}',
+      args: {},
+      completion: {},
+    },
+    {
+      name: "with an output schema",
+      schema: { type: "object", properties: { outcome: { type: "string" } } },
+      tool: '{"name":"finish_execution","description":"Completes this execution and records the configured structured output.","inputSchema":{"type":"object","required":["output"],"properties":{"output":{"type":"object","properties":{"outcome":{"type":"string"}},"$id":"urn:paseo:hub:finish-execution-output"}},"additionalProperties":false}}',
+      // A schema that names its own `outcome` property is ordinary output data.
+      args: { output: { outcome: "anything" } },
+      completion: { output: { outcome: "anything" } },
+    },
+  ])("keeps the single-step finish call unchanged $name", async (testCase) => {
+    const fixture = await capabilityFixture({ outputSchema: testCase.schema });
+
+    // Not parsed through a schema, which would reorder the keys.
+    const listed = z
+      .object({ tools: z.array(z.unknown()) })
+      .parse((await fixture.call("tools/list")).result);
+    assert.equal(JSON.stringify(listed.tools[0]), testCase.tool);
+
+    const withOutcome = await fixture.call("tools/call", {
+      name: "finish_execution",
+      arguments: { ...testCase.args, outcome: "ok" },
+    });
+    assert.deepEqual(toolText(withOutcome.result), {
+      isError: true,
+      text: "Invalid arguments for tool: arguments must NOT have additional properties",
+    });
+
+    const finished = await fixture.call("tools/call", {
+      name: "finish_execution",
+      arguments: testCase.args,
+    });
+    assert.deepEqual(toolText(finished.result), { isError: false, text: "Execution finished" });
+    assert.deepEqual(fixture.completions, [
+      { executionId: fixture.executionId, token: "token", ...testCase.completion },
+    ]);
+  });
+
+  it("asks a step with declared outcomes for one of them beside its output", async () => {
+    const fixture = await triageFixture({
+      type: "object",
+      additionalProperties: false,
+      required: ["summary"],
+      properties: { summary: { type: "string" } },
+    });
+
+    const listed = ToolsListSchema.parse((await fixture.call("tools/list")).result);
+    assert.deepEqual(listed.tools[0], {
+      name: "finish_execution",
+      description:
+        "Completes this execution with one of the declared outcomes and records the configured structured output.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["outcome", "output"],
+        properties: {
+          outcome: { type: "string", enum: ["triaged_bug", "needs_maintainer"] },
+          output: {
+            $id: "urn:paseo:hub:finish-execution-output",
+            type: "object",
+            additionalProperties: false,
+            required: ["summary"],
+            properties: { summary: { type: "string" } },
+          },
+        },
+      },
+    });
+
+    const finished = await fixture.call("tools/call", {
+      name: "finish_execution",
+      arguments: { outcome: "needs_maintainer", output: { summary: "look at this" } },
+    });
+    assert.deepEqual(toolText(finished.result), { isError: false, text: "Execution finished" });
+    assert.deepEqual(fixture.completions, [
+      {
+        executionId: fixture.executionId,
+        token: "token",
+        outcome: "needs_maintainer",
+        output: { summary: "look at this" },
+      },
+    ]);
+  });
+
+  it("asks only for the outcome when the step has no output schema", async () => {
+    const fixture = await triageFixture(undefined);
+
+    const listed = ToolsListSchema.parse((await fixture.call("tools/list")).result);
+    assert.deepEqual(listed.tools[0], {
+      name: "finish_execution",
+      description: "Completes this execution with one of the declared outcomes.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["outcome"],
+        properties: { outcome: { type: "string", enum: ["triaged_bug", "needs_maintainer"] } },
+      },
+    });
+  });
+
+  it.each([
+    { name: "an undeclared outcome", args: { outcome: "ok" } },
+    { name: "no outcome", args: {} },
+    { name: "a non-text outcome", args: { outcome: 1 } },
+  ])("lists the allowed names for $name and lets the agent call again", async ({ args }) => {
+    const fixture = await triageFixture(undefined);
+
+    const refused = await fixture.call("tools/call", { name: "finish_execution", arguments: args });
+    assert.deepEqual(toolText(refused.result), {
+      isError: true,
+      text: "outcome must be one of: triaged_bug, needs_maintainer",
+    });
+    assert.deepEqual(fixture.completions, []);
+
+    const finished = await fixture.call("tools/call", {
+      name: "finish_execution",
+      arguments: { outcome: "triaged_bug" },
+    });
+    assert.deepEqual(toolText(finished.result), { isError: false, text: "Execution finished" });
+    assert.deepEqual(fixture.completions, [
+      { executionId: fixture.executionId, token: "token", outcome: "triaged_bug" },
+    ]);
+  });
+
   it("reports a failed durable completion as a tool error", async () => {
-    const fixture = await capabilityFixture(undefined, "failed");
+    const fixture = await capabilityFixture({ completionStatus: "failed" });
 
     const response = await fixture.call("tools/call", {
       name: "finish_execution",
@@ -559,15 +694,10 @@ describe("execution capability MCP boundary", () => {
   });
 
   it("keeps finish recoverable until a required output is emitted", async () => {
-    const fixture = await capabilityFixture(
-      undefined,
-      "succeeded",
-      1,
-      undefined,
-      false,
-      ["slack.reply"],
-      { ...replyOutputTool, name: "post_to_slack" },
-    );
+    const fixture = await capabilityFixture({
+      requiredOutputTypes: ["slack.reply"],
+      outputTool: { ...replyOutputTool, name: "post_to_slack" },
+    });
 
     const missing = await fixture.call("tools/call", {
       name: "finish_execution",
@@ -605,9 +735,7 @@ describe("execution capability MCP boundary", () => {
   });
 
   it("rejects a required output that has no materialized Hub capability", async () => {
-    const fixture = await capabilityFixture(undefined, "succeeded", 1, undefined, false, [
-      "manual.reply",
-    ]);
+    const fixture = await capabilityFixture({ requiredOutputTypes: ["manual.reply"] });
     const response = await fixture.server.handle(
       new Request(`https://hub.test/agent-executions/${fixture.executionId}/mcp`, {
         method: "POST",
@@ -627,22 +755,17 @@ describe("execution capability MCP boundary", () => {
   });
 
   it("guides and materializes multiple required output capabilities", async () => {
-    const fixture = await capabilityFixture(
-      undefined,
-      "succeeded",
-      1,
-      undefined,
-      false,
-      ["slack.reply", "manual.reply"],
-      { ...replyOutputTool, name: "post_to_slack" },
-      [
+    const fixture = await capabilityFixture({
+      requiredOutputTypes: ["slack.reply", "manual.reply"],
+      outputTool: { ...replyOutputTool, name: "post_to_slack" },
+      additionalCapabilities: [
         {
           type: "manual.reply",
           tool: { ...replyOutputTool, name: "send_manual_reply" },
           execute: async () => undefined,
         },
       ],
-    );
+    });
     const missing = await fixture.call("tools/call", {
       name: "finish_execution",
       arguments: {},
@@ -676,7 +799,7 @@ describe("execution capability MCP boundary", () => {
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const fixture = await capabilityFixture(async () => gate);
+    const fixture = await capabilityFixture({ execute: async () => gate });
     const first = fixture.call("tools/call", {
       name: "reply",
       arguments: { content: "first" },
@@ -710,7 +833,7 @@ describe("execution capability MCP boundary", () => {
   });
 
   it("gives the reply executor a shareable link once the daemon agent is attached", async () => {
-    const fixture = await capabilityFixture(undefined, "succeeded", 2);
+    const fixture = await capabilityFixture({ maxReplies: 2 });
     const reply = () =>
       fixture.call("tools/call", {
         name: "reply",
@@ -728,7 +851,7 @@ describe("execution capability MCP boundary", () => {
   });
 
   it("allows replies up to the configured maximum", async () => {
-    const fixture = await capabilityFixture(() => Promise.resolve(), "succeeded", 3);
+    const fixture = await capabilityFixture({ maxReplies: 3 });
 
     for (const content of ["first", "second", "third"]) {
       const response = await fixture.call("tools/call", {
@@ -748,17 +871,13 @@ describe("execution capability MCP boundary", () => {
 
   it("allows a failed required reply delivery to be retried before finish", async () => {
     let attempts = 0;
-    const fixture = await capabilityFixture(
-      async () => {
+    const fixture = await capabilityFixture({
+      execute: async () => {
         attempts += 1;
         if (attempts === 1) throw new Error("delivery timeout");
       },
-      "succeeded",
-      1,
-      undefined,
-      false,
-      ["slack.reply"],
-    );
+      requiredOutputTypes: ["slack.reply"],
+    });
     const failed = await fixture.call("tools/call", {
       name: "reply",
       arguments: { content: "first" },
@@ -793,23 +912,34 @@ const slackOutputContext = {
   messageTs: "100.2",
 };
 
-async function capabilityFixture(
-  execute: (() => Promise<void>) | undefined = () => Promise.resolve(),
-  completionStatus: "succeeded" | "failed" = "succeeded",
-  maxReplies: number | null = 1,
-  outputSchema?: JsonValue,
+async function capabilityFixture({
+  execute = () => Promise.resolve(),
+  completionStatus = "succeeded",
+  maxReplies = 1,
+  outputSchema,
   autoArchive = false,
-  requiredOutputTypes: readonly string[] = [],
+  requiredOutputTypes = [],
   outputTool = replyOutputTool,
-  additionalCapabilities: readonly OutputCapability[] = [],
-  tools?: LaunchMachineIntent["tools"],
-) {
+  additionalCapabilities = [],
+  declared,
+}: {
+  execute?: () => Promise<void>;
+  completionStatus?: "succeeded" | "failed";
+  /** `null` allows any number of replies. */
+  maxReplies?: number | null;
+  outputSchema?: JsonValue | undefined;
+  autoArchive?: boolean;
+  requiredOutputTypes?: readonly string[];
+  outputTool?: typeof replyOutputTool;
+  additionalCapabilities?: readonly OutputCapability[];
+  declared?: Pick<LaunchMachineIntent, "tools" | "outcomes">;
+} = {}) {
   const database = createMemoryDatabase();
   const executionId = randomUUID();
   const token = "token";
   const intent = {
     ...launchIntent(maxReplies, outputSchema, autoArchive, requiredOutputTypes),
-    ...(tools === undefined ? {} : { tools }),
+    ...declared,
   };
   await database.insertAgentExecution({
     id: executionId,
@@ -836,6 +966,7 @@ async function capabilityFixture(
   const completions: Array<{
     executionId: string;
     token: string;
+    outcome?: string;
     output?: unknown;
   }> = [];
   const server = createExecutionCapabilityServer({
@@ -879,6 +1010,15 @@ async function capabilityFixture(
       return RpcResponseSchema.parse(await readMcpMessage(response));
     },
   };
+}
+
+function triageFixture(outputSchema: JsonValue | undefined) {
+  return capabilityFixture({
+    outputSchema,
+    declared: {
+      outcomes: [{ id: "triaged_bug" }, { id: "needs_maintainer" }],
+    },
+  });
 }
 
 async function serveFixture(fixture: Awaited<ReturnType<typeof capabilityFixture>>) {

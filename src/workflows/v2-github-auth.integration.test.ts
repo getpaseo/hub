@@ -229,8 +229,8 @@ async function startHub(
         executionId: step!.agentExecutionId!,
         executionStatus: status,
         stepStatus: status,
-        result: { output: { outcome: "ok" } },
-        stepOutput: { outcome: "ok" },
+        result: { output: {} },
+        stepOutput: {},
         observedAt: world.now,
       });
       await v2Engine.processAvailable();
@@ -445,6 +445,33 @@ describe("v2 workflow step auth.github", () => {
       assert.equal(await runStatus(fx, supersededRunId), "cancelled");
       assert.deepEqual(world.world.revokedTokens, [world.world.mintedTokens[0]]);
       assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 1);
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("revokes the token of a running step whose stored workflow can no longer be read", async () => {
+    const fx = await createFixture();
+    const world = createWorld();
+    try {
+      const first = await startHub(fx, world);
+      const runId = await first.run(6);
+      await first.stop();
+      await fx.runtime.query(
+        `update project_configuration_revisions
+            set workflow_ir = jsonb_set(
+                  workflow_ir, '{states,work,on,timeout}', workflow_ir #> '{states,work,on,ok}')`,
+      );
+
+      // Hub restarts while the agent is working; it finishes well before the lease's deadline.
+      const second = await startHub(fx, world);
+      await second.reconnectDaemon();
+      await second.finishStep(runId, "succeeded");
+      await second.stop();
+
+      assert.equal(await runStatus(fx, runId), "failed");
+      assert.deepEqual(world.world.revokedTokens, world.world.mintedTokens);
+      assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 0);
     } finally {
       await fx.close();
     }

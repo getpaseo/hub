@@ -530,6 +530,7 @@ describe("durable multi-step workflow engine", () => {
       executionStatus: "succeeded",
       stepStatus: "succeeded",
       result: { status: "succeeded" },
+      stepOutput: { status: "succeeded" },
       observedAt: now,
     });
     await fixture.database.wakeWorkflowRun(run.id, now);
@@ -542,6 +543,7 @@ describe("durable multi-step workflow engine", () => {
       executionStatus: "succeeded",
       stepStatus: "succeeded",
       result: { status: "succeeded" },
+      stepOutput: { status: "succeeded" },
       observedAt: now,
     });
     await fixture.database.wakeWorkflowRun(run.id, now);
@@ -737,6 +739,7 @@ describe("durable multi-step workflow engine", () => {
         executionStatus: "failed",
         stepStatus: "failed",
         result: { status: "failed" },
+        stepOutput: { status: "failed" },
         observedAt: new Date(),
       });
       await fixture.database.wakeWorkflowRun(firstRun.id, new Date());
@@ -1533,6 +1536,7 @@ describe("durable multi-step workflow engine", () => {
       executionStatus: "succeeded",
       stepStatus: "succeeded",
       result: { status: "succeeded" },
+      stepOutput: { status: "succeeded" },
       observedAt: now,
     });
     assert.equal(completion.deadlineKind, "step_hard");
@@ -1560,6 +1564,7 @@ describe("durable multi-step workflow engine", () => {
       executionStatus: "succeeded",
       stepStatus: "succeeded",
       result: { status: "succeeded" },
+      stepOutput: { status: "succeeded" },
       observedAt: new Date(),
     });
     await fixture.database.wakeWorkflowRun(run.id, new Date());
@@ -1596,6 +1601,7 @@ describe("durable multi-step workflow engine", () => {
       executionStatus: "succeeded",
       stepStatus: "succeeded",
       result: { status: "succeeded" },
+      stepOutput: { status: "succeeded" },
       observedAt: new Date(),
     });
     await fixture.database.wakeWorkflowRun(run.id, new Date());

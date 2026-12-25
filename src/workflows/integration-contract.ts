@@ -39,14 +39,6 @@ export interface HubIntegrationStepSpec extends IntegrationStepSpec {
   readonly coalesceSignals?: boolean;
   /** Optional fallback poll specification for waits that re-check external state if webhooks drop. */
   readonly waitPoll?: HubWaitPollSpec;
-  /**
-   * Optional hook invoked when a suspended integration wait reaches its `timeout` (`wake_at`).
-   * When omitted, `@getpaseo/workflows` completes the wait with outcome `"timeout"`.
-   */
-  readonly onTimeout?: (
-    input: JsonObject,
-    ctx: HubIntegrationContext,
-  ) => Promise<IntegrationStepEventResult> | IntegrationStepEventResult;
 }
 
 export interface HubWorkflowIntegration extends WorkflowIntegration {

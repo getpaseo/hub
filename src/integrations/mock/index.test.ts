@@ -63,8 +63,8 @@ describe("mock workflow integration", () => {
     });
 
     const scriptedInput: JsonObject = {
-      outcome: "fallback",
-      outcomes_by_attempt: ["red", "green"],
+      outcome: "ok",
+      outcomes_by_attempt: ["conflict", "merged"],
       output: { shared: true, step: "fix" },
       outputs_by_attempt: [{ attemptLabel: "first", sha: "sha-1" }, { sha: "sha-2" }],
     };
@@ -72,37 +72,37 @@ describe("mock workflow integration", () => {
     const attempt1 = await mockStep.execute(scriptedInput, createTestContext(1));
     assert.deepEqual(attempt1, {
       status: "completed",
-      outcome: "red",
+      outcome: "conflict",
       output: { shared: true, step: "fix", attemptLabel: "first", sha: "sha-1" },
     });
 
     const attempt2 = await mockStep.execute(scriptedInput, createTestContext(2));
     assert.deepEqual(attempt2, {
       status: "completed",
-      outcome: "green",
+      outcome: "merged",
       output: { shared: true, step: "fix", sha: "sha-2" },
     });
 
     const attempt5 = await mockStep.execute(scriptedInput, createTestContext(5));
     assert.deepEqual(attempt5, {
       status: "completed",
-      outcome: "green",
+      outcome: "merged",
       output: { shared: true, step: "fix", sha: "sha-2" },
     });
 
     await assert.rejects(
-      () => mockStep.execute({ outcomes_by_attempt: ["red", "green"] }, createTestContext()),
+      () => mockStep.execute({ outcomes_by_attempt: ["conflict", "merged"] }, createTestContext()),
       /requires step attempt context/u,
     );
   });
 
-  it("suspends mock.wait without coalescing and completes on matching signal or timeout", async () => {
+  it("suspends mock.wait without coalescing and completes on a matching signal", async () => {
     const integration = createMockWorkflowIntegration();
     const mockWait = integration.steps?.["wait"];
     assert.ok(mockWait !== undefined);
     assert.notEqual(mockWait.coalesceSignals, true);
 
-    const waitInput: JsonObject = { wait_key: "ci:pr-123", timeout_outcome: "ci_timed_out" };
+    const waitInput: JsonObject = { wait_key: "ci:pr-123" };
     const startResult = await mockWait.execute(waitInput, createTestContext());
     assert.deepEqual(startResult, {
       status: "suspended",
@@ -130,18 +130,6 @@ describe("mock workflow integration", () => {
       status: "completed",
       outcome: "red",
       output: { failed_check: "unit" },
-    });
-
-    assert.deepEqual(await mockWait.onTimeout?.(waitInput, createTestContext()), {
-      status: "completed",
-      outcome: "ci_timed_out",
-      output: { timed_out: true },
-    });
-
-    assert.deepEqual(await mockWait.onTimeout?.({ wait_key: "ci:pr-1" }, createTestContext()), {
-      status: "completed",
-      outcome: "timeout",
-      output: { timed_out: true },
     });
   });
 

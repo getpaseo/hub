@@ -34,6 +34,7 @@ import type { TriggerProvider } from "../triggers/index.js";
 import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { OutputExecutorRegistry } from "../execution-capabilities/outputs.js";
 import { executionToolPolicy } from "../execution-capabilities/tool-policy.js";
+import { outcomeRefusal } from "../workflows/step-outcome.js";
 import {
   notifyAgentExecutionCompleted,
   notifyAgentExecutionFailed,
@@ -882,6 +883,7 @@ export class DaemonDispatchLifecycle {
     input: {
       executionId: string;
       token: string;
+      outcome?: string;
       output?: unknown;
     },
     options: { deferHubAction?: boolean } = {},
@@ -914,13 +916,12 @@ export class DaemonDispatchLifecycle {
       throw new AgentExecutionCompletionFailure("expired");
     }
 
-    if (currentExecution.launchIntent?.outputSchema !== undefined) {
-      validateStructuredOutput(currentExecution.launchIntent.outputSchema, input.output);
-    }
+    const outcome = acceptFinishArguments(currentExecution.launchIntent, input);
     this.clearExecutionDeadline(input.executionId);
     const execution = await this.completeAgentExecution(input.executionId, {
       completedByAgent: true,
       ...(options.deferHubAction === undefined ? {} : { deferHubAction: options.deferHubAction }),
+      ...(outcome === undefined ? {} : { outcome }),
       ...(input.output === undefined ? {} : { output: input.output }),
     });
     if (options.deferHubAction === true && execution.hubAction === "archive") {
@@ -1151,7 +1152,12 @@ export class DaemonDispatchLifecycle {
 
   private async completeAgentExecution(
     executionId: string,
-    options: { completedByAgent?: boolean; output?: unknown; deferHubAction?: boolean } = {},
+    options: {
+      completedByAgent?: boolean;
+      outcome?: string;
+      output?: unknown;
+      deferHubAction?: boolean;
+    } = {},
   ): Promise<AgentExecutionRecord> {
     const existing = await this.options.database.findAgentExecutionById(executionId);
     if (existing === undefined) throw new Error(`agent execution not found: ${executionId}`);
@@ -1159,19 +1165,23 @@ export class DaemonDispatchLifecycle {
       existing.launchIntent?.outputSchema === undefined || options.output === undefined
         ? undefined
         : jsonValue(options.output);
+    const outcome = options.outcome === undefined ? {} : { outcome: options.outcome };
     const transition = await this.transitionTerminalAgentExecution(
       executionId,
       "succeeded",
       {
-        result:
-          structuredOutput === undefined
-            ? { status: "succeeded" }
-            : { status: "succeeded", output: options.output },
+        result: {
+          status: "succeeded",
+          ...outcome,
+          ...(structuredOutput === undefined ? {} : { output: options.output }),
+        },
         completedByAgent: options.completedByAgent === true,
       },
       {
         stepStatus: "succeeded",
-        stepOutput: structuredOutput,
+        ...outcome,
+        // `null` is output the agent supplied.
+        stepOutput: structuredOutput === undefined ? { status: "succeeded" } : structuredOutput,
       },
     );
     if (!transition.transitioned) {
@@ -1273,7 +1283,10 @@ export class DaemonDispatchLifecycle {
     executionId: string,
     status: "succeeded" | "failed",
     fields: TransitionAgentExecutionFields,
-    workflow: Pick<WorkflowAgentCompletionInput, "stepStatus" | "stepOutput" | "failureReason">,
+    workflow: Pick<
+      WorkflowAgentCompletionInput,
+      "stepStatus" | "stepOutput" | "failureReason" | "outcome"
+    >,
   ): Promise<TransitionAgentExecutionResult> {
     const execution = await this.options.database.findAgentExecutionById(executionId);
     if (execution === undefined) throw new Error(`agent execution not found: ${executionId}`);
@@ -1283,6 +1296,7 @@ export class DaemonDispatchLifecycle {
         executionStatus: status,
         stepStatus: workflow.stepStatus,
         result: fields.result,
+        ...(workflow.outcome === undefined ? {} : { outcome: workflow.outcome }),
         stepOutput: workflow.stepOutput,
         ...(workflow.failureReason === undefined ? {} : { failureReason: workflow.failureReason }),
         ...(fields.completedByAgent === undefined
@@ -1896,6 +1910,25 @@ function executionFailureReason(execution: AgentExecutionRecord | undefined): st
   if (typeof execution?.result !== "object" || execution.result === null) return undefined;
   const reason = (execution.result as { reason?: unknown }).reason;
   return typeof reason === "string" ? reason : undefined;
+}
+
+/**
+ * Refuses a finish call that does not match what the step was launched with. Returns the outcome
+ * to record, which only a step that declares outcomes reports.
+ */
+function acceptFinishArguments(
+  intent: AgentExecutionRecord["launchIntent"],
+  input: { readonly outcome?: string; readonly output?: unknown },
+): string | undefined {
+  const outcomes = intent?.outcomes;
+  if (outcomes !== undefined) {
+    const refusal = outcomeRefusal(outcomes, input.outcome);
+    if (refusal !== undefined) throw new AgentExecutionOutputValidationFailure([refusal]);
+  }
+  if (intent?.outputSchema !== undefined) {
+    validateStructuredOutput(intent.outputSchema, input.output);
+  }
+  return outcomes === undefined ? undefined : input.outcome;
 }
 
 function validateStructuredOutput(schema: JsonValue, output: unknown): asserts output is JsonValue {

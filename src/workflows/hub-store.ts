@@ -1340,7 +1340,6 @@ function toDbStepStatus(status: CompleteStepAttemptInput["status"]): WorkflowSte
 
 function fromDbStepStatus(status: WorkflowStepRunRow["status"]): StepAttemptStatus {
   if (status === "succeeded") return "completed";
-  if (status === "timed_out") return "failed";
   if (status === "pending") return "running";
   return status;
 }

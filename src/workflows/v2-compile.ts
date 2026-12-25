@@ -2,15 +2,17 @@ import { createHash } from "node:crypto";
 import { load } from "js-yaml";
 import { z } from "zod";
 import { WorkflowValidationError, type AgentSpecIR, type WorkflowIR } from "@getpaseo/workflows";
-import type { IntegrationStepIR } from "@getpaseo/workflows/ir";
+import { validateWorkflowIR, type IntegrationStepIR } from "@getpaseo/workflows/ir";
 import { compileWorkflowObject, WorkflowYamlError } from "@getpaseo/workflows/yaml";
 import type { CompiledEnvironment } from "../config/compiler.js";
 import {
   GITHUB_WORKFLOW_INTEGRATION_ID,
+  describeGitHubWorkflowIntegration,
   GitHubAuthGrantSchema,
   validateGitHubIntegrationStep,
 } from "../integrations/github/index.js";
 import {
+  createMockWorkflowIntegration,
   MOCK_WORKFLOW_INTEGRATION_ID,
   validateMockIntegrationStep,
 } from "../integrations/mock/index.js";
@@ -102,7 +104,8 @@ export function compileWorkflowV2Document(
   const raw = parseRawV2Mapping(yaml);
   validateV2Envelope(raw);
   const { version: _version, ...stripped } = raw;
-  const workflowIr = compileWorkflowIr(stripped);
+  const enabledIntegrations = options.enabledIntegrations ?? DEFAULT_ENABLED_INTEGRATIONS;
+  const workflowIr = compileWorkflowIr(stripped, enabledIntegrations);
   const { environments, agentTargets, issues } = collectV2AgentTargets(
     workflowIr,
     options.enforceAbsoluteCwd !== false,
@@ -112,11 +115,7 @@ export function compileWorkflowV2Document(
   }
   collectV2EventBindingIssues(workflowIr.on, issues);
   const githubConnections = [
-    ...collectV2IntegrationStepConnectionsAndIssues(
-      workflowIr,
-      issues,
-      options.enabledIntegrations ?? DEFAULT_ENABLED_INTEGRATIONS,
-    ),
+    ...collectV2IntegrationStepConnectionsAndIssues(workflowIr, issues, enabledIntegrations),
     ...collectV2AuthConnectionsAndIssues(workflowIr, issues),
   ];
   if (issues.length > 0) {
@@ -214,9 +213,20 @@ function validateV2Envelope(raw: Record<string, unknown>): void {
   }
 }
 
-function compileWorkflowIr(stripped: Record<string, unknown>): WorkflowIR {
+function compileWorkflowIr(
+  stripped: Record<string, unknown>,
+  enabledIntegrations: ReadonlySet<string>,
+): WorkflowIR {
   try {
-    return compileWorkflowObject(stripped);
+    // Compiling alone does not check `on:` against what an integration step can report.
+    return validateWorkflowIR(compileWorkflowObject(stripped), {
+      integrations: [
+        describeGitHubWorkflowIntegration(),
+        ...(enabledIntegrations.has(MOCK_WORKFLOW_INTEGRATION_ID)
+          ? [createMockWorkflowIntegration()]
+          : []),
+      ],
+    });
   } catch (error) {
     if (error instanceof WorkflowYamlError) {
       throw new TriggerDocumentError([
