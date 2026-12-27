@@ -4,7 +4,7 @@ import { createMemoryDatabase } from "../db/memory.js";
 import type { Database, SyncBillingPlanInput } from "../db/types.js";
 import { composeBilling, type BillingRuntime } from "./index.js";
 import type { StripeCatalogSource } from "./stripe-catalog-source.js";
-import type { StripeBillingClient, StripeSubscriptionState } from "./stripe-billing-client.js";
+import type { StripeBillingClient, StripeSubscriptionLookup } from "./stripe-billing-client.js";
 
 /**
  * The public catalog boundary: every active mirrored plan, Free included. Free is the plan a
@@ -26,8 +26,7 @@ const unusedBillingClient: StripeBillingClient = {
   changeSubscriptionPrice: () => Promise.reject(new Error("unused")),
   reportSeatQuantity: () => Promise.reject(new Error("unused")),
   createBillingPortalSession: () => Promise.reject(new Error("unused")),
-  getSubscription: (): Promise<StripeSubscriptionState | undefined> =>
-    Promise.reject(new Error("unused")),
+  getSubscription: (): Promise<StripeSubscriptionLookup> => Promise.reject(new Error("unused")),
 };
 
 function billingOver(database: Database): BillingRuntime {

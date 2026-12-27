@@ -128,6 +128,12 @@ export interface FixtureSubscriptionState {
   cancelAtPeriodEnd: boolean;
 }
 
+/** Structurally matches `StripeSubscriptionLookup` from `src/billing/stripe-billing-client.ts`. */
+export type FixtureSubscriptionLookup =
+  | { kind: "managed"; subscription: FixtureSubscriptionState }
+  | { kind: "unmanaged" }
+  | { kind: "unavailable" };
+
 const FIXTURE_SUBSCRIPTION_PERIOD_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** The stable, per-organization fixture subscription id. The money test addresses it directly
@@ -205,9 +211,11 @@ export class FixtureStripeBillingClient {
     return { url: input.returnUrl };
   }
 
-  async getSubscription(subscriptionId: string): Promise<FixtureSubscriptionState | undefined> {
+  async getSubscription(subscriptionId: string): Promise<FixtureSubscriptionLookup> {
     const subscription = this.find(subscriptionId);
-    return subscription === undefined ? undefined : { ...subscription };
+    return subscription === undefined
+      ? { kind: "unavailable" }
+      : { kind: "managed", subscription: { ...subscription } };
   }
 
   /**
