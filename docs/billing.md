@@ -166,9 +166,10 @@ cancellation so paid entitlements never outlive the subscription. The subscripti
 entitlement stamp commit in one transaction (`Database.reconcileOrganizationSubscription`), so the
 two can never disagree across a crash. Re-reading current state under the lock is what stops an
 older delivery resuming after a newer one from reverting the stamp; the idempotent stamp makes a
-pure replay a no-op. When it cannot reconcile yet — a price still not in the mirror, or an
-unreadable subscription — it returns a non-2xx so Stripe redelivers, rather than acknowledging a
-state nothing would revisit.
+pure replay a no-op. Subscriptions without `metadata.organizationId` belong to another product
+in the shared Stripe account, so the webhook logs, acknowledges, and ignores them. When a Hub
+subscription cannot reconcile yet — a price still not in the mirror, or an unreadable subscription —
+it returns a non-2xx so Stripe redelivers, rather than acknowledging a state nothing would revisit.
 
 `organization_billing_customers` is the sole durable Stripe identity link. It deliberately does
 not copy subscription status, price, cancellation, or period timestamps; Stripe remains the owner

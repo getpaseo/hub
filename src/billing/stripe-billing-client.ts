@@ -29,10 +29,22 @@ export interface StripeBillingClient {
   /** A Billing Portal session — Stripe owns payment methods, invoices, and cancellation. */
   createBillingPortalSession(input: CreateBillingPortalSessionInput): Promise<{ url: string }>;
   /** Re-read the authoritative subscription state. The webhook is driven by this, never by the
-   * event payload, so retries and out-of-order delivery converge on the same stamp. Undefined
-   * when the subscription no longer exists. */
-  getSubscription(subscriptionId: string): Promise<StripeSubscriptionState | undefined>;
+   * event payload, so retries and out-of-order delivery converge on the same stamp. Explicitly
+   * distinguishes non-Hub subscriptions (`unmanaged`) from missing or unreadable Hub subscriptions
+   * (`unavailable`). */
+  getSubscription(subscriptionId: string): Promise<StripeSubscriptionLookup>;
 }
+
+/**
+ * Outcome of re-reading a subscription from Stripe. Distinguishes a Hub-managed subscription
+ * (carries `metadata.organizationId` and a subscription item) from one belonging to another
+ * product in the same Stripe account (`unmanaged`) and from a Hub subscription that is missing
+ * or incomplete (`unavailable`).
+ */
+export type StripeSubscriptionLookup =
+  | { kind: "managed"; subscription: StripeSubscriptionState }
+  | { kind: "unmanaged" }
+  | { kind: "unavailable" };
 
 export interface EnsureCustomerInput {
   organizationId: string;

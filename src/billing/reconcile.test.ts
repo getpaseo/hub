@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
-import { describe, it } from "vitest";
+import { describe, it, vi } from "vitest";
 import { createMemoryDatabase } from "../db/memory.js";
 import type { Database } from "../db/types.js";
 import { normalizeStoredEntitlements } from "../entitlements/catalog.js";
+import { failureWasReported, runWithFailureTracking } from "../failures/index.js";
+import { logger } from "../logger.js";
 import { composeBilling, type BillingRuntime } from "./index.js";
+import { signedStripeWebhook } from "./test-fixture.js";
 import type { BillingPlanPresentations } from "./plan-presentation.js";
 import type {
   StripeCatalogPrice,
@@ -15,6 +17,7 @@ import type {
   ChangeSubscriptionPriceInput,
   ReportSeatQuantityInput,
   StripeBillingClient,
+  StripeSubscriptionLookup,
   StripeSubscriptionState,
 } from "./stripe-billing-client.js";
 
@@ -117,8 +120,11 @@ class FakeCatalogSource implements StripeCatalogSource {
  * live state, then deliver a webhook; reconciliation reads the current state, never the payload. */
 class FakeBillingClient implements StripeBillingClient {
   private readonly subscriptions = new Map<string, StripeSubscriptionState>();
+  private readonly unmanagedSubscriptions = new Set<string>();
+  private getSubscriptionError: Error | undefined;
 
   setSubscription(id: string, organizationId: string, priceId: string, status = "active"): void {
+    this.unmanagedSubscriptions.delete(id);
     this.subscriptions.set(id, {
       id,
       customerId: `cus_${organizationId}`,
@@ -129,6 +135,15 @@ class FakeBillingClient implements StripeBillingClient {
       currentPeriodEnd: new Date("2030-01-01T00:00:00Z"),
       cancelAtPeriodEnd: false,
     });
+  }
+
+  setUnmanagedSubscription(id: string): void {
+    this.subscriptions.delete(id);
+    this.unmanagedSubscriptions.add(id);
+  }
+
+  failGetSubscriptionWith(error: Error | undefined): void {
+    this.getSubscriptionError = error;
   }
 
   cancel(id: string): void {
@@ -167,9 +182,13 @@ class FakeBillingClient implements StripeBillingClient {
   async createBillingPortalSession(): Promise<{ url: string }> {
     throw new Error("unused");
   }
-  async getSubscription(subscriptionId: string): Promise<StripeSubscriptionState | undefined> {
+  async getSubscription(subscriptionId: string): Promise<StripeSubscriptionLookup> {
+    if (this.getSubscriptionError !== undefined) throw this.getSubscriptionError;
+    if (this.unmanagedSubscriptions.has(subscriptionId)) return { kind: "unmanaged" };
     const state = this.subscriptions.get(subscriptionId);
-    return state === undefined ? undefined : { ...state };
+    return state === undefined
+      ? { kind: "unavailable" }
+      : { kind: "managed", subscription: { ...state } };
   }
 }
 
@@ -195,23 +214,19 @@ async function setup(): Promise<{
 }
 
 function subscriptionWebhook(type: string, subscriptionId: string): Request {
-  const payload = JSON.stringify({
-    id: `evt_${subscriptionId}_${type}`,
-    type,
-    data: { object: { id: subscriptionId, object: "subscription" } },
+  return signedStripeWebhook(WEBHOOK_SECRET, `evt_${subscriptionId}_${type}`, type, {
+    id: subscriptionId,
+    object: "subscription",
   });
-  const timestamp = Math.floor(Date.now() / 1000);
-  const signature = createHmac("sha256", WEBHOOK_SECRET)
-    .update(`${timestamp}.${payload}`)
-    .digest("hex");
-  return new Request("http://hub.test/api/billing/webhook", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "stripe-signature": `t=${timestamp},v1=${signature}`,
-    },
-    body: payload,
-  });
+}
+
+function checkoutWebhook(sessionId: string, subscriptionId: string): Request {
+  return signedStripeWebhook(
+    WEBHOOK_SECRET,
+    `evt_${sessionId}_checkout.session.completed`,
+    "checkout.session.completed",
+    { id: sessionId, object: "checkout.session", subscription: subscriptionId },
+  );
 }
 
 async function grantedSeatsMax(database: Database, organizationId: string): Promise<number | null> {
@@ -322,16 +337,97 @@ describe("subscription webhook reconciliation", () => {
     const { billingClient, billing, seats } = await setup();
     billingClient.setSubscription("sub_1", "org_1", SOLO_PRICE);
     await billing.handleWebhook(subscriptionWebhook("customer.subscription.created", "sub_1"));
-    assert.equal((await billingClient.getSubscription("sub_1"))?.quantity, 1); // owner only
+    const initial = await billingClient.getSubscription("sub_1");
+    assert.equal(initial.kind, "managed");
+    assert.equal(initial.subscription.quantity, 1); // owner only
 
     seats.count = 3;
     await billing.reportSeatUsage("org_1");
-    assert.equal((await billingClient.getSubscription("sub_1"))?.quantity, 3);
+    const reported = await billingClient.getSubscription("sub_1");
+    assert.equal(reported.kind, "managed");
+    assert.equal(reported.subscription.quantity, 3);
 
     // The reported quantity already matches the live count, so the subscription webhook echo
     // reconciles without re-reporting — no ping-pong.
     await billing.handleWebhook(subscriptionWebhook("customer.subscription.updated", "sub_1"));
-    assert.equal((await billingClient.getSubscription("sub_1"))?.quantity, 3);
+    const afterEcho = await billingClient.getSubscription("sub_1");
+    assert.equal(afterEcho.kind, "managed");
+    assert.equal(afterEcho.subscription.quantity, 3);
+  });
+
+  it("acknowledges and logs non-Hub subscription webhooks without reporting a failure", async () => {
+    const { database, billingClient, billing } = await setup();
+    billingClient.setUnmanagedSubscription("sub_sponsor");
+    const reconcileSpy = vi.spyOn(database, "reconcileOrganizationBilling");
+    const lockSpy = vi.spyOn(database, "withAdvisoryLock");
+    const infoSpy = vi.spyOn(logger, "info");
+
+    try {
+      const deliveries = [
+        {
+          eventId: "evt_sub_sponsor_customer.subscription.updated",
+          eventType: "customer.subscription.updated",
+          request: subscriptionWebhook("customer.subscription.updated", "sub_sponsor"),
+        },
+        {
+          eventId: "evt_cs_sponsor_checkout.session.completed",
+          eventType: "checkout.session.completed",
+          request: checkoutWebhook("cs_sponsor", "sub_sponsor"),
+        },
+      ];
+      for (const delivery of deliveries) {
+        const result = await runWithFailureTracking(async () => {
+          const response = await billing.handleWebhook(delivery.request);
+          const body: unknown = await response.json();
+          return {
+            status: response.status,
+            body,
+            reported: failureWasReported(),
+          };
+        });
+        assert.equal(result.status, 200);
+        assert.deepEqual(result.body, { received: true });
+        assert.equal(result.reported, false);
+      }
+
+      assert.equal(reconcileSpy.mock.calls.length, 0);
+      assert.equal(lockSpy.mock.calls.length, 0);
+      assert.deepEqual(
+        infoSpy.mock.calls,
+        deliveries.map(({ eventId, eventType }) => [
+          { provider: "stripe", eventId, eventType },
+          "billing webhook ignored non-hub subscription",
+        ]),
+      );
+    } finally {
+      reconcileSpy.mockRestore();
+      lockSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
+  });
+
+  it("asks Stripe to retry when a Hub subscription is unavailable or Stripe throws", async () => {
+    const { database, billingClient, billing } = await setup();
+
+    const missing = await runWithFailureTracking(async () => {
+      const response = await billing.handleWebhook(
+        subscriptionWebhook("customer.subscription.updated", "sub_missing"),
+      );
+      return { status: response.status, reported: failureWasReported() };
+    });
+    assert.equal(missing.status, 503);
+    assert.equal(missing.reported, true);
+
+    billingClient.failGetSubscriptionWith(new Error("stripe temporarily unavailable"));
+    const errored = await runWithFailureTracking(async () => {
+      const response = await billing.handleWebhook(
+        subscriptionWebhook("customer.subscription.updated", "sub_1"),
+      );
+      return { status: response.status, reported: failureWasReported() };
+    });
+    assert.equal(errored.status, 503);
+    assert.equal(errored.reported, true);
+    assert.equal(await database.getOrganizationEntitlements("org_1"), undefined);
   });
 });
 

@@ -17,7 +17,11 @@ import { syncBillingCatalog } from "./catalog-sync.js";
 import type { BillingConfig } from "./config.js";
 import type { StripeCatalogSource } from "./stripe-catalog-source.js";
 import type { BillingPlanPriceInterval } from "../db/types.js";
-import type { StripeBillingClient, StripeSubscriptionState } from "./stripe-billing-client.js";
+import type {
+  StripeBillingClient,
+  StripeSubscriptionLookup,
+  StripeSubscriptionState,
+} from "./stripe-billing-client.js";
 import { selectActivePlanPrice } from "./plan-prices.js";
 import { publicBillingPlans, type PublicBillingPlan } from "./public-catalog.js";
 import { HUB_PLAN_PRESENTATIONS, type BillingPlanPresentations } from "./plan-presentation.js";
@@ -35,7 +39,11 @@ export type {
   StripeCatalogProduct,
   StripeCatalogPrice,
 } from "./stripe-catalog-source.js";
-export type { StripeBillingClient, StripeSubscriptionState } from "./stripe-billing-client.js";
+export type {
+  StripeBillingClient,
+  StripeSubscriptionLookup,
+  StripeSubscriptionState,
+} from "./stripe-billing-client.js";
 export { selectActivePlanPrice, AmbiguousPlanPriceError } from "./plan-prices.js";
 export type {
   PublicBillingPlan,
@@ -75,8 +83,9 @@ const STAMPABLE_SUBSCRIPTION_STATUSES = new Set(["active", "trialing"]);
  * cancels through the portal cannot keep paid entitlements. */
 const TERMINAL_SUBSCRIPTION_STATUSES = new Set(["canceled", "incomplete_expired", "unpaid"]);
 
-/** Whether a subscription webhook could be reconciled now, or Stripe should retry it later. */
-type ReconcileOutcome = "reconciled" | "retry";
+/** Whether a subscription webhook reconciled a Hub subscription, ignored a non-Hub subscription,
+ * or needs Stripe to retry later. */
+type ReconcileOutcome = "reconciled" | "ignored" | "retry";
 
 /** The entitlement stamp reconciliation commits alongside the subscription mirror. */
 type SubscriptionStamp = Omit<StampOrganizationEntitlementsInput, "organizationId">;
@@ -327,8 +336,8 @@ export class BillingRuntime {
     );
     if (subscription === undefined) return;
     await this.database.withAdvisoryLock(billingLockKey(organizationId), async () => {
-      const state = await this.billingClient.getSubscription(subscription.id);
-      if (state !== undefined) await this.settleSeatQuantity(state);
+      const lookup = await this.billingClient.getSubscription(subscription.id);
+      if (lookup.kind === "managed") await this.settleSeatQuantity(lookup.subscription);
     });
   }
 
@@ -477,6 +486,13 @@ export class BillingRuntime {
       }
       if (SUBSCRIPTION_SYNC_EVENT_TYPES.has(event.type)) {
         const outcome = await this.reconcileSubscriptionEvent(event);
+        if (outcome === "ignored") {
+          logger.info(
+            { provider: "stripe", eventId: event.id, eventType: event.type },
+            "billing webhook ignored non-hub subscription",
+          );
+          return Response.json({ received: true });
+        }
         if (outcome === "retry") {
           reportFailure(
             Object.assign(new Error("Stripe subscription is not reconcilable yet"), {
@@ -524,24 +540,26 @@ export class BillingRuntime {
    * state. The whole critical section runs under a per-organization advisory lock, and the state
    * is re-read *inside* that lock — so when an older delivery resumes after a newer one, it still
    * reads current state and stamps the same result instead of reverting. The mirror upsert and the
-   * entitlement stamp commit in one transaction. Returns "retry" when the state cannot be
-   * reconciled yet (a price not in the mirror even after a resync, or an unreadable subscription),
-   * which the caller turns into a 503 so Stripe redelivers.
+   * entitlement stamp commit in one transaction. Returns "ignored" when the subscription belongs
+   * to another product in the shared Stripe account, or "retry" when the state cannot be
+   * reconciled yet (a price not in the mirror even after a resync, or an unreadable Hub
+   * subscription), which the caller turns into a 503 so Stripe redelivers.
    */
   private async reconcileSubscriptionEvent(event: StripeSDK.Event): Promise<ReconcileOutcome> {
     const subscriptionId = subscriptionReferenceFromEvent(event);
     // A checkout session that completed without a subscription carries nothing to reconcile.
     if (subscriptionId === undefined) return "reconciled";
-    const reference = await this.billingClient.getSubscription(subscriptionId);
-    if (reference === undefined) return "retry";
-    return this.database.withAdvisoryLock(billingLockKey(reference.organizationId), () =>
+    const lookup = await this.billingClient.getSubscription(subscriptionId);
+    if (lookup.kind !== "managed") return unreconciledOutcome(lookup);
+    return this.database.withAdvisoryLock(billingLockKey(lookup.subscription.organizationId), () =>
       this.reconcileSubscriptionUnderLock(subscriptionId),
     );
   }
 
   private async reconcileSubscriptionUnderLock(subscriptionId: string): Promise<ReconcileOutcome> {
-    const state = await this.billingClient.getSubscription(subscriptionId);
-    if (state === undefined) return "retry";
+    const lookup = await this.billingClient.getSubscription(subscriptionId);
+    if (lookup.kind !== "managed") return unreconciledOutcome(lookup);
+    const state = lookup.subscription;
     const terminal = TERMINAL_SUBSCRIPTION_STATUSES.has(state.status);
     let plan = await this.resolvePlanByPrice(state.priceId);
     if (plan === undefined && !terminal) {
@@ -634,6 +652,13 @@ export class BillingRuntime {
     const plans = await this.database.listBillingPlans();
     return plans.find((plan) => plan.prices.some((price) => price.id === priceId));
   }
+}
+
+/** Map a non-managed subscription lookup to the webhook outcome so both reads agree. */
+function unreconciledOutcome(
+  lookup: Exclude<StripeSubscriptionLookup, { kind: "managed" }>,
+): Exclude<ReconcileOutcome, "reconciled"> {
+  return lookup.kind === "unmanaged" ? "ignored" : "retry";
 }
 
 /** The `plan_stamp` reconciliation writes onto an organization; `plan_version` is the template

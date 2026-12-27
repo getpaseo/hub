@@ -12,6 +12,7 @@ import type {
   EnsureCustomerInput,
   ReportSeatQuantityInput,
   StripeBillingClient,
+  StripeSubscriptionLookup,
   StripeSubscriptionState,
 } from "./stripe-billing-client.js";
 
@@ -187,12 +188,18 @@ export function createStripeBillingClient(
       });
       return { url: session.url };
     },
-    async getSubscription(subscriptionId: string): Promise<StripeSubscriptionState | undefined> {
+    async getSubscription(subscriptionId: string): Promise<StripeSubscriptionLookup> {
       const subscription = await stripe.subscriptions.retrieve(subscriptionId);
       const organizationId = subscription.metadata[ORGANIZATION_REFERENCE_METADATA_KEY];
+      if (organizationId === undefined || organizationId.trim() === "") {
+        return { kind: "unmanaged" };
+      }
       const item = subscription.items.data[0];
-      if (organizationId === undefined || item === undefined) return undefined;
-      return toSubscriptionState(subscription, organizationId, item);
+      if (item === undefined) return { kind: "unavailable" };
+      return {
+        kind: "managed",
+        subscription: toSubscriptionState(subscription, organizationId, item),
+      };
     },
   };
 }
