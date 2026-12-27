@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
 import { describe, it, vi } from "vitest";
 import { createMemoryDatabase } from "../db/memory.js";
 import type { Database } from "../db/types.js";
@@ -7,6 +6,7 @@ import { normalizeStoredEntitlements } from "../entitlements/catalog.js";
 import { failureWasReported, runWithFailureTracking } from "../failures/index.js";
 import { logger } from "../logger.js";
 import { composeBilling, type BillingRuntime } from "./index.js";
+import { signedStripeWebhook } from "./test-fixture.js";
 import type { BillingPlanPresentations } from "./plan-presentation.js";
 import type {
   StripeCatalogPrice,
@@ -213,39 +213,19 @@ async function setup(): Promise<{
   return { database, billingClient, billing, seats };
 }
 
-function signedWebhook(type: string, object: Record<string, unknown>, id: string): Request {
-  const payload = JSON.stringify({
-    id,
-    type,
-    data: { object },
-  });
-  const timestamp = Math.floor(Date.now() / 1000);
-  const signature = createHmac("sha256", WEBHOOK_SECRET)
-    .update(`${timestamp}.${payload}`)
-    .digest("hex");
-  return new Request("http://hub.test/api/billing/webhook", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "stripe-signature": `t=${timestamp},v1=${signature}`,
-    },
-    body: payload,
-  });
-}
-
 function subscriptionWebhook(type: string, subscriptionId: string): Request {
-  return signedWebhook(
-    type,
-    { id: subscriptionId, object: "subscription" },
-    `evt_${subscriptionId}_${type}`,
-  );
+  return signedStripeWebhook(WEBHOOK_SECRET, `evt_${subscriptionId}_${type}`, type, {
+    id: subscriptionId,
+    object: "subscription",
+  });
 }
 
 function checkoutWebhook(sessionId: string, subscriptionId: string): Request {
-  return signedWebhook(
+  return signedStripeWebhook(
+    WEBHOOK_SECRET,
+    `evt_${sessionId}_checkout.session.completed`,
     "checkout.session.completed",
     { id: sessionId, object: "checkout.session", subscription: subscriptionId },
-    `evt_${sessionId}_checkout.session.completed`,
   );
 }
 
@@ -383,12 +363,21 @@ describe("subscription webhook reconciliation", () => {
     const infoSpy = vi.spyOn(logger, "info");
 
     try {
-      for (const request of [
-        subscriptionWebhook("customer.subscription.updated", "sub_sponsor"),
-        checkoutWebhook("cs_sponsor", "sub_sponsor"),
-      ]) {
+      const deliveries = [
+        {
+          eventId: "evt_sub_sponsor_customer.subscription.updated",
+          eventType: "customer.subscription.updated",
+          request: subscriptionWebhook("customer.subscription.updated", "sub_sponsor"),
+        },
+        {
+          eventId: "evt_cs_sponsor_checkout.session.completed",
+          eventType: "checkout.session.completed",
+          request: checkoutWebhook("cs_sponsor", "sub_sponsor"),
+        },
+      ];
+      for (const delivery of deliveries) {
         const result = await runWithFailureTracking(async () => {
-          const response = await billing.handleWebhook(request);
+          const response = await billing.handleWebhook(delivery.request);
           const body: unknown = await response.json();
           return {
             status: response.status,
@@ -403,7 +392,13 @@ describe("subscription webhook reconciliation", () => {
 
       assert.equal(reconcileSpy.mock.calls.length, 0);
       assert.equal(lockSpy.mock.calls.length, 0);
-      assert.equal(infoSpy.mock.calls.length, 2);
+      assert.deepEqual(
+        infoSpy.mock.calls,
+        deliveries.map(({ eventId, eventType }) => [
+          { provider: "stripe", eventId, eventType },
+          "billing webhook ignored non-hub subscription",
+        ]),
+      );
     } finally {
       reconcileSpy.mockRestore();
       lockSpy.mockRestore();

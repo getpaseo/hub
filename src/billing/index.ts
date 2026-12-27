@@ -17,7 +17,11 @@ import { syncBillingCatalog } from "./catalog-sync.js";
 import type { BillingConfig } from "./config.js";
 import type { StripeCatalogSource } from "./stripe-catalog-source.js";
 import type { BillingPlanPriceInterval } from "../db/types.js";
-import type { StripeBillingClient, StripeSubscriptionState } from "./stripe-billing-client.js";
+import type {
+  StripeBillingClient,
+  StripeSubscriptionLookup,
+  StripeSubscriptionState,
+} from "./stripe-billing-client.js";
 import { selectActivePlanPrice } from "./plan-prices.js";
 import { publicBillingPlans, type PublicBillingPlan } from "./public-catalog.js";
 import { HUB_PLAN_PRESENTATIONS, type BillingPlanPresentations } from "./plan-presentation.js";
@@ -546,8 +550,7 @@ export class BillingRuntime {
     // A checkout session that completed without a subscription carries nothing to reconcile.
     if (subscriptionId === undefined) return "reconciled";
     const lookup = await this.billingClient.getSubscription(subscriptionId);
-    if (lookup.kind === "unmanaged") return "ignored";
-    if (lookup.kind === "unavailable") return "retry";
+    if (lookup.kind !== "managed") return unreconciledOutcome(lookup);
     return this.database.withAdvisoryLock(billingLockKey(lookup.subscription.organizationId), () =>
       this.reconcileSubscriptionUnderLock(subscriptionId),
     );
@@ -555,8 +558,7 @@ export class BillingRuntime {
 
   private async reconcileSubscriptionUnderLock(subscriptionId: string): Promise<ReconcileOutcome> {
     const lookup = await this.billingClient.getSubscription(subscriptionId);
-    if (lookup.kind === "unmanaged") return "ignored";
-    if (lookup.kind === "unavailable") return "retry";
+    if (lookup.kind !== "managed") return unreconciledOutcome(lookup);
     const state = lookup.subscription;
     const terminal = TERMINAL_SUBSCRIPTION_STATUSES.has(state.status);
     let plan = await this.resolvePlanByPrice(state.priceId);
@@ -650,6 +652,13 @@ export class BillingRuntime {
     const plans = await this.database.listBillingPlans();
     return plans.find((plan) => plan.prices.some((price) => price.id === priceId));
   }
+}
+
+/** Map a non-managed subscription lookup to the webhook outcome so both reads agree. */
+function unreconciledOutcome(
+  lookup: Exclude<StripeSubscriptionLookup, { kind: "managed" }>,
+): Exclude<ReconcileOutcome, "reconciled"> {
+  return lookup.kind === "unmanaged" ? "ignored" : "retry";
 }
 
 /** The `plan_stamp` reconciliation writes onto an organization; `plan_version` is the template

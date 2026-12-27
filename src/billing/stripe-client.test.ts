@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { createMemoryDatabase } from "../db/memory.js";
@@ -8,6 +7,7 @@ import { logger } from "../logger.js";
 import { composeBilling } from "./index.js";
 import type { CreateCheckoutSessionInput } from "./stripe-billing-client.js";
 import { createStripeBillingClient } from "./stripe-client.js";
+import { signedStripeWebhook } from "./test-fixture.js";
 
 interface CheckoutSession {
   id: string;
@@ -379,24 +379,43 @@ describe("Stripe billing client", () => {
     });
 
     try {
-      for (const [type, object] of [
-        ["customer.subscription.updated", { id: "sub_sponsor", object: "subscription" }],
-        [
-          "checkout.session.completed",
-          { id: "cs_sponsor", object: "checkout.session", subscription: "sub_sponsor" },
-        ],
-      ] as const) {
+      const deliveries = [
+        {
+          eventId: "evt_sub_sponsor_updated",
+          eventType: "customer.subscription.updated",
+          object: { id: "sub_sponsor", object: "subscription" },
+        },
+        {
+          eventId: "evt_cs_sponsor_completed",
+          eventType: "checkout.session.completed",
+          object: { id: "cs_sponsor", object: "checkout.session", subscription: "sub_sponsor" },
+        },
+      ];
+      for (const delivery of deliveries) {
         const result = await runWithFailureTracking(async () => {
-          const response = await billing.handleWebhook(signedWebhook(webhookSecret, type, object));
+          const response = await billing.handleWebhook(
+            signedStripeWebhook(
+              webhookSecret,
+              delivery.eventId,
+              delivery.eventType,
+              delivery.object,
+            ),
+          );
           return { status: response.status, reported: failureWasReported() };
         });
-        assert.equal(result.status, 200, `${type} should return 200`);
-        assert.equal(result.reported, false, `${type} should not report a failure`);
+        assert.equal(result.status, 200, `${delivery.eventType} should return 200`);
+        assert.equal(result.reported, false, `${delivery.eventType} should not report a failure`);
       }
 
       assert.equal(reconcileSpy.mock.calls.length, 0);
       assert.equal(lockSpy.mock.calls.length, 0);
-      assert.equal(infoSpy.mock.calls.length, 2);
+      assert.deepEqual(
+        infoSpy.mock.calls,
+        deliveries.map(({ eventId, eventType }) => [
+          { provider: "stripe", eventId, eventType },
+          "billing webhook ignored non-hub subscription",
+        ]),
+      );
     } finally {
       reconcileSpy.mockRestore();
       lockSpy.mockRestore();
@@ -404,21 +423,3 @@ describe("Stripe billing client", () => {
     }
   });
 });
-
-function signedWebhook(secret: string, type: string, object: Record<string, unknown>): Request {
-  const payload = JSON.stringify({
-    id: `evt_${type}`,
-    type,
-    data: { object },
-  });
-  const timestamp = Math.floor(Date.now() / 1000);
-  const signature = createHmac("sha256", secret).update(`${timestamp}.${payload}`).digest("hex");
-  return new Request("http://hub.test/api/billing/webhook", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "stripe-signature": `t=${timestamp},v1=${signature}`,
-    },
-    body: payload,
-  });
-}
