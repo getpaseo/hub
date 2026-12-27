@@ -1813,12 +1813,11 @@ states:
     });
   });
 
-  it("delivers GitHub +1 on success and -1 on failure through terminal notification recovery for workflow_v2", async () => {
+  async function createGitHubTerminalNotificationFixture(name: string) {
     const fx = await createPGliteFixture();
-    try {
-      const { installationId, repositoryId } = await connectGitHub(fx);
-      const yaml = `version: 2
-name: paseo-issue-triage-v2
+    const { installationId, repositoryId } = await connectGitHub(fx);
+    const yaml = `version: 2
+name: ${name}
 on:
   github.issue_label_added:
     connection: getpaseo
@@ -1841,11 +1840,14 @@ states:
       ok:
         terminal: done
 `;
-      const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
-
-      const createdReactions: Parameters<GitHubReactionClient["createReaction"]>[0][] = [];
-      const deletedReactions: Parameters<GitHubReactionClient["deleteReaction"]>[0][] = [];
-      const reactions: GitHubReactionClient = {
+    const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
+    const createdReactions: Parameters<GitHubReactionClient["createReaction"]>[0][] = [];
+    const deletedReactions: Parameters<GitHubReactionClient["deleteReaction"]>[0][] = [];
+    const createdComments: unknown[] = [];
+    const githubProvider = createGitHubTriggerProvider({
+      configurationStoreForProject: (projectId) =>
+        new ProjectConfigurationStore(fx.database, projectId),
+      reactions: {
         async createReaction(input) {
           createdReactions.push(input);
           return { id: createdReactions.length };
@@ -1853,205 +1855,42 @@ states:
         async deleteReaction(input) {
           deletedReactions.push(input);
         },
-      };
-      const githubProvider = createGitHubTriggerProvider({
-        configurationStoreForProject: (projectId) =>
-          new ProjectConfigurationStore(fx.database, projectId),
-        reactions,
-      });
-      const daemonModule = createDaemonModule({
-        database: fx.database,
-        connectionForDaemon: () => undefined,
-        providers: [githubProvider],
-        publicBaseUrl: "https://hub.test",
-        completionTokenSecret: "test-completion-secret",
-      });
-
-      const { dispatchLaunchMachineIntent } = recordLaunches(fx);
-      let currentTime = new Date("2026-10-01T16:00:00.000Z");
-      const { handler, engine, v2Engine } = createDispatcherWithEngine({
-        database: fx.database,
-        entitlements: fx.entitlements,
-        providers: [githubProvider],
-        dispatchableDaemonIds: () => [fx.daemonId],
-        now: () => currentTime,
-        dispatchLaunchMachineIntent,
-        onWorkflowRunTerminal: (run) => daemonModule.lifecycle.notifyWorkflowRunTerminal(run),
-      });
-
-      const acceptAndFinish = async (
-        deliveryId: string,
-        issueNumber: number,
-        outcome: "succeeded" | "failed",
-      ) => {
-        const accepted = await fx.database.acceptGitHubEvent({
-          installationId,
-          repositoryId,
-          deliveryId,
-          source: "github.issues",
-          repo: "getpaseo/paseo",
-          payload: {
-            id: deliveryId,
-            type: "issues",
-            repo: "getpaseo/paseo",
-            repositoryId,
-            installationId,
-            createdAt: currentTime.toISOString(),
-            payload: {
-              action: "labeled",
-              label: { name: "triage" },
-              issue: {
-                number: issueNumber,
-                title: "Fix bug",
-                body: "Details",
-                html_url: `https://github.com/getpaseo/paseo/issues/${String(issueNumber)}`,
-                user: { login: "alice" },
-              },
-              repository: { id: repositoryId, full_name: "getpaseo/paseo" },
-              sender: { id: 7, login: "alice", type: "User" },
-            },
-          },
-          receivedAt: currentTime,
-        });
-        assert.equal(accepted.status, "accepted");
-        const ev = accepted.events.find((e) => e.projectId === trigger.runtimeProjectId)!;
-        await handler(ev);
-        await v2Engine.processAvailable();
-
-        const [run] = await fx.database.findTriggerRunsByProviderEventReceiptId(
-          ev.providerEventReceiptId,
-        );
-        assert.ok(run?.outcome === "accepted");
-        const [step] = await fx.database.listWorkflowStepRunsForTriggerRun(run.id);
-        assert.ok(step?.agentExecutionId);
-
-        currentTime = new Date(currentTime.getTime() + 60_000);
-        await fx.database.completeWorkflowAgentExecution({
-          executionId: step.agentExecutionId,
-          executionStatus: outcome,
-          stepStatus: outcome,
-          result: outcome === "succeeded" ? { output: {} } : { reason: "agent_failed" },
-          stepOutput: outcome === "succeeded" ? {} : undefined,
-          observedAt: currentTime,
-        });
-        await v2Engine.processAvailable();
-
-        const terminalRun = await fx.database.findTriggerRunById(run.id);
-        assert.ok(terminalRun?.outcome === "accepted");
-        assert.equal(terminalRun.status, outcome);
-
-        await engine.processAvailable();
-        const delivered = await fx.database.findTriggerRunById(run.id);
-        assert.ok(delivered?.outcome === "accepted");
-        return delivered;
-      };
-
-      try {
-        const succeededRun = await acceptAndFinish("gh-triage-ok", 128, "succeeded");
-        assert.equal(succeededRun.terminalNotificationAttempts, 1);
-        assert.equal(succeededRun.terminalNotificationNextAttemptAt, null);
-        assert.ok(succeededRun.terminalNotificationDeliveredAt !== null);
-        assert.deepEqual(succeededRun.reactionState, { reactionId: 1 });
-        assert.ok(
-          typeof succeededRun.triggerContext === "object" && succeededRun.triggerContext !== null,
-        );
-        assert.equal(Reflect.get(succeededRun.triggerContext, "organizationId"), fx.organizationId);
-
-        const failedRun = await acceptAndFinish("gh-triage-fail", 129, "failed");
-        assert.equal(failedRun.terminalNotificationAttempts, 1);
-        assert.equal(failedRun.terminalNotificationNextAttemptAt, null);
-        assert.ok(failedRun.terminalNotificationDeliveredAt !== null);
-        assert.deepEqual(failedRun.reactionState, { reactionId: 2 });
-
-        assert.deepEqual(deletedReactions, []);
-        assert.deepEqual(createdReactions, [
-          {
-            installationId,
-            repo: "getpaseo/paseo",
-            subject: { kind: "item", issueNumber: 128 },
-            content: "+1",
-          },
-          {
-            installationId,
-            repo: "getpaseo/paseo",
-            subject: { kind: "item", issueNumber: 129 },
-            content: "-1",
-          },
-        ]);
-      } finally {
-        await engine.stop();
-        await v2Engine.stop();
-        await daemonModule.lifecycle.stop();
-      }
-    } finally {
-      await fx.close();
-    }
-  });
-
-  it("settles legacy stored workflow_v2 GitHub runs lacking target and reactionSubject without crashing", async () => {
-    const fx = await createPGliteFixture();
-    try {
-      const { installationId, repositoryId } = await connectGitHub(fx);
-      const yaml = `version: 2
-name: legacy-gh-v2
-on:
-  github.issue_label_added:
-    connection: getpaseo
-    filters:
-      repo: getpaseo/paseo
-      label: triage
-      from_users:
-        - alice
-initial: triage
-states:
-  triage:
-    kind: agent
-    target:
-      daemon: devbox
-      cwd: /workspace/app
-    agent:
-      provider: codex
-    prompt: "Triage"
-    on:
-      ok:
-        terminal: done
-`;
-      const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
-      const createdReactions: Parameters<GitHubReactionClient["createReaction"]>[0][] = [];
-      const createdComments: unknown[] = [];
-      const githubProvider = createGitHubTriggerProvider({
-        configurationStoreForProject: (projectId) =>
-          new ProjectConfigurationStore(fx.database, projectId),
-        reactions: {
-          async createReaction(input) {
-            createdReactions.push(input);
-            return { id: 1 };
-          },
-          async deleteReaction() {},
+      },
+      comments: {
+        async createIssueComment(input) {
+          createdComments.push(input);
         },
-        comments: {
-          async createIssueComment(input) {
-            createdComments.push(input);
-          },
-        },
-      });
-      const daemonModule = createDaemonModule({
-        database: fx.database,
-        connectionForDaemon: () => undefined,
-        providers: [githubProvider],
-        publicBaseUrl: "https://hub.test",
-        completionTokenSecret: "test-completion-secret",
-      });
+      },
+    });
+    const daemonModule = createDaemonModule({
+      database: fx.database,
+      connectionForDaemon: () => undefined,
+      providers: [githubProvider],
+      publicBaseUrl: "https://hub.test",
+      completionTokenSecret: "test-completion-secret",
+    });
 
-      const currentTime = new Date("2026-10-01T16:10:00.000Z");
+    const { dispatchLaunchMachineIntent } = recordLaunches(fx);
+    let currentTime = new Date("2026-10-01T16:00:00.000Z");
+    const { handler, engine, v2Engine } = createDispatcherWithEngine({
+      database: fx.database,
+      entitlements: fx.entitlements,
+      providers: [githubProvider],
+      dispatchableDaemonIds: () => [fx.daemonId],
+      now: () => currentTime,
+      dispatchLaunchMachineIntent,
+      onWorkflowRunTerminal: (run) => daemonModule.lifecycle.notifyWorkflowRunTerminal(run),
+    });
+
+    const acceptIssueLabeledEvent = async (deliveryId: string, issueNumber: number) => {
       const accepted = await fx.database.acceptGitHubEvent({
         installationId,
         repositoryId,
-        deliveryId: "gh-legacy-v2-row",
+        deliveryId,
         source: "github.issues",
         repo: "getpaseo/paseo",
         payload: {
-          id: "gh-legacy-v2-row",
+          id: deliveryId,
           type: "issues",
           repo: "getpaseo/paseo",
           repositoryId,
@@ -2060,32 +1899,151 @@ states:
           payload: {
             action: "labeled",
             label: { name: "triage" },
-            issue: { number: 130, title: "Old row" },
+            issue: {
+              number: issueNumber,
+              title: "Fix bug",
+              body: "Details",
+              html_url: `https://github.com/getpaseo/paseo/issues/${String(issueNumber)}`,
+              user: { login: "alice" },
+            },
+            repository: { id: repositoryId, full_name: "getpaseo/paseo" },
             sender: { id: 7, login: "alice", type: "User" },
           },
         },
         receivedAt: currentTime,
       });
       assert.equal(accepted.status, "accepted");
-      const ev = accepted.events.find((e) => e.projectId === trigger.runtimeProjectId)!;
+      return accepted.events.find((e) => e.projectId === trigger.runtimeProjectId)!;
+    };
+
+    const close = async () => {
+      await engine.stop();
+      await v2Engine.stop();
+      await daemonModule.lifecycle.stop();
+      await fx.close();
+    };
+
+    return {
+      fx,
+      trigger,
+      installationId,
+      createdReactions,
+      deletedReactions,
+      createdComments,
+      daemonModule,
+      handler,
+      engine,
+      v2Engine,
+      now: () => currentTime,
+      advanceByMs: (ms: number) => {
+        currentTime = new Date(currentTime.getTime() + ms);
+      },
+      acceptIssueLabeledEvent,
+      close,
+    };
+  }
+
+  it("delivers GitHub +1 on success and -1 on failure through terminal notification recovery for workflow_v2", async () => {
+    const setup = await createGitHubTerminalNotificationFixture("paseo-issue-triage-v2");
+    try {
+      const acceptAndFinish = async (
+        deliveryId: string,
+        issueNumber: number,
+        outcome: "succeeded" | "failed",
+      ) => {
+        const ev = await setup.acceptIssueLabeledEvent(deliveryId, issueNumber);
+        await setup.handler(ev);
+        await setup.v2Engine.processAvailable();
+
+        const [run] = await setup.fx.database.findTriggerRunsByProviderEventReceiptId(
+          ev.providerEventReceiptId,
+        );
+        assert.ok(run?.outcome === "accepted");
+        const [step] = await setup.fx.database.listWorkflowStepRunsForTriggerRun(run.id);
+        assert.ok(step?.agentExecutionId);
+
+        setup.advanceByMs(60_000);
+        await setup.fx.database.completeWorkflowAgentExecution({
+          executionId: step.agentExecutionId,
+          executionStatus: outcome,
+          stepStatus: outcome,
+          result: outcome === "succeeded" ? { output: {} } : { reason: "agent_failed" },
+          stepOutput: outcome === "succeeded" ? {} : undefined,
+          observedAt: setup.now(),
+        });
+        await setup.v2Engine.processAvailable();
+
+        const terminalRun = await setup.fx.database.findTriggerRunById(run.id);
+        assert.ok(terminalRun?.outcome === "accepted");
+        assert.equal(terminalRun.status, outcome);
+
+        await setup.engine.processAvailable();
+        const delivered = await setup.fx.database.findTriggerRunById(run.id);
+        assert.ok(delivered?.outcome === "accepted");
+        return delivered;
+      };
+
+      const succeededRun = await acceptAndFinish("gh-triage-ok", 128, "succeeded");
+      assert.equal(succeededRun.terminalNotificationAttempts, 1);
+      assert.equal(succeededRun.terminalNotificationNextAttemptAt, null);
+      assert.ok(succeededRun.terminalNotificationDeliveredAt !== null);
+      assert.deepEqual(succeededRun.reactionState, { reactionId: 1 });
+      assert.ok(
+        typeof succeededRun.triggerContext === "object" && succeededRun.triggerContext !== null,
+      );
+      assert.equal(
+        Reflect.get(succeededRun.triggerContext, "organizationId"),
+        setup.fx.organizationId,
+      );
+
+      const failedRun = await acceptAndFinish("gh-triage-fail", 129, "failed");
+      assert.equal(failedRun.terminalNotificationAttempts, 1);
+      assert.equal(failedRun.terminalNotificationNextAttemptAt, null);
+      assert.ok(failedRun.terminalNotificationDeliveredAt !== null);
+      assert.deepEqual(failedRun.reactionState, { reactionId: 2 });
+
+      assert.deepEqual(setup.deletedReactions, []);
+      assert.deepEqual(setup.createdReactions, [
+        {
+          installationId: setup.installationId,
+          repo: "getpaseo/paseo",
+          subject: { kind: "item", issueNumber: 128 },
+          content: "+1",
+        },
+        {
+          installationId: setup.installationId,
+          repo: "getpaseo/paseo",
+          subject: { kind: "item", issueNumber: 129 },
+          content: "-1",
+        },
+      ]);
+    } finally {
+      await setup.close();
+    }
+  });
+
+  it("settles legacy stored workflow_v2 GitHub runs lacking target and reactionSubject without crashing", async () => {
+    const setup = await createGitHubTerminalNotificationFixture("legacy-gh-v2");
+    try {
+      const ev = await setup.acceptIssueLabeledEvent("gh-legacy-v2-row", 130);
+      const currentTime = setup.now();
 
       // Seed the exact legacy minimal trigger_context shape persisted before this fix.
-      const legacyTriggerContext = {
-        provider: "github",
-        deliveryId: ev.deliveryId,
-        connectionId: ev.connectionId,
-        resourceId: ev.resourceId,
-        event: ev.payload,
-      };
-      const { run } = await fx.database.createAcceptedTriggerRun({
-        organizationId: fx.organizationId,
-        projectId: trigger.runtimeProjectId,
+      const { run } = await setup.fx.database.createAcceptedTriggerRun({
+        organizationId: setup.fx.organizationId,
+        projectId: setup.trigger.runtimeProjectId,
         configurationRevisionId: ev.configurationRevisionId,
         providerEventReceiptId: ev.providerEventReceiptId,
         configuredTriggerName: "legacy-gh-v2",
         prompt: "",
         inputs: {},
-        triggerContext: legacyTriggerContext,
+        triggerContext: {
+          provider: "github",
+          deliveryId: ev.deliveryId,
+          connectionId: ev.connectionId,
+          resourceId: ev.resourceId,
+          event: ev.payload,
+        },
         outputContext: {
           provider: "github",
           connectionId: ev.connectionId,
@@ -2095,7 +2053,7 @@ states:
         stepIds: ["triage"],
         createdAt: currentTime,
       });
-      await fx.runtime.query(
+      await setup.fx.runtime.query(
         `update trigger_runs
            set workflow_version = 2,
                status = 'succeeded',
@@ -2105,46 +2063,33 @@ states:
         [run.id, currentTime],
       );
 
-      const { engine } = createDispatcherWithEngine({
-        database: fx.database,
-        entitlements: fx.entitlements,
-        providers: [githubProvider],
-        now: () => currentTime,
-        onWorkflowRunTerminal: (terminalRun) =>
-          daemonModule.lifecycle.notifyWorkflowRunTerminal(terminalRun),
-      });
-      try {
-        await engine.processAvailable();
-        const settled = await fx.database.findTriggerRunById(run.id);
-        assert.ok(settled?.outcome === "accepted");
-        assert.equal(settled.terminalNotificationAttempts, 1);
-        assert.equal(settled.terminalNotificationNextAttemptAt, null);
-        assert.ok(settled.terminalNotificationDeliveredAt !== null);
-        assert.equal(settled.reactionState, null);
-        assert.deepEqual(createdReactions, []);
-        assert.deepEqual(createdComments, []);
+      await setup.engine.processAvailable();
+      const settled = await setup.fx.database.findTriggerRunById(run.id);
+      assert.ok(settled?.outcome === "accepted");
+      assert.equal(settled.terminalNotificationAttempts, 1);
+      assert.equal(settled.terminalNotificationNextAttemptAt, null);
+      assert.ok(settled.terminalNotificationDeliveredAt !== null);
+      assert.equal(settled.reactionState, null);
+      assert.deepEqual(setup.createdReactions, []);
+      assert.deepEqual(setup.createdComments, []);
 
-        // Execution-limit denial on a legacy row must also no-op cleanly instead of throwing.
-        const limitResult = await daemonModule.lifecycle.notifyWorkflowRunTerminal({
-          ...settled,
-          status: "failed",
-          failureReason: JSON.stringify({
-            error: "entitlement_denied",
-            entitlement: "executions.monthly",
-            kind: "meter",
-            limit: 50,
-            current: 50,
-          }),
-        });
-        assert.equal(limitResult, null);
-        assert.deepEqual(createdReactions, []);
-        assert.deepEqual(createdComments, []);
-      } finally {
-        await engine.stop();
-        await daemonModule.lifecycle.stop();
-      }
+      // Execution-limit denial on a legacy row must also no-op cleanly instead of throwing.
+      const limitResult = await setup.daemonModule.lifecycle.notifyWorkflowRunTerminal({
+        ...settled,
+        status: "failed",
+        failureReason: JSON.stringify({
+          error: "entitlement_denied",
+          entitlement: "executions.monthly",
+          kind: "meter",
+          limit: 50,
+          current: 50,
+        }),
+      });
+      assert.equal(limitResult, null);
+      assert.deepEqual(setup.createdReactions, []);
+      assert.deepEqual(setup.createdComments, []);
     } finally {
-      await fx.close();
+      await setup.close();
     }
   });
 });

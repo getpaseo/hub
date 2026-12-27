@@ -275,12 +275,13 @@ export function createGitHubTriggerProvider(options: {
       return launch.triggerContext.event;
     },
     async onDispatchAccepted(triggerContext, _outputContext, reactionState) {
-      if (!hasReactionTarget(triggerContext)) return null;
+      const reactionTarget = readGitHubReactionTarget(triggerContext);
+      if (reactionTarget === undefined) return null;
       if (githubReactionId(reactionState) !== undefined) return reactionState;
       const reaction = await options.reactions.createReaction({
-        installationId: triggerContext.target.installationId,
-        repo: triggerContext.target.repository,
-        subject: triggerContext.reactionSubject,
+        installationId: reactionTarget.target.installationId,
+        repo: reactionTarget.target.repository,
+        subject: reactionTarget.subject,
         content: "eyes",
       });
       return reaction === null ? null : ({ reactionId: reaction.id } satisfies GitHubReactionState);
@@ -289,22 +290,24 @@ export function createGitHubTriggerProvider(options: {
       return reactToLifecycle(options.reactions, triggerContext, "+1", reactionState);
     },
     async onAgentExecutionFailed(triggerContext, _outputContext, reason, reactionState) {
-      if (isExecutionLimitDenial(reason) && hasExecutionLimitNoticeTarget(triggerContext)) {
+      if (isExecutionLimitDenial(reason)) {
+        const noticeTarget = readExecutionLimitNoticeTarget(triggerContext);
+        if (noticeTarget === undefined) return null;
         if (options.comments === undefined) throw new Error("GitHub comment client unavailable");
-        const [owner, repo] = splitRepo(triggerContext.target.repository);
+        const [owner, repo] = splitRepo(noticeTarget.target.repository);
         await deletePreviousReaction(
           options.reactions,
-          triggerContext,
+          readGitHubReactionTarget(triggerContext),
           githubReactionId(reactionState),
         );
         await options.comments.createIssueComment({
-          installationId: triggerContext.target.installationId,
+          installationId: noticeTarget.target.installationId,
           owner,
           repo,
-          issueNumber: triggerContext.event.github.item.number,
+          issueNumber: noticeTarget.issueNumber,
           body: await agentFailureNotice(
             reason,
-            triggerContext.organizationId,
+            noticeTarget.organizationId,
             options.billingUrlForOrganization ?? missingBillingUrl,
           ),
         });
@@ -338,22 +341,34 @@ function buildGitHubMergeData(event: NormalizedGitHubEvent): GitHubMergeData {
   };
 }
 
+interface GitHubStoredReactionTarget {
+  readonly target: GitHubTriggerContext["target"];
+  readonly subject: GitHubReactionSubject;
+}
+
+interface GitHubStoredNoticeTarget {
+  readonly target: GitHubTriggerContext["target"];
+  readonly organizationId: string;
+  readonly issueNumber: number;
+}
+
 async function reactToLifecycle(
   reactions: GitHubReactionClient,
-  triggerContext: GitHubTriggerContext,
+  triggerContext: unknown,
   content: GitHubReactionContent,
   reactionState?: TriggerProviderReactionState,
 ): Promise<GitHubReactionState | null> {
-  if (!hasReactionTarget(triggerContext)) {
+  const reactionTarget = readGitHubReactionTarget(triggerContext);
+  if (reactionTarget === undefined) {
     return null;
   }
 
-  await deletePreviousReaction(reactions, triggerContext, githubReactionId(reactionState));
+  await deletePreviousReaction(reactions, reactionTarget, githubReactionId(reactionState));
 
   const reaction = await reactions.createReaction({
-    installationId: triggerContext.target.installationId,
-    repo: triggerContext.target.repository,
-    subject: triggerContext.reactionSubject,
+    installationId: reactionTarget.target.installationId,
+    repo: reactionTarget.target.repository,
+    subject: reactionTarget.subject,
     content,
   });
   return reaction === null ? null : ({ reactionId: reaction.id } satisfies GitHubReactionState);
@@ -361,52 +376,81 @@ async function reactToLifecycle(
 
 async function deletePreviousReaction(
   reactions: GitHubReactionClient,
-  triggerContext: GitHubTriggerContext,
+  reactionTarget: GitHubStoredReactionTarget | undefined,
   reactionId: number | undefined,
 ): Promise<void> {
-  if (!hasReactionTarget(triggerContext) || reactionId === undefined) {
+  if (reactionTarget === undefined || reactionId === undefined) {
     return;
   }
 
   await reactions.deleteReaction({
-    installationId: triggerContext.target.installationId,
-    repo: triggerContext.target.repository,
-    subject: triggerContext.reactionSubject,
+    installationId: reactionTarget.target.installationId,
+    repo: reactionTarget.target.repository,
+    subject: reactionTarget.subject,
     reactionId,
   });
 }
 
-function hasReactionTarget(
-  triggerContext: GitHubTriggerContext,
-): triggerContext is GitHubTriggerContext & { reactionSubject: GitHubReactionSubject } {
-  const candidate = triggerContext as {
-    reactionSubject?: GitHubReactionSubject | null;
-    target?: { installationId?: unknown; repository?: unknown };
-  };
-  return (
-    candidate.reactionSubject !== null &&
-    candidate.reactionSubject !== undefined &&
-    typeof candidate.target?.installationId === "number" &&
-    typeof candidate.target?.repository === "string"
-  );
+function readGitHubTarget(triggerContext: unknown): GitHubTriggerContext["target"] | undefined {
+  if (typeof triggerContext !== "object" || triggerContext === null) {
+    return undefined;
+  }
+  const target: unknown = Reflect.get(triggerContext, "target");
+  if (typeof target !== "object" || target === null) {
+    return undefined;
+  }
+  const installationId: unknown = Reflect.get(target, "installationId");
+  const repository: unknown = Reflect.get(target, "repository");
+  if (typeof installationId !== "number" || typeof repository !== "string") {
+    return undefined;
+  }
+  return { installationId, repository };
 }
 
-function hasExecutionLimitNoticeTarget(
-  triggerContext: GitHubTriggerContext,
-): triggerContext is GitHubTriggerContext & {
-  event: { github: { item: { number: number } } };
-} {
-  const candidate = triggerContext as {
-    organizationId?: unknown;
-    target?: { installationId?: unknown; repository?: unknown };
-    event?: { github?: { item?: { number?: unknown } | null } };
-  };
-  return (
-    typeof candidate.organizationId === "string" &&
-    typeof candidate.target?.installationId === "number" &&
-    typeof candidate.target?.repository === "string" &&
-    typeof candidate.event?.github?.item?.number === "number"
-  );
+function readGitHubReactionTarget(triggerContext: unknown): GitHubStoredReactionTarget | undefined {
+  const target = readGitHubTarget(triggerContext);
+  if (target === undefined || typeof triggerContext !== "object" || triggerContext === null) {
+    return undefined;
+  }
+  const subject = readGitHubReactionSubject(Reflect.get(triggerContext, "reactionSubject"));
+  return subject === undefined ? undefined : { target, subject };
+}
+
+function readGitHubReactionSubject(value: unknown): GitHubReactionSubject | undefined {
+  if (typeof value !== "object" || value === null) {
+    return undefined;
+  }
+  const kind: unknown = Reflect.get(value, "kind");
+  if (kind === "item") {
+    const issueNumber: unknown = Reflect.get(value, "issueNumber");
+    return typeof issueNumber === "number" ? { kind, issueNumber } : undefined;
+  }
+  if (kind === "issue_comment" || kind === "pull_request_review_comment") {
+    const commentId: unknown = Reflect.get(value, "commentId");
+    return typeof commentId === "number" ? { kind, commentId } : undefined;
+  }
+  return undefined;
+}
+
+function readExecutionLimitNoticeTarget(
+  triggerContext: unknown,
+): GitHubStoredNoticeTarget | undefined {
+  const target = readGitHubTarget(triggerContext);
+  if (target === undefined || typeof triggerContext !== "object" || triggerContext === null) {
+    return undefined;
+  }
+  const organizationId: unknown = Reflect.get(triggerContext, "organizationId");
+  const event: unknown = Reflect.get(triggerContext, "event");
+  const github: unknown =
+    typeof event === "object" && event !== null ? Reflect.get(event, "github") : undefined;
+  const item: unknown =
+    typeof github === "object" && github !== null ? Reflect.get(github, "item") : undefined;
+  const issueNumber: unknown =
+    typeof item === "object" && item !== null ? Reflect.get(item, "number") : undefined;
+  if (typeof organizationId !== "string" || typeof issueNumber !== "number") {
+    return undefined;
+  }
+  return { target, organizationId, issueNumber };
 }
 
 function githubReactionId(state: TriggerProviderReactionState | undefined): number | undefined {
