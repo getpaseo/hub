@@ -12,7 +12,7 @@ import {
 } from "../workflows/hub-store.js";
 import { isTerminalWorkflowStepStatus } from "../workflows/step-context.js";
 import { acceptWorkflowRun } from "./workflow-intake.js";
-import { wakeWorkflowRun } from "./workflow-wakeups.js";
+import { nudgeWorkflowRun, wakeWorkflowRun } from "./workflow-wakeups.js";
 import { randomUUID } from "node:crypto";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { parseCompiledHubConfig, type JsonValue } from "../config/compiler.js";
@@ -785,6 +785,10 @@ class PgDatabase implements Database {
            lease_expires_at = null, waiting_for_daemon_id = null`,
       [triggerRunId, availableAt],
     );
+  }
+
+  async nudgeWorkflowRun(triggerRunId: string, availableAt: Date) {
+    await nudgeWorkflowRun(this.pool, triggerRunId, availableAt);
   }
 
   async deleteWorkflowWakeup(triggerRunId: string) {

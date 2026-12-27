@@ -818,6 +818,57 @@ function registerWorkflowStoreContractSuite(
       }
     });
 
+    it("counts a pace start stamped later than the admission that reads it", async () => {
+      const fx = await createFixture();
+      try {
+        const limits = { pace: { max: 1, windowMs: HOUR_MS } };
+        const earlier = new Date("2026-10-01T12:00:00.000Z");
+        const later = new Date(earlier.getTime() + 1);
+        const first = await acceptLimitedRun(fx, "clock-first", earlier);
+        const second = await acceptLimitedRun(fx, "clock-second", earlier);
+
+        // Each worker reads its clock before it gets the step, so the order can reverse.
+        assert.equal((await first.begin(limits, later)).status, "running");
+        assert.equal((await second.begin(limits, earlier)).status, "waiting");
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("passes the nudge down the line while places remain", async () => {
+      const fx = await createFixture();
+      try {
+        const limits = { concurrency: 2 };
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const holders = [];
+        for (const delivery of ["pair-first", "pair-second"]) {
+          const run = await acceptLimitedRun(fx, delivery, t0);
+          holders.push({ run, attempt: await run.begin(limits, t0) });
+        }
+        const third = await acceptLimitedRun(fx, "pair-third", t0);
+        const thirdAttempt = await third.begin(limits, t0);
+        const fourth = await acceptLimitedRun(fx, "pair-fourth", t0);
+        await fourth.begin(limits, t0);
+
+        // Both places free up before anyone takes the first nudge.
+        for (const { run, attempt } of holders) {
+          await run.store.completeStepAttempt({
+            runId: run.runId,
+            attemptId: attempt.id,
+            status: "completed",
+            outcome: "ok",
+            now: t0,
+          });
+        }
+        assert.equal(await claimNudged(fx, t0), third.runId);
+        await third.store.resumeStepAttempt(thirdAttempt.id, { limits, now: t0 });
+
+        assert.equal(await claimNudged(fx, t0), fourth.runId);
+      } finally {
+        await fx.close();
+      }
+    });
+
     it("records a limited attempt on a paused run as cancelled, holding no place", async () => {
       const fx = await createFixture();
       try {
@@ -891,25 +942,28 @@ registerWorkflowStoreContractSuite("HubWorkflowStore / PGlite", createPGliteFixt
 describe("WorkflowStore step limits across Postgres connections", () => {
   it("admits no more than the limit when runs reach a step at the same moment", async () => {
     const postgres = await new PostgreSqlContainer("postgres:17-alpine").start();
-    const fx = await createSqlFixture(await postgresDatabaseRuntime(postgres.getConnectionUri()));
     try {
-      /** How many of eight runs that reach the step together are admitted. */
-      const race = async (name: string, limits: StepLimitsIR, at: Date) => {
-        const runs = [];
-        for (let index = 0; index < 8; index += 1) {
-          runs.push(await acceptLimitedRun(fx, `${name}-${index}`, at));
-        }
-        const attempts = await Promise.all(runs.map((run) => run.begin(limits, at)));
-        return attempts.filter((attempt) => attempt.status === "running").length;
-      };
-      const t0 = new Date("2026-10-01T12:00:00.000Z");
-      // Later than the first race's window, so its start no longer counts.
-      const t1 = new Date(t0.getTime() + 2 * HOUR_MS);
+      const fx = await createSqlFixture(await postgresDatabaseRuntime(postgres.getConnectionUri()));
+      try {
+        /** How many of eight runs that reach the step together are admitted. */
+        const race = async (name: string, limits: StepLimitsIR, at: Date) => {
+          const runs = [];
+          for (let index = 0; index < 8; index += 1) {
+            runs.push(await acceptLimitedRun(fx, `${name}-${index}`, at));
+          }
+          const attempts = await Promise.all(runs.map((run) => run.begin(limits, at)));
+          return attempts.filter((attempt) => attempt.status === "running").length;
+        };
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        // Later than the first race's window, so its start no longer counts.
+        const t1 = new Date(t0.getTime() + 2 * HOUR_MS);
 
-      assert.equal(await race("race-concurrency", { concurrency: 1 }, t0), 1);
-      assert.equal(await race("race-pace", { pace: { max: 2, windowMs: HOUR_MS } }, t1), 2);
+        assert.equal(await race("race-concurrency", { concurrency: 1 }, t0), 1);
+        assert.equal(await race("race-pace", { pace: { max: 2, windowMs: HOUR_MS } }, t1), 2);
+      } finally {
+        await fx.close();
+      }
     } finally {
-      await fx.close();
       await postgres.stop();
     }
   }, 180_000);

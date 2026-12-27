@@ -31,12 +31,21 @@ import {
   type WorkflowStepRunRecord,
   type WorkflowWakeupRecord,
 } from "../db/types.js";
-import { wakeMemoryWorkflowRun } from "../db/workflow-wakeups.js";
+import { nudgeMemoryWorkflowRun } from "../db/workflow-wakeups.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
 import { inputContext } from "./step-context.js";
-import { paceWindowStart, placesFreed, stepLimitWait, type StepUsage } from "./step-limits.js";
+import {
+  hasRoomAfterStart,
+  paceWindowStart,
+  placesFreed,
+  resumeTime,
+  startRefusal,
+  STEP_LIMIT_REASONS,
+  stepLimitWait,
+  type StepUsage,
+} from "./step-limits.js";
 
 export interface MemoryWorkflowStoreBacking {
   readonly triggerRuns: Map<string, TriggerRunRecord>;
@@ -387,7 +396,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
   ): Promise<StepAttemptRecord | undefined> {
     const active = this.findActiveAttempt(attemptId);
     if (active === undefined || active.step.status !== "waiting") return undefined;
-    const now = options.now ?? (options.limits === undefined ? undefined : new Date());
+    const now = resumeTime(options);
     return this.admitAttempt(active.run, active.step, options.limits, now);
   }
 
@@ -417,12 +426,18 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     limits: StepLimitsIR | undefined,
     now: Date | undefined,
   ): StepAttemptRecord {
+    let passNudgeOn = false;
     if (limits !== undefined && now !== undefined) {
-      if (run.status !== "running" && run.status !== "waiting") {
-        return this.refuseAttempt(run, step, now);
-      }
-      const wait = stepLimitWait(limits, this.readStepUsage(run, step, limits, now), now);
+      const refusal = startRefusal({
+        status: mapRunStatusToWorkflow(run.status),
+        terminalReason: readStateData(run).terminalReason,
+        failureReason: run.failureReason,
+      });
+      if (refusal !== undefined) return this.refuseAttempt(step, refusal, now);
+      const usage = this.readStepUsage(run, step, limits, now);
+      const wait = stepLimitWait(limits, usage, now);
       if (wait !== undefined) return this.parkAttempt(run, step, wait, now);
+      passNudgeOn = hasRoomAfterStart(limits, usage);
     }
     const started: WorkflowStepRunRecord = {
       ...step,
@@ -439,21 +454,18 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       currentState: step.stepId,
       stateData: toHubJsonRecord(state),
     });
+    // Places freed together all nudge one waiter, so each start hands the nudge to the next.
+    if (passNudgeOn && now !== undefined) {
+      this.wakeNextInLine(run, step.stepId, STEP_LIMIT_REASONS, now);
+    }
     return this.toStepAttemptRecord(started);
   }
 
-  private refuseAttempt(
-    run: AcceptedTriggerRunRecord,
-    step: WorkflowStepRunRecord,
-    now: Date,
-  ): StepAttemptRecord {
+  private refuseAttempt(step: WorkflowStepRunRecord, reason: string, now: Date): StepAttemptRecord {
     const refused: WorkflowStepRunRecord = {
       ...step,
       status: "cancelled",
-      failureReason:
-        readStateData(run).terminalReason ??
-        run.failureReason ??
-        mapRunStatusToWorkflow(run.status),
+      failureReason: reason,
       completedAt: now,
     };
     this.backing.workflowStepRuns.set(step.id, refused);
@@ -511,7 +523,8 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       if (other.status === "running") running += 1;
       const { startedAt } = other;
       if (other.status === "skipped" || startedAt === null) continue;
-      if (startedAt > windowStart && startedAt <= now) starts.push(startedAt);
+      // A start stamped after `now` still counts: its caller read the clock later and got here first.
+      if (startedAt > windowStart) starts.push(startedAt);
     }
     starts.sort((a, b) => a.getTime() - b.getTime());
     return { running, starts: starts.length, oldestStart: starts[0] ?? null };
@@ -545,7 +558,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     now: Date,
   ): void {
     const next = this.findStepLimitWaitRecord(run, stepId, reasons);
-    if (next !== undefined) wakeMemoryWorkflowRun(this.backing.workflowWakeups, next.runId, now);
+    if (next !== undefined) nudgeMemoryWorkflowRun(this.backing.workflowWakeups, next.runId, now);
   }
 
   async completeStepAttempt(input: CompleteStepAttemptInput): Promise<WorkflowRunSnapshot> {
@@ -658,7 +671,10 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
         run === undefined ||
         run.outcome !== "accepted" ||
         run.status !== "waiting" ||
-        !this.runMatchesScope(run)
+        !this.runMatchesScope(run) ||
+        // An engine scoped to a revision cannot move another revision's runs.
+        (this.scope.configurationRevisionId !== undefined &&
+          run.configurationRevisionId !== this.scope.configurationRevisionId)
       ) {
         continue;
       }

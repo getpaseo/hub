@@ -10,7 +10,7 @@ import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js
 import { linearConnectionRequiresReauthorization } from "../providers/linear/client.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "../workflows/hub-store.js";
 import { MemoryWorkflowStore } from "../workflows/memory-store.js";
-import { wakeMemoryWorkflowRun } from "./workflow-wakeups.js";
+import { nudgeMemoryWorkflowRun, wakeMemoryWorkflowRun } from "./workflow-wakeups.js";
 import { isTerminalWorkflowStepStatus } from "../workflows/step-context.js";
 import type {
   AgentExecutionRecord,
@@ -604,6 +604,10 @@ class MemoryDatabase implements Database {
 
   async wakeWorkflowRun(triggerRunId: string, availableAt: Date) {
     wakeMemoryWorkflowRun(this.workflowWakeups, triggerRunId, availableAt);
+  }
+
+  async nudgeWorkflowRun(triggerRunId: string, availableAt: Date) {
+    nudgeMemoryWorkflowRun(this.workflowWakeups, triggerRunId, availableAt);
   }
 
   async deleteWorkflowWakeup(triggerRunId: string) {

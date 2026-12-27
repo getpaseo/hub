@@ -70,7 +70,7 @@ async function createHub(workflow: LimitedWorkflow) {
     dispatchableDaemonIds: () => (world.daemonOnline ? [fx.daemonId] : []),
     now: () => world.now,
     dispatchLaunchMachineIntent: (intent, secrets) => {
-      launched.push(/PR \d+ revision \w+/.exec(JSON.stringify(intent))?.[0] ?? "");
+      launched.push(intent.prompt);
       return daemonModule.lifecycle.handoffLaunchMachineIntent(intent, secrets);
     },
     onCancelExecution: async (execution) => {
@@ -229,6 +229,30 @@ describe("v2 workflow step concurrency", () => {
     }
   });
 
+  it("leaves a parked run with the worker that holds it", async () => {
+    const hub = await createHub({ limits: "concurrency: 1" });
+    try {
+      await hub.run(1);
+      await hub.run(2);
+      // Another worker takes the parked run and is still busy with it.
+      await hub.fx.database.wakeWorkflowRun(hub.runId(2), hub.world.now);
+      const held = await hub.fx.database.claimV2WorkflowWakeup(hub.world.now, 10 * MINUTE_MS, [
+        hub.fx.daemonId,
+      ]);
+      assert.equal(held?.triggerRunId, hub.runId(2));
+
+      // The place frees up, then the parked run's retry comes due.
+      await hub.finish(1);
+      await hub.advanceTo(2 * MINUTE_MS);
+      assert.deepEqual(hub.launched, ["PR 1 revision one"]);
+
+      await hub.advanceTo(10 * MINUTE_MS);
+      assert.deepEqual(hub.launched.slice(1), ["PR 2 revision one"]);
+    } finally {
+      await hub.close();
+    }
+  });
+
   it("passes over a paused run in line", async () => {
     const hub = await createHub({ limits: "concurrency: 1" });
     try {
@@ -325,6 +349,7 @@ describe("v2 workflow step pace", () => {
       await hub.run(2);
       await hub.run(3);
       await hub.deploy({ limits: 'pace: "2 / 1h"', revision: "two" });
+      await hub.advanceTo(1);
       await hub.run(4);
       assert.equal(hub.launched.length, 2);
 

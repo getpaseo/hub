@@ -36,11 +36,20 @@ import type {
 } from "../db/runtime/index.js";
 import type { Locks } from "../db/runtime/locks/index.js";
 import { isTerminalTriggerRunStatus } from "../db/types.js";
-import { wakeWorkflowRun } from "../db/workflow-wakeups.js";
+import { nudgeWorkflowRun } from "../db/workflow-wakeups.js";
 import type { Conversation } from "../triggers/continuation.js";
 import { runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
 import { inputContext } from "./step-context.js";
-import { paceWindowStart, placesFreed, stepLimitWait, type StepUsage } from "./step-limits.js";
+import {
+  hasRoomAfterStart,
+  paceWindowStart,
+  placesFreed,
+  resumeTime,
+  startRefusal,
+  STEP_LIMIT_REASONS,
+  stepLimitWait,
+  type StepUsage,
+} from "./step-limits.js";
 
 const VALID_RECEIPT_PROVIDERS = new Set([
   "github",
@@ -509,7 +518,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     options: ResumeStepAttemptOptions = {},
   ): Promise<StepAttemptRecord | undefined> {
     const { limits } = options;
-    const now = options.now ?? (limits === undefined ? undefined : new Date());
+    const now = resumeTime(options);
     return this.runtime.transaction(async (tx) => {
       if (limits !== undefined) {
         const found = await tx.query<WorkflowStepRunRow>(
@@ -572,13 +581,18 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     limits: StepLimitsIR | undefined,
     now: Date | undefined,
   ): Promise<StepAttemptRecord> {
+    let passNudgeOn = false;
     if (limits !== undefined && now !== undefined) {
-      if (run.status !== "running" && run.status !== "waiting") {
-        return this.refuseAttempt(tx, run, step, now);
-      }
+      const refusal = startRefusal({
+        status: fromDbRunStatus(run.status),
+        terminalReason: readStateData(run.state_data).terminalReason,
+        failureReason: run.failure_reason,
+      });
+      if (refusal !== undefined) return this.refuseAttempt(tx, step, refusal, now);
       const usage = await this.readStepUsage(tx, run, step, limits, now);
       const wait = stepLimitWait(limits, usage, now);
       if (wait !== undefined) return this.parkAttempt(tx, run, step, wait, now);
+      passNudgeOn = hasRoomAfterStart(limits, usage);
     }
     await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [step.id]);
     await tx.query(
@@ -598,19 +612,19 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
        returning *`,
       [step.id, now ?? null],
     );
+    // Places freed together all nudge one waiter, so each start hands the nudge to the next.
+    if (passNudgeOn && now !== undefined) {
+      await this.wakeNextInLine(tx, run, step.step_id, STEP_LIMIT_REASONS, now);
+    }
     return toStepAttemptRecord(started.rows[0]!);
   }
 
   private async refuseAttempt(
     tx: QueryHandle,
-    run: TriggerRunRow,
     step: WorkflowStepRunRow,
+    reason: string,
     now: Date,
   ): Promise<StepAttemptRecord> {
-    const reason =
-      readStateData(run.state_data).terminalReason ??
-      run.failure_reason ??
-      fromDbRunStatus(run.status);
     await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [step.id]);
     const refused = await tx.query<WorkflowStepRunRow>(
       `update workflow_step_runs
@@ -683,14 +697,15 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     limits: StepLimitsIR,
     now: Date,
   ): Promise<StepUsage> {
+    // A start stamped after `now` still counts: its worker read the clock later and got here first.
     const counted = await tx.query<StepUsageRow>(
       `select
          count(*) filter (where steps.status = 'running')::int as running,
          count(*) filter (
-           where steps.status <> 'skipped' and steps.started_at > $6 and steps.started_at <= $7
+           where steps.status <> 'skipped' and steps.started_at > $6
          )::int as starts,
          min(steps.started_at) filter (
-           where steps.status <> 'skipped' and steps.started_at > $6 and steps.started_at <= $7
+           where steps.status <> 'skipped' and steps.started_at > $6
          ) as oldest_start
        from trigger_runs runs
        join workflow_step_runs steps on steps.trigger_run_id = runs.id
@@ -707,7 +722,6 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
         step.step_id,
         step.id,
         paceWindowStart(limits, now),
-        now,
       ],
     );
     const { running, starts, oldest_start: oldestStart } = counted.rows[0]!;
@@ -759,7 +773,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       workflowId: run.configured_trigger_name,
     };
     const next = await this.findStepLimitWaitRow(tx, workflow, stepId, reasons);
-    if (next !== undefined) await wakeWorkflowRun(tx, next.trigger_run_id, now);
+    if (next !== undefined) await nudgeWorkflowRun(tx, next.trigger_run_id, now);
   }
 
   async completeStepAttempt(input: CompleteStepAttemptInput): Promise<WorkflowRunSnapshot> {
@@ -920,9 +934,17 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     return rows.rows.map(toSuspendedWaitRecord);
   }
 
+  /**
+   * Due waits in scope. A store scoped to a revision lists only that revision's, since its engine
+   * cannot move another's runs.
+   */
   async findExpiredWaits(now: Date): Promise<readonly SuspendedWaitRecord[]> {
     const params: unknown[] = [now];
     const scopeClauses = this.runScopeClauses(params, "runs");
+    if (this.scope.configurationRevisionId !== undefined) {
+      params.push(this.scope.configurationRevisionId);
+      scopeClauses.push(`runs.configuration_revision_id = $${String(params.length)}`);
+    }
     const rows = await this.runtime.query<WorkflowWaitRow>(
       `select waits.*
        from workflow_waits waits
@@ -933,7 +955,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
          and waits.wake_at is not null
          and waits.wake_at <= $1
          and ${scopeClauses.join(" and ")}
-       order by waits.wake_at asc, waits.created_at asc, waits.id asc`,
+       order by waits.wake_at asc, waits.id asc`,
       params,
     );
     return rows.rows.map(toSuspendedWaitRecord);
