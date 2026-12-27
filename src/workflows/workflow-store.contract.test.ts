@@ -3,12 +3,17 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createWorkflowEngine } from "@getpaseo/workflows";
+import { PostgreSqlContainer } from "@testcontainers/postgresql";
+import { createWorkflowEngine, type StepLimitsIR } from "@getpaseo/workflows";
 import { compileWorkflowObject } from "@getpaseo/workflows/yaml";
 import { afterEach, describe, it } from "vitest";
 import { createMemoryDatabase } from "../db/memory.js";
 import { createDatabase } from "../db/pg.js";
-import { embeddedDatabaseRuntime } from "../db/runtime/index.js";
+import {
+  type DatabaseRuntimeBundle,
+  embeddedDatabaseRuntime,
+  postgresDatabaseRuntime,
+} from "../db/runtime/index.js";
 import type { Database } from "../db/types.js";
 
 interface ContractFixture {
@@ -80,7 +85,13 @@ async function createMemoryFixture(): Promise<ContractFixture> {
 async function createPGliteFixture(): Promise<ContractFixture> {
   const dir = await mkdtemp(join(tmpdir(), "paseo-hub-wf-contract-"));
   tempDirs.push(dir);
-  const { runtime, locks } = await embeddedDatabaseRuntime(dir);
+  return createSqlFixture(await embeddedDatabaseRuntime(dir));
+}
+
+async function createSqlFixture({
+  runtime,
+  locks,
+}: DatabaseRuntimeBundle): Promise<ContractFixture> {
   await runtime.migrate();
   const database = createDatabase(runtime, locks);
 
@@ -251,6 +262,43 @@ const SKIPPED_STEP = compileWorkflowObject({
     },
   },
 });
+
+/** A run of one limited workflow, under the given revision, with no step started yet. */
+async function acceptLimitedRun(
+  fx: ContractFixture,
+  deliveryId: string,
+  now: Date,
+  options: { configurationRevisionId?: string; subjectKey?: string } = {},
+) {
+  const store = fx.database.workflowStore({
+    organizationId: fx.organizationId,
+    projectId: fx.projectId,
+    configurationRevisionId: options.configurationRevisionId ?? fx.configurationRevisionId,
+    defaultReceiptId: await fx.persistReceipt(deliveryId, now),
+  });
+  const accepted = await store.acceptRun({
+    workflowId: "wf-limits",
+    initialState: "step_a",
+    ...(options.subjectKey === undefined ? {} : { subjectKey: options.subjectKey }),
+    subjectData: {},
+    onConflict: "cancel_previous",
+    inputs: {},
+    now,
+  });
+  assert.ok(accepted.action === "started" || accepted.action === "replaced");
+  const runId = accepted.run.id;
+  return {
+    store,
+    runId,
+    begin: (limits: StepLimitsIR, at: Date) =>
+      store.beginStepAttempt({ runId, stepId: "step_a", incrementLoop: true, limits, now: at }),
+  };
+}
+
+/** The run a freed place nudged, if any. Claiming it takes it off the queue for a minute. */
+async function claimNudged(fx: ContractFixture, at: Date): Promise<string | undefined> {
+  return (await fx.database.claimV2WorkflowWakeup(at, 60_000))?.triggerRunId;
+}
 
 function registerWorkflowStoreContractSuite(
   name: string,
@@ -626,8 +674,243 @@ function registerWorkflowStoreContractSuite(
         await fx.close();
       }
     });
+
+    it("holds a concurrency place across revisions until the running attempt leaves running", async () => {
+      const fx = await createFixture();
+      try {
+        const limits = { concurrency: 1 };
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const t1 = new Date(t0.getTime() + 1_000);
+        const t2 = new Date(t0.getTime() + 2_000);
+        const first = await acceptLimitedRun(fx, "limit-first", t0);
+        const running = await first.begin(limits, t0);
+        assert.equal(running.status, "running");
+
+        const revision = await fx.saveRevision();
+        const second = await acceptLimitedRun(fx, "limit-second", t1, {
+          configurationRevisionId: revision,
+        });
+        const held = await second.begin(limits, t1);
+        const wait = {
+          kind: "pending",
+          reason: "step_concurrency_limit",
+          wakeAt: new Date(t1.getTime() + 60_000),
+        };
+        assert.equal(held.status, "waiting");
+        assert.deepEqual(held.wait, wait);
+        const parked = await second.store.loadRun(second.runId);
+        assert.equal(parked?.status, "waiting");
+        assert.equal(parked.currentState, "step_a");
+        assert.deepEqual(parked.loopCounts, { step_a: 1 });
+
+        const stillHeld = await second.store.resumeStepAttempt(held.id, { limits, now: t2 });
+        assert.equal(stillHeld?.status, "waiting");
+        assert.equal(await claimNudged(fx, t2), undefined);
+
+        await first.store.completeStepAttempt({
+          runId: first.runId,
+          attemptId: running.id,
+          status: "completed",
+          outcome: "ok",
+          now: t2,
+        });
+        assert.equal(await claimNudged(fx, t2), second.runId);
+
+        const admitted = await second.store.resumeStepAttempt(held.id, { limits, now: t2 });
+        assert.equal(admitted?.status, "running");
+        assert.equal(admitted.wait, undefined);
+        assert.equal(admitted.startedAt.getTime(), t2.getTime());
+        assert.equal((await second.store.loadRun(second.runId))?.status, "running");
+        assert.deepEqual(await second.store.listSuspendedWaits("pending"), []);
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("frees a concurrency place when the running attempt parks or its run is superseded", async () => {
+      const fx = await createFixture();
+      try {
+        const limits = { concurrency: 1 };
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const first = await acceptLimitedRun(fx, "free-first", t0);
+        const running = await first.begin(limits, t0);
+        const second = await acceptLimitedRun(fx, "free-second", t0, { subjectKey: "issue-1" });
+        const held = await second.begin(limits, t0);
+        assert.equal(held.status, "waiting");
+
+        await first.store.suspendStepAttempt(
+          running.id,
+          { kind: "pending", reason: "target_unavailable" },
+          t0,
+        );
+        assert.equal(await claimNudged(fx, t0), second.runId);
+        const admitted = await second.store.resumeStepAttempt(held.id, { limits, now: t0 });
+        assert.equal(admitted?.status, "running");
+
+        const third = await acceptLimitedRun(fx, "free-third", t0);
+        assert.equal((await third.begin(limits, t0)).status, "waiting");
+        await acceptLimitedRun(fx, "free-superseding", t0, { subjectKey: "issue-1" });
+        assert.equal(await claimNudged(fx, t0), third.runId);
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("counts a pace start for each admitted attempt, not for parked or skipped ones", async () => {
+      const fx = await createFixture();
+      try {
+        const limits = { pace: { max: 2, windowMs: HOUR_MS } };
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const after = (ms: number) => new Date(t0.getTime() + ms);
+
+        const first = await acceptLimitedRun(fx, "pace-first", t0);
+        assert.equal((await first.begin(limits, t0)).status, "running");
+
+        // Admitted, then found no daemon: the start never happened.
+        const unlaunched = await acceptLimitedRun(fx, "pace-unlaunched", after(1));
+        const offline = await unlaunched.begin(limits, after(1));
+        await unlaunched.store.suspendStepAttempt(
+          offline.id,
+          { kind: "pending", reason: "target_unavailable" },
+          after(2),
+        );
+        // Cancelled while parked: still not a start.
+        await unlaunched.store.completeStepAttempt({
+          runId: unlaunched.runId,
+          attemptId: offline.id,
+          status: "cancelled",
+          now: after(3),
+        });
+
+        const skipped = await acceptLimitedRun(fx, "pace-skipped", after(4));
+        const unstarted = await skipped.store.beginStepAttempt({
+          runId: skipped.runId,
+          stepId: "step_a",
+          incrementLoop: false,
+          now: after(4),
+        });
+        await skipped.store.completeStepAttempt({
+          runId: skipped.runId,
+          attemptId: unstarted.id,
+          status: "skipped",
+          now: after(4),
+        });
+
+        const second = await acceptLimitedRun(fx, "pace-second", after(60_000));
+        assert.equal((await second.begin(limits, after(60_000))).status, "running");
+
+        const third = await acceptLimitedRun(fx, "pace-third", after(120_000));
+        const held = await third.begin(limits, after(120_000));
+        assert.equal(held.status, "waiting");
+        assert.deepEqual(held.wait, {
+          kind: "pending",
+          reason: "step_pace_limit",
+          wakeAt: after(HOUR_MS),
+        });
+
+        const admitted = await third.store.resumeStepAttempt(held.id, {
+          limits,
+          now: after(HOUR_MS),
+        });
+        assert.equal(admitted?.status, "running");
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("records a limited attempt on a paused run as cancelled, holding no place", async () => {
+      const fx = await createFixture();
+      try {
+        const limits = { concurrency: 1 };
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const paused = await acceptLimitedRun(fx, "place-paused", t0);
+        await paused.store.transitionRun({
+          runId: paused.runId,
+          status: "paused",
+          pausedFromStatus: "running",
+          now: t0,
+        });
+        assert.equal((await paused.begin(limits, t0)).status, "cancelled");
+        assert.equal((await paused.store.loadRun(paused.runId))?.status, "paused");
+
+        const next = await acceptLimitedRun(fx, "place-next", t0);
+        assert.equal((await next.begin(limits, t0)).status, "running");
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("finds the longest-parked waiter of a step, passing over paused runs", async () => {
+      const fx = await createFixture();
+      try {
+        const limits = { concurrency: 1 };
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const holder = await acceptLimitedRun(fx, "line-holder", t0);
+        await holder.begin(limits, t0);
+        const first = await acceptLimitedRun(fx, "line-first", t0);
+        const firstHeld = await first.begin(limits, t0);
+        const revision = await fx.saveRevision();
+        const second = await acceptLimitedRun(fx, "line-second", t0, {
+          configurationRevisionId: revision,
+        });
+        const secondHeld = await second.begin(limits, t0);
+        const next = async () =>
+          (
+            await holder.store.findNextStepLimitWait?.("wf-limits", "step_a", [
+              "step_concurrency_limit",
+            ])
+          )?.attemptId;
+
+        assert.equal(await next(), firstHeld.id);
+        // Parking again keeps the place in line.
+        await first.store.resumeStepAttempt(firstHeld.id, { limits, now: t0 });
+        assert.equal(await next(), firstHeld.id);
+
+        await first.store.transitionRun({
+          runId: first.runId,
+          status: "paused",
+          pausedFromStatus: "waiting",
+          now: t0,
+        });
+        assert.equal(await next(), secondHeld.id);
+        assert.equal(
+          await holder.store.findNextStepLimitWait?.("wf-limits", "step_a", ["step_pace_limit"]),
+          undefined,
+        );
+      } finally {
+        await fx.close();
+      }
+    });
   });
 }
 
 registerWorkflowStoreContractSuite("MemoryWorkflowStore", createMemoryFixture);
 registerWorkflowStoreContractSuite("HubWorkflowStore / PGlite", createPGliteFixture);
+
+// PGlite runs one transaction at a time, so only Postgres can show two admissions racing.
+describe("WorkflowStore step limits across Postgres connections", () => {
+  it("admits no more than the limit when runs reach a step at the same moment", async () => {
+    const postgres = await new PostgreSqlContainer("postgres:17-alpine").start();
+    const fx = await createSqlFixture(await postgresDatabaseRuntime(postgres.getConnectionUri()));
+    try {
+      /** How many of eight runs that reach the step together are admitted. */
+      const race = async (name: string, limits: StepLimitsIR, at: Date) => {
+        const runs = [];
+        for (let index = 0; index < 8; index += 1) {
+          runs.push(await acceptLimitedRun(fx, `${name}-${index}`, at));
+        }
+        const attempts = await Promise.all(runs.map((run) => run.begin(limits, at)));
+        return attempts.filter((attempt) => attempt.status === "running").length;
+      };
+      const t0 = new Date("2026-10-01T12:00:00.000Z");
+      // Later than the first race's window, so its start no longer counts.
+      const t1 = new Date(t0.getTime() + 2 * HOUR_MS);
+
+      assert.equal(await race("race-concurrency", { concurrency: 1 }, t0), 1);
+      assert.equal(await race("race-pace", { pace: { max: 2, windowMs: HOUR_MS } }, t1), 2);
+    } finally {
+      await fx.close();
+      await postgres.stop();
+    }
+  }, 180_000);
+});

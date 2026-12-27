@@ -12,6 +12,7 @@ import {
 } from "../workflows/hub-store.js";
 import { isTerminalWorkflowStepStatus } from "../workflows/step-context.js";
 import { acceptWorkflowRun } from "./workflow-intake.js";
+import { wakeWorkflowRun } from "./workflow-wakeups.js";
 import { randomUUID } from "node:crypto";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { parseCompiledHubConfig, type JsonValue } from "../config/compiler.js";
@@ -749,7 +750,10 @@ class PgDatabase implements Database {
            where runs.workflow_version = $3
              and (wakeups.available_at <= $1 or wakeups.waiting_for_daemon_id = any($2::uuid[]))
              and (wakeups.lease_expires_at is null or wakeups.lease_expires_at <= $1)
-           order by wakeups.available_at, wakeups.trigger_run_id
+           -- Version 2 runs due at the same instant go oldest first, so a run woken for a freed
+           -- step place goes ahead of the newer run whose arrival freed it.
+           order by wakeups.available_at, case when $3 = 2 then runs.created_at end,
+             wakeups.trigger_run_id
            for update of wakeups skip locked limit 1`,
           [now, dispatchableDaemonIds, workflowVersion],
         );
@@ -5986,21 +5990,6 @@ async function findAgentExecutionOnClient(
     [executionId],
   );
   return rows.rows[0] === undefined ? undefined : toAgentExecutionRecord(rows.rows[0]);
-}
-
-async function wakeWorkflowRun(
-  client: QueryHandle,
-  triggerRunId: string,
-  availableAt: Date,
-): Promise<void> {
-  await client.query(
-    `insert into workflow_wakeups (trigger_run_id, available_at, lease_expires_at)
-     values ($1, $2, null)
-     on conflict (trigger_run_id) do update
-     set available_at = least(workflow_wakeups.available_at, excluded.available_at),
-         lease_expires_at = null, waiting_for_daemon_id = null`,
-    [triggerRunId, availableAt],
-  );
 }
 
 interface GitHubConfigurationTargetRow extends GitHubRepositoryRow {

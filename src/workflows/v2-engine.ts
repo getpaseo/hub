@@ -49,6 +49,7 @@ import {
 } from "./hub-agent-runner.js";
 import { HubGateSink } from "./hub-gate-sink.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
+import { isStepLimitWait } from "./step-limits.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { isRecord, isRecoverablePreHandoffExecution, readFailureReason } from "./step-context.js";
 import { reportedOutcome } from "./step-outcome.js";
@@ -281,7 +282,9 @@ export class WorkflowV2Engine {
     const database = this.options.database;
     if (database === null) return;
     const parked = await database.workflows.listSuspendedWaits("pending");
-    for (const runId of new Set(parked.map((entry) => entry.runId))) {
+    // A run held by a step limit is waiting for a place, which no daemon gives it.
+    const onDaemon = parked.filter((entry) => !isStepLimitWait(entry.wait));
+    for (const runId of new Set(onDaemon.map((entry) => entry.runId))) {
       await database.wakeWorkflowRun(runId, this.now());
     }
   }
@@ -770,7 +773,7 @@ export class WorkflowV2Engine {
       return;
     }
 
-    const runOnlyStore = createSingleRunWaitStore(scopedStore, run.id);
+    const runOnlyStore = createRunWaitStore(scopedStore, new Set([run.id]));
     // Disable trigger-start matching on signal delivery so `ingest` only delivers to waiting runs.
     const scopedEngine = this.createScopedEngine(
       database,
@@ -1063,7 +1066,8 @@ export class WorkflowV2Engine {
     for (const group of grouped.values()) {
       const dispatchErrors: DispatchErrors = new Map();
       const runner = this.createAgentRunner(database, dispatchErrors, group.scope);
-      const scopedStore = database.workflowStore(group.scope);
+      // The store lists due waits of every revision; this engine holds only its own.
+      const scopedStore = createRunWaitStore(database.workflowStore(group.scope), group.runIds);
       const scopedEngine = this.createScopedEngine(
         database,
         scopedStore,
@@ -1101,6 +1105,7 @@ export class WorkflowV2Engine {
       {
         scope: { organizationId: string; projectId: string; configurationRevisionId: string };
         workflows: Map<string, WorkflowIR>;
+        runIds: Set<string>;
       }
     >
   > {
@@ -1109,6 +1114,7 @@ export class WorkflowV2Engine {
       {
         scope: { organizationId: string; projectId: string; configurationRevisionId: string };
         workflows: Map<string, WorkflowIR>;
+        runIds: Set<string>;
       }
     >();
     for (const runId of runIds) {
@@ -1126,10 +1132,12 @@ export class WorkflowV2Engine {
             configurationRevisionId: run.configurationRevisionId,
           },
           workflows: new Map(),
+          runIds: new Set(),
         };
         groups.set(scopeKey, group);
       }
       group.workflows.set(workflowIr.id, workflowIr);
+      group.runIds.add(runId);
     }
     return groups;
   }
@@ -1217,6 +1225,8 @@ export class WorkflowV2Engine {
       gates: this.gateSink,
       integrations,
       clock: { now: () => this.now() },
+      // A queued wakeup runs the next in line on its own revision, not this engine's.
+      scheduleRunWakeup: (runId, at) => database.wakeWorkflowRun(runId, at),
       scopeId: organizationId,
       connections: createOrgIntegrationConnections(database, organizationId),
       workflows,
@@ -1529,7 +1539,7 @@ function delegateWorkflowStore(
     setAttemptLeases: (id, leases) => store.setAttemptLeases(id, leases),
     setAttemptExecutionId: (id, execId) => store.setAttemptExecutionId(id, execId),
     suspendStepAttempt: (id, wait, now) => store.suspendStepAttempt(id, wait, now),
-    resumeStepAttempt: (id) => store.resumeStepAttempt(id),
+    resumeStepAttempt: (id, options) => store.resumeStepAttempt(id, options),
     completeStepAttempt: (input) => store.completeStepAttempt(input),
     transitionRun: (input) => store.transitionRun(input),
     listSuspendedWaits: (kind, opts) => store.listSuspendedWaits(kind, opts),
@@ -1543,6 +1553,14 @@ function delegateWorkflowStore(
     expireGate: (gateId) => store.expireGate(gateId),
     cancelRunGates: (id) => store.cancelRunGates(id),
     cancelGate: (gateId) => store.cancelGate(gateId),
+    // The engine refuses a limited workflow unless its store says it enforces the limits.
+    ...(store.enforcesStepLimits === true ? { enforcesStepLimits: true as const } : {}),
+    ...(store.findNextStepLimitWait === undefined
+      ? {}
+      : {
+          findNextStepLimitWait: (wfId, stepId, reasons) =>
+            store.findNextStepLimitWait!(wfId, stepId, reasons),
+        }),
     ...overrides,
   };
 }
@@ -1557,14 +1575,19 @@ async function isParkedOnRunner(store: WorkflowStore, runId: string): Promise<bo
   );
 }
 
-function createSingleRunWaitStore(
+/** `scopedStore` as an engine sees it when only `runIds` are its to move. */
+function createRunWaitStore(
   scopedStore: HubWorkflowStoreContract,
-  runId: string,
+  runIds: ReadonlySet<string>,
 ): WorkflowStore {
   return delegateWorkflowStore(scopedStore, {
     listSuspendedWaits: async (kind, opts) => {
       const waits = await scopedStore.listSuspendedWaits(kind, opts);
-      return waits.filter((entry) => entry.runId === runId);
+      return waits.filter((entry) => runIds.has(entry.runId));
+    },
+    findExpiredWaits: async (at) => {
+      const waits = await scopedStore.findExpiredWaits(at);
+      return waits.filter((entry) => runIds.has(entry.runId));
     },
   });
 }
