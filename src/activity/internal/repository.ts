@@ -67,8 +67,8 @@ const LATEST_EXECUTION = `left join lateral (
 /**
  * Where each trigger of the organization in `$1` finds its runs. A trigger's own runs are in its
  * runtime project. A trigger migrated from a project also owns the runs that project's workflow
- * of the same former name made before the migration: those runs keep their original project
- * (docs/trigger-migration.md), so they are matched by the name the migration revision recorded.
+ * of the same former name made before the migration: those runs keep their original project,
+ * so they are matched by the name the migration revision recorded.
  */
 const TRIGGER_SOURCES = `(
   select triggers.id, triggers.name, projects.id as project_id, null::text as former_name

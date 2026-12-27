@@ -325,6 +325,7 @@ export function createExecutionAuthority(
       : authorityIsInUse(lease.executionId);
   }
 
+  /** Recovery never mints replacement credentials or extends deadlines. */
   async function recover(): Promise<void> {
     for (const executionId of await store.executions()) {
       if (stopped) return;
@@ -484,6 +485,7 @@ export function createExecutionAuthority(
     },
   };
 }
+/** Omitted `repositories` means the triggering repository, never the whole installation. */
 function repositoriesForAuthority(
   github: CompiledGitHubAuthority,
   triggerContext: unknown,

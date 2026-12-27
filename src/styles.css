@@ -29,6 +29,7 @@
   --secondary-foreground: #282a30;
   --muted: #f4f4f4;
   --muted-foreground: #6f6e77;
+  /* Below AA on purpose: never for a value, an error, or anything the reader must act on. */
   --extra-muted-foreground: #86848d;
   --accent: #f0f0f0;
   --accent-foreground: #282a30;
@@ -115,7 +116,7 @@
   /*
    * Tailwind's size names remapped to Linear's density. Use the name for the role, not the
    * pixel: `text-sm` is the UI size and the `<body>` default, `text-xs` is meta, `text-xl` is
-   * the page title. See docs/design.md for the full role table.
+   * the page title, `text-base` a surface title, `text-2xl` and `text-3xl` figures.
    */
   --text-xs: 12px;
   --text-xs--line-height: 16px;

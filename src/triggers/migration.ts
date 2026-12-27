@@ -12,6 +12,9 @@ export interface ProjectTriggerMigrationResult {
 /**
  * Explodes every active project revision into organization-owned triggers before providers start.
  * The database owns the atomic/idempotent write; this module owns semantic conversion.
+ *
+ * Each trigger gets its own hidden project row, so updating one cannot replace another's active
+ * configuration. An invalid active revision stops startup on purpose.
  */
 export async function migrateLegacyProjectTriggers(
   database: Database,

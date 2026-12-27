@@ -1,54 +1,21 @@
 # Maintaining Paseo Hub
 
-This guide covers repository operations for maintainers. Product usage belongs in the
-[public Hub documentation](https://paseo.sh/docs/hub); architecture decisions live under
-[`docs/`](docs/).
+Product usage belongs in the [public Hub documentation](https://paseo.sh/docs/hub). The few internal docs are in [`docs/`](docs/).
 
 ## Verify a change
 
-The required checks match the jobs in [CI](.github/workflows/ci.yml):
+Run what [CI](.github/workflows/ci.yml) runs.
 
-```sh
-npm run typecheck
-npm run lint
-npm run format:check
-npm test
-npm run db:check
-npm run build
-npm run docker:smoke
-npm run test:e2e:browser
-npm run test:e2e:hub:source
-```
-
-The source-built browser and Hub suites use the exact Paseo commit in `PASEO_E2E_COMMIT`.
-When a Hub change depends on a Paseo protocol or CLI change, update that immutable SHA and
-prove the combined contract before merging. Do not replace it with a branch or another mutable
-reference.
-
-Use the repository formatter through `npm run format` or `npm run format:files`. This repository
-uses Oxfmt, not Prettier.
+The source-built browser and Hub suites test against the Paseo commit in `PASEO_E2E_COMMIT`. When a Hub change needs a Paseo protocol or CLI change, update that SHA and prove the combined contract before merging. Never use a branch or other mutable reference. To run those suites locally, point `PASEO_E2E_WORKTREE` at a `getpaseo/paseo` checkout of that commit. A different commit can fail like a code regression.
 
 ## Publish a release
 
-A Hub release is three artifacts: the `@getpaseo/hub` npm package, a multi-architecture
-container image, and a GitHub Release. npm is published locally; the tag publishes the other two.
-A release is not done until all three are out.
+A release is three artifacts: the `@getpaseo/hub` npm package, a multi-architecture container image, and a GitHub Release. You publish npm locally. The tag publishes the other two. The release is done when all three are out.
 
 1. Update the version in `package.json` and `package-lock.json`.
-2. Add a matching `## <version> - YYYY-MM-DD` section to `CHANGELOG.md`. The changelog describes
-   the self-hosted release, so leave out changes that only affect the hosted service: plans,
-   pricing, trials, billing, and hosted usage limits.
-3. Run the release checks. `release:check` verifies release metadata, types, lint, formatting, the
-   production build, and the npm package contents.
-
-   ```sh
-   npm run release:check
-   ```
-
-4. Commit the release preparation to `main` and push it.
-5. Publish npm from that clean `main` checkout, then verify the public package from a directory
-   outside the repository. Open the URL Hub prints, and stop it with Ctrl+C once the first-run
-   page loads.
+2. Add a `## <version> - YYYY-MM-DD` section to `CHANGELOG.md`. It describes the self-hosted release, so leave out hosted-only changes: plans, pricing, trials, billing, and hosted usage limits.
+3. Run `npm run release:check`, then commit to `main` and push.
+4. Publish npm from that clean `main` checkout. Then run the published package from outside the repository, open the URL Hub prints, and stop it with Ctrl+C once the first-run page loads.
 
    ```sh
    npm whoami
@@ -57,30 +24,22 @@ A release is not done until all three are out.
    cd "$(mktemp -d)" && npx @getpaseo/hub@<version>
    ```
 
-6. Create an annotated tag on the release commit and push it:
+5. Tag the release commit and push the tag. A tag push does not rerun CI.
 
    ```sh
    git tag -a v<version> <commit> -m "Paseo Hub v<version>"
    git push origin v<version>
    ```
 
-The tag must match both `package.json` and the changelog section. A tag push runs only the
-[Release](.github/workflows/release.yml) workflow; it does not rerun the main CI suite. The
-workflow publishes `ghcr.io/getpaseo/hub:<version>`, updates `latest` for stable releases, and
-creates or updates the GitHub Release from the matching changelog section. Prereleases do not
-move `latest`.
-
-Before announcing the release, verify the GitHub Release, anonymous access to both image tags, and
-that `npm view @getpaseo/hub dist-tags` shows the new version as `latest`. Later changes to the
-current changelog section update the existing release notes through
-[Release Notes Sync](.github/workflows/release-notes-sync.yml).
+6. Before announcing, check the GitHub Release, anonymous access to both image tags, and that `npm view @getpaseo/hub dist-tags` shows the new version as `latest`.
 
 ## Update public documentation
 
-Public Hub documentation lives in `getpaseo/paseo` under `public-docs/`. Open a companion PR
-when an API, interface, or user-facing workflow change affects what users need to know or do.
-Internal changes and fixes that restore expected behavior do not require new public docs.
-If existing documentation becomes inaccurate, correct it with the smallest necessary edit.
+Public docs live in `getpaseo/paseo` under `public-docs/`. Open a companion PR when an API, interface, or workflow change affects what users need to know or do, or makes a page wrong. Internal changes and fixes that restore expected behavior need none. Write for the reader's task, not the architecture or maintainer process.
 
-Document the intended public experience, not internal architecture or maintainer process.
-Keep each addition tied to a reader’s task; omit details that do not help them complete it.
+## Keep internal docs small
+
+- `docs/` holds approach and philosophy, plus gotchas, invariants, and runbooks that code and comments cannot carry.
+- No code descriptions, file or symbol maps, or anything one grep answers.
+- Never copy `public-docs/hub/`, and never commit QA screenshots.
+- Put a code-level fact in a comment next to the code.

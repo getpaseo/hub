@@ -88,7 +88,7 @@ PASEO_BOOTSTRAP_OWNER_PASSWORD=replace-with-a-temporary-password
 Hub generates and stores its authentication secret in the database. Advanced deployments may set
 `PASEO_HUB_AUTH_SECRET` to override it without replacing the stored secret.
 
-Billing is optional: leave `STRIPE_SECRET_KEY` unset and Hub runs with no billing surface at all. See [docs/billing.md](docs/billing.md).
+Billing is optional: leave `STRIPE_SECRET_KEY` unset and Hub runs with no billing surface at all.
 
 Email delivery is optional too: set `RESEND_API_KEY` and `RESEND_FROM` to email organization
 invitations, signup verification links, and password-reset links through Resend. Configured
@@ -200,12 +200,12 @@ provider credentials on the server.
 ## Scheduled triggers
 
 Choose Schedule in the trigger editor to run agents daily or on selected weekdays, at one or more
-local times. See [scheduled triggers](docs/scheduled-triggers.md) for setup, YAML, timezone rules,
+local times. See [scheduled triggers](https://paseo.sh/docs/hub/triggers/schedules) for setup, YAML, timezone rules,
 and recovery behavior.
 
 ## Public API
 
-Each Hub serves a self-hosted API reference at `/api/reference` and its generated OpenAPI 3.1 contract at `/api/openapi.json`. The short [public API guide](docs/public-api.md) covers CLI login, versioning, credential scopes, and request correlation.
+Each Hub serves a self-hosted API reference at `/api/reference` and its generated OpenAPI 3.1 contract at `/api/openapi.json`. The short [public API guide](https://paseo.sh/docs/hub/api) covers CLI login, versioning, credential scopes, and request correlation.
 
 ## License
 

@@ -1,17 +1,8 @@
 # Paseo Hub
 
-Paseo Hub is the self-hosted open-source automation layer for existing Paseo (`getpaseo/paseo`) daemons.
+Paseo Hub is the self-hosted open-source automation layer for existing Paseo (`getpaseo/paseo`) daemons. Use `fly.example.toml` as the starting point for self-hosting on Fly. Keep production configuration, credentials, and operational runbooks for privately operated instances outside this repository.
 
-Use `fly.example.toml` as the starting point for self-hosting on Fly. Keep production deployment
-configuration, credentials, and operational runbooks for privately operated instances outside
-this repository.
-
-The optional billing integration in `src/billing/` is inert without `STRIPE_SECRET_KEY`; instances without billing configuration expose no billing surface. See `docs/entitlements.md` and `docs/billing.md`.
-
-Public docs live in `getpaseo/paseo` under `public-docs/`. Follow the documentation criteria in `MAINTAINERS.md` before opening a companion PR.
-
-Repository verification, release, cross-repository compatibility, and documentation procedures
-live in `MAINTAINERS.md`.
+Repository operations are in `MAINTAINERS.md`. Read `docs/design.md` before touching UI. Default to zero edits in `docs/`, and never commit QA artifacts there.
 
 # Product Vision
 
@@ -27,10 +18,4 @@ The goal is to make sophisticated agent workflows easy to assemble while keeping
 
 # Project Status
 
-This is a project in early-development, take advantage of not needing to implement back compat shims, do clear cuts and hard refactors.
-
-# UI work
-
-`docs/design.md` is the visual contract for every `.tsx` file, `src/styles.css`, and everything under
-`src/components`. It is loaded with this file. Follow it; `src/typography-policy.test.ts` enforces the
-mechanical parts.
+This is a project in early development. Take advantage of not needing backward compatibility shims: make clean cuts and hard refactors.

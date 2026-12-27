@@ -9,6 +9,7 @@ import { selectActivePlanPrice } from "./plan-prices.js";
  * on the Usage page, never advertised from here.
  */
 export interface PublicBillingPlan {
+  /** Stable catalog identity: it does not change when `name` does. */
   slug: string;
   name: string;
   billing: {
