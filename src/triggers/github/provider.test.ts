@@ -9,6 +9,12 @@ import type { GitHubReactionClient } from "./provider.js";
 import { createGitHubReactionClient, createGitHubTriggerProvider } from "./provider.js";
 import type { NormalizedGitHubEvent } from "../../auth/github-events.js";
 import type { GitHubAuth } from "../../auth/github.js";
+import {
+  notifyAgentExecutionCompleted,
+  notifyAgentExecutionFailed,
+  notifyDispatchAccepted,
+  notifyMachineTerminated,
+} from "../lifecycle.js";
 import { isAcceptedTriggerProviderMatch } from "../index.js";
 import { createUnlimitedEntitlementsService } from "../../entitlements/test-utils.js";
 
@@ -529,6 +535,79 @@ describe("GitHub Phase 1 trigger provider", () => {
       subject: { kind: "issue_comment", commentId: 123 },
       reactionId: 1,
     });
+  });
+
+  it("no-ops cleanly on legacy GitHub trigger contexts lacking target, reactionSubject, or event.github", async () => {
+    const { store } = await activeConfiguration();
+    const reactions = new TestReactions();
+    const provider = createGitHubTriggerProvider({
+      configurationStoreForProject: () => store,
+      reactions,
+      comments: {
+        createIssueComment: async () => {
+          throw new Error("should not comment without a valid GitHub target");
+        },
+      },
+    });
+    const legacyContext = {
+      provider: "github",
+      deliveryId: "legacy-delivery",
+      connectionId: null,
+      resourceId: null,
+      event: createEvent(),
+    };
+
+    assert.equal(
+      await notifyDispatchAccepted({
+        provider,
+        triggerContext: legacyContext,
+        outputContext: undefined,
+      }),
+      null,
+    );
+    assert.equal(
+      await notifyAgentExecutionCompleted({
+        provider,
+        triggerContext: legacyContext,
+        outputContext: undefined,
+        result: { status: "succeeded" },
+      }),
+      null,
+    );
+    assert.equal(
+      await notifyAgentExecutionFailed({
+        provider,
+        triggerContext: legacyContext,
+        outputContext: undefined,
+        reason: "agent_failed",
+      }),
+      null,
+    );
+    assert.equal(
+      await notifyAgentExecutionFailed({
+        provider,
+        triggerContext: legacyContext,
+        outputContext: undefined,
+        reason: JSON.stringify({
+          error: "entitlement_denied",
+          entitlement: "executions.monthly",
+          kind: "meter",
+          limit: 50,
+          current: 50,
+        }),
+      }),
+      null,
+    );
+    assert.equal(
+      await notifyMachineTerminated({
+        provider,
+        triggerContext: legacyContext,
+        reason: "launch_failed",
+      }),
+      null,
+    );
+    assert.deepEqual(reactions.created, []);
+    assert.deepEqual(reactions.deleted, []);
   });
 
   it.each([false, true])(

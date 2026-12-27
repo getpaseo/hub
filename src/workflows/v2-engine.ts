@@ -40,6 +40,7 @@ import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import { parseInvocation, type InvocationParseResult } from "../triggers/invocation.js";
 import { classifyGitHubEvent } from "../triggers/github/classification.js";
 import { matchTriggers } from "../triggers/github/match.js";
+import { buildGitHubTriggerContext } from "../triggers/github/provider.js";
 import type { TriggerDispatchOutcome } from "../triggers/index.js";
 import {
   evaluateWorkflowIRString,
@@ -174,6 +175,8 @@ export class WorkflowV2Engine {
     }
 
     const provider = event.source.split(".", 1)[0] ?? "manual";
+    const githubTriggerContext =
+      ghEvent === undefined ? undefined : buildGitHubTriggerContext(event.organizationId, ghEvent);
     await this.acceptAndEnqueueRun(
       database,
       {
@@ -181,14 +184,14 @@ export class WorkflowV2Engine {
         projectId: event.projectId,
         configurationRevisionId: event.configurationRevisionId,
         defaultReceiptId: event.providerEventReceiptId,
-        triggerContext: {
+        triggerContext: githubTriggerContext ?? {
           provider,
           deliveryId: event.deliveryId,
           connectionId: event.connectionId,
           resourceId: event.resourceId,
           event: event.payload,
         },
-        outputContext: {
+        outputContext: githubTriggerContext ?? {
           provider,
           connectionId: event.connectionId,
           resourceId: event.resourceId,
