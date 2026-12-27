@@ -49,6 +49,7 @@ import {
 } from "./hub-agent-runner.js";
 import { HubGateSink } from "./hub-gate-sink.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
+import { isStepLimitWait } from "./step-limits.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { isRecord, isRecoverablePreHandoffExecution, readFailureReason } from "./step-context.js";
 import { reportedOutcome } from "./step-outcome.js";
@@ -281,7 +282,9 @@ export class WorkflowV2Engine {
     const database = this.options.database;
     if (database === null) return;
     const parked = await database.workflows.listSuspendedWaits("pending");
-    for (const runId of new Set(parked.map((entry) => entry.runId))) {
+    // A run held by a step limit is waiting for a place, which no daemon gives it.
+    const onDaemon = parked.filter((entry) => !isStepLimitWait(entry.wait));
+    for (const runId of new Set(onDaemon.map((entry) => entry.runId))) {
       await database.wakeWorkflowRun(runId, this.now());
     }
   }
@@ -436,10 +439,10 @@ export class WorkflowV2Engine {
     await this.recoverExpiredDeadlines(database);
     await database.recoverV2WorkflowWakeups(this.now());
     await this.drainWakeups(database);
-    await this.tickExpiredWaits(database);
+    const queuedRetries = await this.tickExpiredWaits(database);
 
     const enqueuedPolls = await this.enqueueDueIntegrationPolls(database);
-    if (enqueuedPolls > 0) {
+    if (queuedRetries + enqueuedPolls > 0) {
       await this.drainWakeups(database);
     }
   }
@@ -1052,18 +1055,22 @@ export class WorkflowV2Engine {
     });
   }
 
-  private async tickExpiredWaits(database: Database): Promise<void> {
-    const due = await database.workflows.findExpiredWaits(this.now());
-    if (due.length === 0) return;
+  /** Returns how many runs it queued instead of advancing them here. */
+  private async tickExpiredWaits(database: Database): Promise<number> {
+    const now = this.now();
+    const due = await database.workflows.findExpiredWaits(now);
+    // A run held by a step limit is retried from the wakeup queue, where one worker holds it.
+    const retries = due.filter((entry) => isStepLimitWait(entry.wait));
+    for (const { runId } of retries) await database.nudgeWorkflowRun(runId, now);
 
     const grouped = await this.groupRunsByScope(
       database,
-      due.map((entry) => entry.runId),
+      due.filter((entry) => !isStepLimitWait(entry.wait)).map((entry) => entry.runId),
     );
     for (const group of grouped.values()) {
       const dispatchErrors: DispatchErrors = new Map();
       const runner = this.createAgentRunner(database, dispatchErrors, group.scope);
-      const scopedStore = database.workflowStore(group.scope);
+      const scopedStore = createTimedWaitStore(database.workflowStore(group.scope));
       const scopedEngine = this.createScopedEngine(
         database,
         scopedStore,
@@ -1074,6 +1081,7 @@ export class WorkflowV2Engine {
       await scopedEngine.tick();
       await this.settleDispatchErrors(database, dispatchErrors);
     }
+    return retries.length;
   }
 
   /** Re-wakes every run whose dispatch failed. Returns whether `primaryRunId` was one of them. */
@@ -1217,6 +1225,8 @@ export class WorkflowV2Engine {
       gates: this.gateSink,
       integrations,
       clock: { now: () => this.now() },
+      // A queued wakeup runs the next in line on its own revision, not this engine's.
+      scheduleRunWakeup: (runId, at) => database.nudgeWorkflowRun(runId, at),
       scopeId: organizationId,
       connections: createOrgIntegrationConnections(database, organizationId),
       workflows,
@@ -1529,7 +1539,7 @@ function delegateWorkflowStore(
     setAttemptLeases: (id, leases) => store.setAttemptLeases(id, leases),
     setAttemptExecutionId: (id, execId) => store.setAttemptExecutionId(id, execId),
     suspendStepAttempt: (id, wait, now) => store.suspendStepAttempt(id, wait, now),
-    resumeStepAttempt: (id) => store.resumeStepAttempt(id),
+    resumeStepAttempt: (id, options) => store.resumeStepAttempt(id, options),
     completeStepAttempt: (input) => store.completeStepAttempt(input),
     transitionRun: (input) => store.transitionRun(input),
     listSuspendedWaits: (kind, opts) => store.listSuspendedWaits(kind, opts),
@@ -1543,6 +1553,14 @@ function delegateWorkflowStore(
     expireGate: (gateId) => store.expireGate(gateId),
     cancelRunGates: (id) => store.cancelRunGates(id),
     cancelGate: (gateId) => store.cancelGate(gateId),
+    // The engine refuses a limited workflow unless its store says it enforces the limits.
+    ...(store.enforcesStepLimits === true ? { enforcesStepLimits: true as const } : {}),
+    ...(store.findNextStepLimitWait === undefined
+      ? {}
+      : {
+          findNextStepLimitWait: (wfId, stepId, reasons) =>
+            store.findNextStepLimitWait!(wfId, stepId, reasons),
+        }),
     ...overrides,
   };
 }
@@ -1565,6 +1583,16 @@ function createSingleRunWaitStore(
     listSuspendedWaits: async (kind, opts) => {
       const waits = await scopedStore.listSuspendedWaits(kind, opts);
       return waits.filter((entry) => entry.runId === runId);
+    },
+  });
+}
+
+/** `scopedStore` for `tick()`, which leaves runs held by a step limit to the wakeup queue. */
+function createTimedWaitStore(scopedStore: HubWorkflowStoreContract): WorkflowStore {
+  return delegateWorkflowStore(scopedStore, {
+    findExpiredWaits: async (at) => {
+      const waits = await scopedStore.findExpiredWaits(at);
+      return waits.filter((entry) => !isStepLimitWait(entry.wait));
     },
   });
 }

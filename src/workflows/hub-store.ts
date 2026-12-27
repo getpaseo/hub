@@ -14,8 +14,11 @@ import type {
   NormalizedIntegrationEvent,
   OpenGateInput,
   PublishedWorkflowOutput,
+  ResumeStepAttemptOptions,
   StepAttemptRecord,
   StepAttemptStatus,
+  StepLimitsIR,
+  StepLimitWaitReason,
   StepWaitSpec,
   SuspendedWaitRecord,
   TransitionRunInput,
@@ -33,9 +36,18 @@ import type {
 } from "../db/runtime/index.js";
 import type { Locks } from "../db/runtime/locks/index.js";
 import { isTerminalTriggerRunStatus } from "../db/types.js";
+import { nudgeWorkflowRun } from "../db/workflow-wakeups.js";
 import type { Conversation } from "../triggers/continuation.js";
 import { runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
 import { inputContext } from "./step-context.js";
+import {
+  decideAdmission,
+  paceWindowStart,
+  placesFreed,
+  resumeTime,
+  UNLIMITED_ADMISSION,
+  type StepUsage,
+} from "./step-limits.js";
 
 const VALID_RECEIPT_PROVIDERS = new Set([
   "github",
@@ -136,6 +148,19 @@ interface WorkflowWaitRow extends QueryRow {
   gate_id: string | null;
   wait_input: JsonObject | null;
   wake_at: Date | null;
+}
+
+interface StepUsageRow extends QueryRow {
+  running: number;
+  starts: number;
+  oldest_start: Date | null;
+}
+
+/** Whose runs share a step's limits: every revision of one workflow in one project. */
+interface LimitedWorkflow {
+  readonly organizationId: string;
+  readonly projectId: string;
+  readonly workflowId: string;
 }
 
 interface WorkflowGateRow extends QueryRow {
@@ -384,10 +409,14 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     });
   }
 
+  readonly enforcesStepLimits = true as const;
+
   async beginStepAttempt(input: BeginStepAttemptInput): Promise<StepAttemptRecord> {
     return this.runtime.transaction(async (tx) => {
+      if (input.limits !== undefined) await this.lockStepLimits(tx, input.runId, input.stepId);
       const run = await this.lockScopedRunOnClient(tx, input.runId);
-      if (run.status !== "running") {
+      // With limits, admission records an attempt on a paused or ended run as cancelled.
+      if (input.limits === undefined && run.status !== "running") {
         throw new Error(
           `cannot begin step attempt on run "${input.runId}" in status "${run.status}"`,
         );
@@ -434,12 +463,18 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       });
       const inserted = await tx.query<WorkflowStepRunRow>(
         `insert into workflow_step_runs
-           (id, trigger_run_id, step_id, attempt, ordinal, execution_id, status, active_leases, started_at)
-         values ($1, $2, $3, $4, $5, $6, 'running', '[]'::jsonb, $7)
+           (id, trigger_run_id, step_id, attempt, ordinal, execution_id, status, active_leases)
+         values ($1, $2, $3, $4, $5, $6, 'waiting', '[]'::jsonb)
          returning *`,
-        [stepRowId, input.runId, input.stepId, dbAttempt, ordinal, executionId, input.now],
+        [stepRowId, input.runId, input.stepId, dbAttempt, ordinal, executionId],
       );
-      return toStepAttemptRecord(inserted.rows[0]!);
+      return this.admitAttempt(
+        tx,
+        { ...run, state_data: { ...nextData } },
+        inserted.rows[0]!,
+        input.limits,
+        input.now,
+      );
     });
   }
 
@@ -470,58 +505,279 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       const locked = await this.lockAttemptOnClient(tx, attemptId);
       if (locked === undefined || locked.step.status !== "running") return undefined;
       const { run, step } = locked;
-      const fields = waitSpecColumns(wait);
-      await tx.query(
-        `insert into workflow_waits
-           (trigger_run_id, step_attempt_id, step_id, kind, integration_id, step_name, wait_key, target_workflow_id, gate_id, wait_input, wake_at)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-         on conflict (step_attempt_id) do update
-         set kind = excluded.kind,
-             integration_id = excluded.integration_id,
-             step_name = excluded.step_name,
-             wait_key = excluded.wait_key,
-             target_workflow_id = excluded.target_workflow_id,
-             gate_id = excluded.gate_id,
-             wait_input = excluded.wait_input,
-             wake_at = excluded.wake_at`,
-        [
-          run.id,
-          attemptId,
-          step.step_id,
-          wait.kind,
-          fields.integrationId,
-          fields.stepName,
-          fields.waitKey,
-          fields.targetWorkflowId,
-          fields.gateId,
-          fields.waitInput,
-          fields.wakeAt,
-        ],
-      );
-      await tx.query(
-        `update trigger_runs set status = 'waiting', current_state = $2, state_data = $3 where id = $1`,
-        [run.id, step.step_id, updateStateData(run.state_data, { updatedAt: now.toISOString() })],
-      );
-      const updated = await tx.query<WorkflowStepRunRow>(
-        `update workflow_step_runs set status = 'waiting' where id = $1 returning *`,
-        [attemptId],
-      );
-      return toStepAttemptRecord(updated.rows[0]!, wait);
+      const parked = await this.parkAttempt(tx, run, step, wait, now);
+      await this.wakeNextInLine(tx, run, step.step_id, placesFreed(wait), now);
+      return parked;
     });
   }
 
-  async resumeStepAttempt(attemptId: string): Promise<StepAttemptRecord | undefined> {
+  async resumeStepAttempt(
+    attemptId: string,
+    options: ResumeStepAttemptOptions = {},
+  ): Promise<StepAttemptRecord | undefined> {
+    const { limits } = options;
+    const now = resumeTime(options);
     return this.runtime.transaction(async (tx) => {
+      if (limits !== undefined) {
+        const found = await tx.query<WorkflowStepRunRow>(
+          `select * from workflow_step_runs where id = $1`,
+          [attemptId],
+        );
+        const attempt = found.rows[0];
+        if (attempt === undefined) return undefined;
+        await this.lockStepLimits(tx, attempt.trigger_run_id, attempt.step_id);
+      }
       const locked = await this.lockAttemptOnClient(tx, attemptId);
       if (locked === undefined || locked.step.status !== "waiting") return undefined;
-      await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [attemptId]);
-      await tx.query(`update trigger_runs set status = 'running' where id = $1`, [locked.run.id]);
-      const updated = await tx.query<WorkflowStepRunRow>(
-        `update workflow_step_runs set status = 'running' where id = $1 returning *`,
-        [attemptId],
-      );
-      return toStepAttemptRecord(updated.rows[0]!);
+      return this.admitAttempt(tx, locked.run, locked.step, limits, now);
     });
+  }
+
+  async findNextStepLimitWait(
+    workflowId: string,
+    stepId: string,
+    reasons: readonly StepLimitWaitReason[],
+  ): Promise<SuspendedWaitRecord | undefined> {
+    const { organizationId, projectId } = this.scope;
+    if (organizationId === undefined || projectId === undefined) {
+      throw new Error(
+        "HubWorkflowStore requires organizationId and projectId scope to find a step limit wait",
+      );
+    }
+    const workflow = { organizationId, projectId, workflowId };
+    const row = await this.findStepLimitWaitRow(this.runtime, workflow, stepId, reasons);
+    return row === undefined ? undefined : toSuspendedWaitRecord(row);
+  }
+
+  /**
+   * Serializes the admissions of one limited step across workers. Take it before locking any run,
+   * so two admissions cannot each hold a lock the other needs.
+   */
+  private async lockStepLimits(tx: TransactionHandle, runId: string, stepId: string) {
+    const params: unknown[] = [runId];
+    const scopeClauses = this.runScopeClauses(params);
+    const found = await tx.query<TriggerRunRow>(
+      `select * from trigger_runs where id = $1 and ${scopeClauses.join(" and ")}`,
+      params,
+    );
+    const run = found.rows[0];
+    if (run === undefined) return;
+    await this.locks.withTxLock(
+      tx,
+      `workflow-step-limit:${run.organization_id}:${run.project_id}:${run.configured_trigger_name}:${stepId}`,
+    );
+  }
+
+  /**
+   * The one way an attempt starts, new or resumed. With `limits`, one that is over a limit is
+   * parked, and one whose run has paused or ended is refused.
+   */
+  private async admitAttempt(
+    tx: QueryHandle,
+    run: TriggerRunRow,
+    step: WorkflowStepRunRow,
+    limits: StepLimitsIR | undefined,
+    now: Date | undefined,
+  ): Promise<StepAttemptRecord> {
+    const admission =
+      limits === undefined || now === undefined
+        ? UNLIMITED_ADMISSION
+        : decideAdmission({
+            run: {
+              status: fromDbRunStatus(run.status),
+              terminalReason: readStateData(run.state_data).terminalReason,
+              failureReason: run.failure_reason,
+            },
+            limits,
+            usage: await this.readStepUsage(tx, run, step, limits, now),
+            now,
+          });
+    if (admission.kind === "refuse") {
+      return this.refuseAttempt(tx, step, admission.reason, admission.at);
+    }
+    if (admission.kind === "park") {
+      return this.parkAttempt(tx, run, step, admission.wait, admission.at);
+    }
+    await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [step.id]);
+    await tx.query(
+      `update trigger_runs set status = 'running', current_state = $2, state_data = $3 where id = $1`,
+      [
+        run.id,
+        step.step_id,
+        now === undefined
+          ? run.state_data
+          : updateStateData(run.state_data, { updatedAt: now.toISOString() }),
+      ],
+    );
+    const started = await tx.query<WorkflowStepRunRow>(
+      `update workflow_step_runs
+       set status = 'running', started_at = coalesce($2::timestamptz, started_at, now())
+       where id = $1
+       returning *`,
+      [step.id, now ?? null],
+    );
+    const { wake } = admission;
+    if (wake !== undefined) {
+      await this.wakeNextInLine(tx, run, step.step_id, wake.reasons, wake.at);
+    }
+    return toStepAttemptRecord(started.rows[0]!);
+  }
+
+  private async refuseAttempt(
+    tx: QueryHandle,
+    step: WorkflowStepRunRow,
+    reason: string,
+    now: Date,
+  ): Promise<StepAttemptRecord> {
+    await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [step.id]);
+    const refused = await tx.query<WorkflowStepRunRow>(
+      `update workflow_step_runs
+       set status = 'cancelled', failure_reason = $2, completed_at = $3
+       where id = $1
+       returning *`,
+      [step.id, reason, now],
+    );
+    return toStepAttemptRecord(refused.rows[0]!);
+  }
+
+  /**
+   * Parks an attempt and its run on `wait`. Parking on `pending` means the attempt never started,
+   * so it loses its `started_at` and takes nothing from a `pace` window.
+   */
+  private async parkAttempt(
+    tx: QueryHandle,
+    run: TriggerRunRow,
+    step: WorkflowStepRunRow,
+    wait: StepWaitSpec,
+    now: Date,
+  ): Promise<StepAttemptRecord> {
+    const fields = waitSpecColumns(wait);
+    // Updating in place keeps `created_at`, which is the attempt's place in line.
+    await tx.query(
+      `insert into workflow_waits
+         (trigger_run_id, step_attempt_id, step_id, kind, integration_id, step_name, wait_key, target_workflow_id, gate_id, wait_input, wake_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       on conflict (step_attempt_id) do update
+       set kind = excluded.kind,
+           integration_id = excluded.integration_id,
+           step_name = excluded.step_name,
+           wait_key = excluded.wait_key,
+           target_workflow_id = excluded.target_workflow_id,
+           gate_id = excluded.gate_id,
+           wait_input = excluded.wait_input,
+           wake_at = excluded.wake_at`,
+      [
+        run.id,
+        step.id,
+        step.step_id,
+        wait.kind,
+        fields.integrationId,
+        fields.stepName,
+        fields.waitKey,
+        fields.targetWorkflowId,
+        fields.gateId,
+        fields.waitInput,
+        fields.wakeAt,
+      ],
+    );
+    await tx.query(
+      `update trigger_runs set status = 'waiting', current_state = $2, state_data = $3 where id = $1`,
+      [run.id, step.step_id, updateStateData(run.state_data, { updatedAt: now.toISOString() })],
+    );
+    const parked = await tx.query<WorkflowStepRunRow>(
+      `update workflow_step_runs
+       set status = 'waiting', started_at = case when $2::boolean then null else started_at end
+       where id = $1
+       returning *`,
+      [step.id, wait.kind === "pending"],
+    );
+    return toStepAttemptRecord(parked.rows[0]!, wait);
+  }
+
+  private async readStepUsage(
+    tx: QueryHandle,
+    run: TriggerRunRow,
+    step: WorkflowStepRunRow,
+    limits: StepLimitsIR,
+    now: Date,
+  ): Promise<StepUsage> {
+    // A start stamped after `now` still counts: its worker read the clock later and got here first.
+    const counted = await tx.query<StepUsageRow>(
+      `select
+         count(*) filter (where steps.status = 'running')::int as running,
+         count(*) filter (
+           where steps.status <> 'skipped' and steps.started_at > $6
+         )::int as starts,
+         min(steps.started_at) filter (
+           where steps.status <> 'skipped' and steps.started_at > $6
+         ) as oldest_start
+       from trigger_runs runs
+       join workflow_step_runs steps on steps.trigger_run_id = runs.id
+       where runs.workflow_version = 2
+         and runs.organization_id = $1
+         and runs.project_id = $2
+         and runs.configured_trigger_name = $3
+         and steps.step_id = $4
+         and steps.id <> $5`,
+      [
+        run.organization_id,
+        run.project_id,
+        run.configured_trigger_name,
+        step.step_id,
+        step.id,
+        paceWindowStart(limits, now),
+      ],
+    );
+    const { running, starts, oldest_start: oldestStart } = counted.rows[0]!;
+    return { running, starts, oldestStart };
+  }
+
+  /** The wait of the longest-parked attempt of a step held for one of `reasons`. */
+  private async findStepLimitWaitRow(
+    handle: QueryHandle,
+    workflow: LimitedWorkflow,
+    stepId: string,
+    reasons: readonly StepLimitWaitReason[],
+  ): Promise<WorkflowWaitRow | undefined> {
+    const found = await handle.query<WorkflowWaitRow>(
+      `select waits.*
+       from workflow_waits waits
+       join workflow_step_runs steps on steps.id = waits.step_attempt_id
+       join trigger_runs runs on runs.id = waits.trigger_run_id
+       where runs.workflow_version = 2
+         and runs.organization_id = $1
+         and runs.project_id = $2
+         and runs.configured_trigger_name = $3
+         and runs.status = 'waiting'
+         and steps.step_id = $4
+         and steps.status = 'waiting'
+         and waits.kind = 'pending'
+         and waits.wait_key = any($5)
+       order by waits.created_at asc, waits.id asc
+       limit 1`,
+      [workflow.organizationId, workflow.projectId, workflow.workflowId, stepId, reasons],
+    );
+    return found.rows[0];
+  }
+
+  /**
+   * Queues the run next in line behind a limit of `stepId`, in the transaction that made room, so
+   * the wakeup survives a crash before the engine sends its own.
+   */
+  private async wakeNextInLine(
+    tx: QueryHandle,
+    run: TriggerRunRow,
+    stepId: string,
+    reasons: readonly StepLimitWaitReason[],
+    now: Date,
+  ): Promise<void> {
+    const workflow = {
+      organizationId: run.organization_id,
+      projectId: run.project_id,
+      workflowId: run.configured_trigger_name,
+    };
+    const next = await this.findStepLimitWaitRow(tx, workflow, stepId, reasons);
+    if (next !== undefined) await nudgeWorkflowRun(tx, next.trigger_run_id, now);
   }
 
   async completeStepAttempt(input: CompleteStepAttemptInput): Promise<WorkflowRunSnapshot> {
@@ -530,8 +786,19 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       if (isTerminalTriggerRunStatus(run.status)) {
         return this.buildRunSnapshot(tx, run);
       }
+      const found = await tx.query<WorkflowStepRunRow>(
+        `select * from workflow_step_runs where id = $1 and trigger_run_id = $2 for update`,
+        [input.attemptId, input.runId],
+      );
+      const step = found.rows[0];
+      if (step === undefined) {
+        throw new Error(`step attempt "${input.attemptId}" not found on run "${input.runId}"`);
+      }
+      if (step.status !== "running" && step.status !== "waiting") {
+        return this.buildRunSnapshot(tx, run);
+      }
       const dbStatus = toDbStepStatus(input.status);
-      const completedSteps = await tx.query<{ id: string }>(
+      await tx.query(
         `update workflow_step_runs
          set status = $3,
              outcome = $4,
@@ -539,9 +806,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
              failure_reason = $6,
              completed_at = $7
          where id = $1
-           and trigger_run_id = $2
-           and status in ('running', 'waiting')
-         returning id`,
+           and trigger_run_id = $2`,
         [
           input.attemptId,
           input.runId,
@@ -552,17 +817,10 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
           input.now,
         ],
       );
-      if (completedSteps.rows[0] === undefined) {
-        const existingStep = await tx.query<{ id: string }>(
-          `select id from workflow_step_runs where id = $1 and trigger_run_id = $2`,
-          [input.attemptId, input.runId],
-        );
-        if (existingStep.rows[0] === undefined) {
-          throw new Error(`step attempt "${input.attemptId}" not found on run "${input.runId}"`);
-        }
-        return this.buildRunSnapshot(tx, run);
-      }
       await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [input.attemptId]);
+      if (step.status === "running") {
+        await this.wakeNextInLine(tx, run, step.step_id, placesFreed(), input.now);
+      }
 
       const nextData = updateStateData(run.state_data, {
         updatedAt: input.now.toISOString(),
@@ -680,9 +938,17 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     return rows.rows.map(toSuspendedWaitRecord);
   }
 
+  /**
+   * Due waits in scope. A store scoped to a revision lists only that revision's, since its engine
+   * cannot move another's runs.
+   */
   async findExpiredWaits(now: Date): Promise<readonly SuspendedWaitRecord[]> {
     const params: unknown[] = [now];
     const scopeClauses = this.runScopeClauses(params, "runs");
+    if (this.scope.configurationRevisionId !== undefined) {
+      params.push(this.scope.configurationRevisionId);
+      scopeClauses.push(`runs.configuration_revision_id = $${String(params.length)}`);
+    }
     const rows = await this.runtime.query<WorkflowWaitRow>(
       `select waits.*
        from workflow_waits waits
@@ -1159,6 +1425,10 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     reason: string,
     now: Date,
   ): Promise<WorkflowRunSnapshot> {
+    const running = await tx.query<{ step_id: string }>(
+      `select step_id from workflow_step_runs where trigger_run_id = $1 and status = 'running'`,
+      [run.id],
+    );
     await tx.query(
       `update workflow_step_runs
        set status = 'cancelled', failure_reason = $2, completed_at = $3
@@ -1190,6 +1460,9 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
        returning *`,
       [run.id, reason, nextData, now],
     );
+    for (const { step_id: stepId } of running.rows) {
+      await this.wakeNextInLine(tx, run, stepId, placesFreed(), now);
+    }
     return this.buildRunSnapshot(tx, updated.rows[0] ?? run);
   }
 
@@ -1358,7 +1631,8 @@ function toStepAttemptRecord(row: WorkflowStepRunRow, wait?: StepWaitSpec): Step
     ...(row.failure_reason === null ? {} : { error: row.failure_reason }),
     ...(wait === undefined || status !== "waiting" ? {} : { wait }),
     activeLeases: Array.isArray(row.active_leases) ? row.active_leases : [],
-    startedAt: row.started_at ?? new Date(),
+    // An attempt parked before it started has no start of its own.
+    startedAt: row.started_at ?? new Date(0),
     ...(row.completed_at === null ? {} : { finishedAt: row.completed_at }),
   };
 }
@@ -1417,7 +1691,8 @@ function waitSpecColumns(wait: StepWaitSpec): {
       return {
         integrationId: null,
         stepName: null,
-        waitKey: null,
+        // What the next run in line behind a step limit is found by.
+        waitKey: wait.reason,
         targetWorkflowId: null,
         gateId: null,
         waitInput: { reason: wait.reason },
