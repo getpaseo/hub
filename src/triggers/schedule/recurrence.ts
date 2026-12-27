@@ -101,7 +101,11 @@ function compile(recurrence: Recurrence) {
   return { evaluator, start, count, until };
 }
 
-/** RRULE expands wall times; this adapter owns timezone gaps, folds and finite limits. */
+/**
+ * RRULE expands wall times; this adapter owns timezone gaps, folds and finite limits. COUNT counts
+ * valid occurrences since `start`, including ones before enablement or skipped while a run was
+ * active. A time lost to a DST gap is not counted; a repeated time runs once, at the earlier instant.
+ */
 export function nextOccurrence(recurrence: Recurrence, after: Date): Date | null {
   const { evaluator, start, count, until } = compile(recurrence);
   if (until !== null && after.getTime() >= until) return null;

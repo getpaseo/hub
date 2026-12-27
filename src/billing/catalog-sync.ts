@@ -43,6 +43,8 @@ export async function syncBillingCatalog(
   database: Database,
   presentations: BillingPlanPresentations = HUB_PLAN_PRESENTATIONS,
 ): Promise<void> {
+  // Stripe's List API, not Search: Search indexing lags, so a sync right after a dashboard edit
+  // would read stale data.
   const [products, prices] = await Promise.all([source.listProducts(), source.listPrices()]);
   const pricesByProduct = groupPricesByProduct(prices);
   const parsed = products.map((product) => ({
@@ -96,7 +98,7 @@ export async function syncBillingCatalog(
 
 /**
  * Carry every organization on this plan onto its current template. "On this plan, but behind" is a
- * `plan_version` mismatch, since Stripe has no version counter of its own (docs/billing.md). Only
+ * `plan_version` mismatch, since Stripe has no version counter of its own. Only
  * `granted` moves: an operator's hand-set overrides are a separate document and survive untouched
  * (docs/entitlements.md), and the stamp is idempotent, so a resync with an unchanged template
  * writes nothing.

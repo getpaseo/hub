@@ -39,6 +39,7 @@ export interface SelfContainedLegacyTrigger {
   environments: readonly CompiledEnvironment[];
 }
 
+/** A workflow that cannot be flattened without changing behavior stays `legacy_multistep`. */
 export function migrateLegacyBundle(input: {
   files: readonly HubBundleFile[];
   normalizedConfiguration?: unknown;

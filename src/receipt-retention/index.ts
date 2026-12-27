@@ -17,7 +17,13 @@ const BATCH_DELAY_MS = 250;
 const SWEEP_DELAY_MS = 60 * 60_000;
 const RETRY_DELAY_MS = 60_000;
 
-/** Owns automatic expiry of finalized, unhandled receipts and its bounded database sweep. */
+/**
+ * Owns automatic expiry of finalized, unhandled receipts and its bounded database sweep.
+ *
+ * - `accepted_routes` is recorded before trigger matching and does not prove an event was handled.
+ * - An expired receipt loses deduplication: a redelivery is evaluated against current configuration.
+ * - Deleting rows lets PostgreSQL reuse the space, but the table does not shrink on disk.
+ */
 export class ReceiptRetention {
   private cursor: string | null = null;
   private cutoff: Date | undefined;

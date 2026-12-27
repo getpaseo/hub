@@ -327,6 +327,8 @@ export const publicOperationManifest: readonly PublicOperationDefinition[] = [
     successStatus: 200,
     resultMapping: "manual-run",
     summary: "Dispatch a manual run",
+    // deliveryKey deduplicates through receipts and runs. It does not promise exactly-once
+    // execution or response replay: a retry can still fail or conflict around a restart or race.
     description:
       "Uses deliveryKey as caller-supplied request identity in the existing durable manual-event path.",
     tag: "Runs",
