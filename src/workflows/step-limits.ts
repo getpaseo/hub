@@ -13,7 +13,7 @@ import type {
 /** How long a run held by `concurrency` waits before trying again, should its wakeup be lost. */
 const CONCURRENCY_RETRY_MS = 60_000;
 
-export const STEP_LIMIT_REASONS: readonly StepLimitWaitReason[] = [
+const STEP_LIMIT_REASONS: readonly StepLimitWaitReason[] = [
   "step_concurrency_limit",
   "step_pace_limit",
 ];
@@ -27,14 +27,40 @@ export interface StepUsage {
   readonly oldestStart: Date | null;
 }
 
-/** Why a run that has paused or ended may not start a limited step; `undefined` when it may. */
-export function startRefusal(run: {
-  readonly status: WorkflowRunStatus;
-  readonly terminalReason: string | undefined;
-  readonly failureReason: string | null;
-}): string | undefined {
-  if (run.status === "running" || run.status === "waiting") return undefined;
-  return run.terminalReason ?? run.failureReason ?? run.status;
+/** What a store does with an attempt that asks to start. */
+export type Admission =
+  /** Record it cancelled: its run has paused or ended. */
+  | { readonly kind: "refuse"; readonly reason: string; readonly at: Date }
+  /** Hold it on `wait`: it is over a limit. */
+  | { readonly kind: "park"; readonly wait: StepWaitSpec; readonly at: Date }
+  /** Start it, then wake the next waiter named by `wake`. */
+  | {
+      readonly kind: "start";
+      readonly wake?: { readonly reasons: readonly StepLimitWaitReason[]; readonly at: Date };
+    };
+
+/** A step with no limits to check starts without reading usage. */
+export const UNLIMITED_ADMISSION: Admission = { kind: "start" };
+
+export function decideAdmission(request: {
+  readonly run: {
+    readonly status: WorkflowRunStatus;
+    readonly terminalReason: string | undefined;
+    readonly failureReason: string | null;
+  };
+  readonly limits: StepLimitsIR;
+  readonly usage: StepUsage;
+  readonly now: Date;
+}): Admission {
+  const { run, limits, usage, now: at } = request;
+  if (run.status !== "running" && run.status !== "waiting") {
+    return { kind: "refuse", reason: run.terminalReason ?? run.failureReason ?? run.status, at };
+  }
+  const wait = stepLimitWait(limits, usage, at);
+  if (wait !== undefined) return { kind: "park", wait, at };
+  // Places freed together all wake one waiter, so a start that leaves room wakes the next.
+  if (!hasRoomAfterStart(limits, usage)) return { kind: "start" };
+  return { kind: "start", wake: { reasons: STEP_LIMIT_REASONS, at } };
 }
 
 /**
@@ -46,7 +72,7 @@ export function resumeTime({ limits, now }: ResumeStepAttemptOptions): Date | un
 }
 
 /** The wait that holds an attempt back, or `undefined` when it may start. */
-export function stepLimitWait(
+function stepLimitWait(
   limits: StepLimitsIR,
   usage: StepUsage,
   now: Date,
@@ -66,8 +92,8 @@ export function paceWindowStart(limits: StepLimitsIR, now: Date): Date {
   return new Date(now.getTime() - (limits.pace?.windowMs ?? 0));
 }
 
-/** Whether another attempt could start right after the one `usage` made way for. */
-export function hasRoomAfterStart(limits: StepLimitsIR, usage: StepUsage): boolean {
+/** Whether another attempt could start right after one more joins `usage`. */
+function hasRoomAfterStart(limits: StepLimitsIR, usage: StepUsage): boolean {
   const { concurrency, pace } = limits;
   if (concurrency !== undefined && usage.running + 1 >= concurrency) return false;
   return pace === undefined || usage.starts + 1 < pace.max;

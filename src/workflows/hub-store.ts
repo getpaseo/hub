@@ -41,13 +41,11 @@ import type { Conversation } from "../triggers/continuation.js";
 import { runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
 import { inputContext } from "./step-context.js";
 import {
-  hasRoomAfterStart,
+  decideAdmission,
   paceWindowStart,
   placesFreed,
   resumeTime,
-  startRefusal,
-  STEP_LIMIT_REASONS,
-  stepLimitWait,
+  UNLIMITED_ADMISSION,
   type StepUsage,
 } from "./step-limits.js";
 
@@ -581,18 +579,24 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     limits: StepLimitsIR | undefined,
     now: Date | undefined,
   ): Promise<StepAttemptRecord> {
-    let passNudgeOn = false;
-    if (limits !== undefined && now !== undefined) {
-      const refusal = startRefusal({
-        status: fromDbRunStatus(run.status),
-        terminalReason: readStateData(run.state_data).terminalReason,
-        failureReason: run.failure_reason,
-      });
-      if (refusal !== undefined) return this.refuseAttempt(tx, step, refusal, now);
-      const usage = await this.readStepUsage(tx, run, step, limits, now);
-      const wait = stepLimitWait(limits, usage, now);
-      if (wait !== undefined) return this.parkAttempt(tx, run, step, wait, now);
-      passNudgeOn = hasRoomAfterStart(limits, usage);
+    const admission =
+      limits === undefined || now === undefined
+        ? UNLIMITED_ADMISSION
+        : decideAdmission({
+            run: {
+              status: fromDbRunStatus(run.status),
+              terminalReason: readStateData(run.state_data).terminalReason,
+              failureReason: run.failure_reason,
+            },
+            limits,
+            usage: await this.readStepUsage(tx, run, step, limits, now),
+            now,
+          });
+    if (admission.kind === "refuse") {
+      return this.refuseAttempt(tx, step, admission.reason, admission.at);
+    }
+    if (admission.kind === "park") {
+      return this.parkAttempt(tx, run, step, admission.wait, admission.at);
     }
     await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [step.id]);
     await tx.query(
@@ -612,9 +616,9 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
        returning *`,
       [step.id, now ?? null],
     );
-    // Places freed together all nudge one waiter, so each start hands the nudge to the next.
-    if (passNudgeOn && now !== undefined) {
-      await this.wakeNextInLine(tx, run, step.step_id, STEP_LIMIT_REASONS, now);
+    const { wake } = admission;
+    if (wake !== undefined) {
+      await this.wakeNextInLine(tx, run, step.step_id, wake.reasons, wake.at);
     }
     return toStepAttemptRecord(started.rows[0]!);
   }

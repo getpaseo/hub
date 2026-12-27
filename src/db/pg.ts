@@ -776,15 +776,7 @@ class PgDatabase implements Database {
   }
 
   async wakeWorkflowRun(triggerRunId: string, availableAt: Date) {
-    await query(
-      this.pool,
-      `insert into workflow_wakeups (trigger_run_id, available_at, lease_expires_at)
-       values ($1, $2, null)
-       on conflict (trigger_run_id) do update
-       set available_at = least(workflow_wakeups.available_at, excluded.available_at),
-           lease_expires_at = null, waiting_for_daemon_id = null`,
-      [triggerRunId, availableAt],
-    );
+    await wakeWorkflowRun(this.pool, triggerRunId, availableAt);
   }
 
   async nudgeWorkflowRun(triggerRunId: string, availableAt: Date) {

@@ -1,20 +1,16 @@
 import type { QueryHandle } from "./runtime/index.js";
 import type { WorkflowWakeupRecord } from "./types.js";
 
+/** What queuing a run does to the claim of a worker that already holds it. */
+type Claim = "release" | "keep";
+
 /** Queues a run for processing inside the caller's transaction, keeping an earlier due time. */
 export async function wakeWorkflowRun(
   client: QueryHandle,
   triggerRunId: string,
   availableAt: Date,
 ): Promise<void> {
-  await client.query(
-    `insert into workflow_wakeups (trigger_run_id, available_at, lease_expires_at)
-     values ($1, $2, null)
-     on conflict (trigger_run_id) do update
-     set available_at = least(workflow_wakeups.available_at, excluded.available_at),
-         lease_expires_at = null, waiting_for_daemon_id = null`,
-    [triggerRunId, availableAt],
-  );
+  await queueWorkflowRun(client, triggerRunId, availableAt, "release");
 }
 
 /**
@@ -26,14 +22,7 @@ export async function nudgeWorkflowRun(
   triggerRunId: string,
   availableAt: Date,
 ): Promise<void> {
-  await client.query(
-    `insert into workflow_wakeups (trigger_run_id, available_at, lease_expires_at)
-     values ($1, $2, null)
-     on conflict (trigger_run_id) do update
-     set available_at = least(workflow_wakeups.available_at, excluded.available_at),
-         waiting_for_daemon_id = null`,
-    [triggerRunId, availableAt],
-  );
+  await queueWorkflowRun(client, triggerRunId, availableAt, "keep");
 }
 
 /** `wakeWorkflowRun` for the in-memory database. */
@@ -42,14 +31,7 @@ export function wakeMemoryWorkflowRun(
   triggerRunId: string,
   availableAt: Date,
 ): void {
-  const current = wakeups.get(triggerRunId);
-  wakeups.set(triggerRunId, {
-    triggerRunId,
-    availableAt: earlierDueTime(current, availableAt),
-    leaseExpiresAt: null,
-    leasedBeforeClaim: false,
-    waitingForDaemonId: null,
-  });
+  queueMemoryWorkflowRun(wakeups, triggerRunId, availableAt, "release");
 }
 
 /** `nudgeWorkflowRun` for the in-memory database. */
@@ -58,20 +40,42 @@ export function nudgeMemoryWorkflowRun(
   triggerRunId: string,
   availableAt: Date,
 ): void {
-  const current = wakeups.get(triggerRunId);
-  if (current === undefined) {
-    wakeMemoryWorkflowRun(wakeups, triggerRunId, availableAt);
-    return;
-  }
-  wakeups.set(triggerRunId, {
-    ...current,
-    availableAt: earlierDueTime(current, availableAt),
-    waitingForDaemonId: null,
-  });
+  queueMemoryWorkflowRun(wakeups, triggerRunId, availableAt, "keep");
 }
 
-function earlierDueTime(current: WorkflowWakeupRecord | undefined, availableAt: Date): Date {
-  return current === undefined || current.availableAt > availableAt
-    ? availableAt
-    : current.availableAt;
+async function queueWorkflowRun(
+  client: QueryHandle,
+  triggerRunId: string,
+  availableAt: Date,
+  claim: Claim,
+): Promise<void> {
+  await client.query(
+    `insert into workflow_wakeups (trigger_run_id, available_at, lease_expires_at)
+     values ($1, $2, null)
+     on conflict (trigger_run_id) do update
+     set available_at = least(workflow_wakeups.available_at, excluded.available_at),
+         lease_expires_at = case when $3 then workflow_wakeups.lease_expires_at end,
+         waiting_for_daemon_id = null`,
+    [triggerRunId, availableAt, claim === "keep"],
+  );
+}
+
+function queueMemoryWorkflowRun(
+  wakeups: Map<string, WorkflowWakeupRecord>,
+  triggerRunId: string,
+  availableAt: Date,
+  claim: Claim,
+): void {
+  const current = wakeups.get(triggerRunId);
+  const held = claim === "keep" ? current : undefined;
+  wakeups.set(triggerRunId, {
+    triggerRunId,
+    availableAt:
+      current === undefined || current.availableAt > availableAt
+        ? availableAt
+        : current.availableAt,
+    leaseExpiresAt: held?.leaseExpiresAt ?? null,
+    leasedBeforeClaim: held?.leasedBeforeClaim ?? false,
+    waitingForDaemonId: null,
+  });
 }

@@ -37,13 +37,11 @@ import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
 import { inputContext } from "./step-context.js";
 import {
-  hasRoomAfterStart,
+  decideAdmission,
   paceWindowStart,
   placesFreed,
   resumeTime,
-  startRefusal,
-  STEP_LIMIT_REASONS,
-  stepLimitWait,
+  UNLIMITED_ADMISSION,
   type StepUsage,
 } from "./step-limits.js";
 
@@ -426,18 +424,24 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     limits: StepLimitsIR | undefined,
     now: Date | undefined,
   ): StepAttemptRecord {
-    let passNudgeOn = false;
-    if (limits !== undefined && now !== undefined) {
-      const refusal = startRefusal({
-        status: mapRunStatusToWorkflow(run.status),
-        terminalReason: readStateData(run).terminalReason,
-        failureReason: run.failureReason,
-      });
-      if (refusal !== undefined) return this.refuseAttempt(step, refusal, now);
-      const usage = this.readStepUsage(run, step, limits, now);
-      const wait = stepLimitWait(limits, usage, now);
-      if (wait !== undefined) return this.parkAttempt(run, step, wait, now);
-      passNudgeOn = hasRoomAfterStart(limits, usage);
+    const admission =
+      limits === undefined || now === undefined
+        ? UNLIMITED_ADMISSION
+        : decideAdmission({
+            run: {
+              status: mapRunStatusToWorkflow(run.status),
+              terminalReason: readStateData(run).terminalReason,
+              failureReason: run.failureReason,
+            },
+            limits,
+            usage: this.readStepUsage(run, step, limits, now),
+            now,
+          });
+    if (admission.kind === "refuse") {
+      return this.refuseAttempt(step, admission.reason, admission.at);
+    }
+    if (admission.kind === "park") {
+      return this.parkAttempt(run, step, admission.wait, admission.at);
     }
     const started: WorkflowStepRunRecord = {
       ...step,
@@ -454,10 +458,8 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       currentState: step.stepId,
       stateData: toHubJsonRecord(state),
     });
-    // Places freed together all nudge one waiter, so each start hands the nudge to the next.
-    if (passNudgeOn && now !== undefined) {
-      this.wakeNextInLine(run, step.stepId, STEP_LIMIT_REASONS, now);
-    }
+    const { wake } = admission;
+    if (wake !== undefined) this.wakeNextInLine(run, step.stepId, wake.reasons, wake.at);
     return this.toStepAttemptRecord(started);
   }
 
