@@ -38,6 +38,13 @@ export interface WebhookStore {
     token: string;
     idempotencyKey: string | null;
     delivery: WebhookDelivery;
+    replyTarget?: {
+      provider: "kaneo";
+      endpointId: string;
+      projectId: string;
+      taskId: string;
+      origin: string;
+    };
     hasExecutionHeadroom: boolean;
   }): Promise<WebhookAcceptance>;
 }
@@ -51,6 +58,7 @@ export async function handleWebhookDelivery(
   endpointId: string,
   store: WebhookStore,
   entitlements: EntitlementsService,
+  replyTarget?: Parameters<WebhookStore["accept"]>[0]["replyTarget"],
 ): Promise<Response> {
   const token = bearerPattern.exec(request.headers.get("authorization") ?? "")?.[1];
   if (token === undefined || !endpointPattern.test(endpointId)) return unauthorized();
@@ -69,6 +77,7 @@ export async function handleWebhookDelivery(
     token,
     idempotencyKey,
     delivery,
+    ...(replyTarget === undefined ? {} : { replyTarget }),
     hasExecutionHeadroom: limit === null || used < limit,
   });
   return acceptanceResponse(result);

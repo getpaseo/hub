@@ -191,7 +191,7 @@ export class WebhookRepository implements WebhookStore {
           deliveryId,
           event: { contentType: input.delivery.contentType, receivedAt: input.delivery.receivedAt },
         },
-        outputContext: { provider: "webhook" },
+        outputContext: input.replyTarget ?? { provider: "webhook" },
         conversation: null,
         deadlineAt: new Date(now.getTime() + configured.maxRuntimeMs),
         stepIds: configured.steps.map(({ id }) => id),
