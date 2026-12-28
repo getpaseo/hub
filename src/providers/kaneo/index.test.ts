@@ -52,13 +52,19 @@ function setup() {
     task: { id: "card" },
     data: { oldStatus: "todo", newStatus: "in-progress" },
   };
-  function post(changes: Record<string, unknown> = {}, secret = env.PASEO_HUB_KANEO_SECRET) {
+  function post(
+    changes: Record<string, unknown> = {},
+    secret: string | null = env.PASEO_HUB_KANEO_SECRET,
+  ) {
     const body = JSON.stringify({ ...event, ...changes });
     return provider!.requests[0]!.handle(
       new Request("https://hub.test/api/integrations/kaneo/events", {
         method: "POST",
         body,
-        headers: { "X-Kaneo-Signature": createHmac("sha256", secret).update(body).digest("hex") },
+        headers:
+          secret === null
+            ? {}
+            : { "X-Kaneo-Signature": createHmac("sha256", secret).update(body).digest("hex") },
       }),
     );
   }
@@ -78,17 +84,23 @@ it("requires operator configuration and an explicit output grant", () => {
 });
 it("rejects forged and expired events and ignores unrelated deliveries before API reads", async () => {
   const { post, send } = setup();
+  expect((await post({}, null)).status).toBe(401);
   expect((await post({}, "wrong")).status).toBe(401);
+  expect((await post({ padding: "x".repeat(32 * 1024) })).status).toBe(413);
   expect((await post({ timestamp: new Date(0).toISOString() })).status).toBe(401);
   expect((await post({ event: "task.comment_created" })).status).toBe(204);
   expect((await post({ project: { id: "another" } })).status).toBe(204);
   expect((await post({ data: { oldStatus: "todo", newStatus: "done" } })).status).toBe(204);
+  expect((await post({ data: { oldStatus: task.status, newStatus: task.status } })).status).toBe(
+    204,
+  );
   expect((await post({ task: { id: ".." } })).status).toBe(400);
   expect(send).not.toHaveBeenCalled();
 });
 it("checks current project, status and label and fails closed on API errors", async () => {
   const { post, send, accept } = setup();
   for (const data of [
+    { ...task, id: "another" },
     { ...task, status: "done" },
     { ...task, projectId: "another" },
   ]) {
@@ -118,6 +130,14 @@ it("uses stable delivery keys and scopes the reply to the verified task", async 
     args: { content: "Ready", taskId: "other" },
     outputContext: input.replyTarget,
   };
+  send.mockClear();
+  for (const content of [" \n ", "x".repeat(10_001)]) {
+    await expect(reply.execute({ ...call, args: { content } })).rejects.toThrow();
+  }
+  expect(send).not.toHaveBeenCalled();
+  send
+    .mockResolvedValueOnce(Response.json(task))
+    .mockResolvedValueOnce(Response.json({ id: "comment", taskId: task.id, type: "comment" }));
   await reply.execute(call);
   expect(send).toHaveBeenLastCalledWith(
     "https://kaneo.test/api/activity/comment",
@@ -126,6 +146,10 @@ it("uses stable delivery keys and scopes the reply to the verified task", async 
       body: JSON.stringify({ taskId: "card", comment: "Ready" }),
     }),
   );
+  send
+    .mockResolvedValueOnce(Response.json(task))
+    .mockResolvedValueOnce(Response.json({ id: "comment", taskId: "other", type: "comment" }));
+  await expect(reply.execute(call)).rejects.toThrow(/confirm/);
   send.mockResolvedValueOnce(Response.json({ ...task, projectId: "other" }));
   await expect(reply.execute(call)).rejects.toThrow(/left/);
   await expect(

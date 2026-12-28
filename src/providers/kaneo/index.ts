@@ -148,14 +148,18 @@ export function kaneoRegistrations(
           available: (context) => target.safeParse(context).success,
           async execute(input) {
             const { taskId } = target.parse(input.outputContext);
-            const content = z.string().min(1).parse(input.args["content"]);
+            const content = z.string().regex(/\S/u).parse(input.args["content"]);
             const comment = z
               .string()
               .max(10000)
               .parse(withExecutionLink(content, input.openInPaseoUrl));
             if (!(await readTask(taskId)))
               throw new Error("Kaneo task left the configured project");
-            await api("activity/comment", JSON.stringify({ taskId, comment }));
+            const response = await api("activity/comment", JSON.stringify({ taskId, comment }));
+            const created = z.object({ id, type: z.literal("comment"), taskId: z.literal(taskId) });
+            if (!created.safeParse(await response.json().catch(() => null)).success) {
+              throw new Error("Kaneo did not confirm the comment on the triggering task");
+            }
           },
         },
       ],
