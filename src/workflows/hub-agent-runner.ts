@@ -37,6 +37,7 @@ import {
   readFailureReason,
 } from "./step-context.js";
 import { reportedOutcome } from "./step-outcome.js";
+import { attemptVisit } from "./step-visits.js";
 
 const DEFAULT_STEP_MAX_RUNTIME_MS = 60 * 60_000;
 const DEFAULT_STEP_IDLE_TIMEOUT_MS = 10 * 60_000;
@@ -102,7 +103,11 @@ export class HubAgentRunner implements AgentRunnerContract {
   async start(request: AgentStepReq): Promise<AgentStepRes> {
     const run = await this.options.database.findTriggerRunById(request.runId);
     if (run === undefined || run.outcome !== "accepted" || run.workflowVersion !== 2) {
-      return { status: "failed", error: `workflow run not found: ${request.runId}` };
+      return {
+        status: "failed",
+        error: `workflow run not found: ${request.runId}`,
+        retryable: false,
+      };
     }
 
     const steps = await this.options.database.listWorkflowStepRunsForTriggerRun(run.id);
@@ -111,6 +116,7 @@ export class HubAgentRunner implements AgentRunnerContract {
       return {
         status: "failed",
         error: `workflow step attempt not found: ${request.stepId}#${String(request.attempt)}`,
+        retryable: false,
       };
     }
 
@@ -126,7 +132,7 @@ export class HubAgentRunner implements AgentRunnerContract {
 
     const startedAt = this.now();
     if (run.deadlineAt.getTime() <= startedAt.getTime()) {
-      return { status: "failed", error: "whole_run_timeout" };
+      return { status: "failed", error: "whole_run_timeout", retryable: false };
     }
     const maxRuntimeMs = request.maxRuntimeMs ?? DEFAULT_STEP_MAX_RUNTIME_MS;
     const idleTimeoutMs = request.idleTimeoutMs ?? DEFAULT_STEP_IDLE_TIMEOUT_MS;
@@ -139,7 +145,7 @@ export class HubAgentRunner implements AgentRunnerContract {
 
     const prepared = await this.prepareStepIntent(run, steps, stepRun, request, deadlineAt);
     if ("error" in prepared) {
-      return { status: "failed", error: prepared.error };
+      return { status: "failed", error: prepared.error, retryable: false };
     }
     return this.createAndDispatchExecution(
       run,
@@ -212,6 +218,7 @@ export class HubAgentRunner implements AgentRunnerContract {
         return {
           status: "failed",
           error: `workflow execution missing persisted launch intent: ${existing.id}`,
+          retryable: false,
         };
       }
       return this.dispatchPersistedIntent(existing.launchIntent, existing.id, stepRunId, request);
@@ -261,6 +268,7 @@ export class HubAgentRunner implements AgentRunnerContract {
       return {
         status: "failed",
         error: error instanceof Error ? error.message : "required output capability unavailable",
+        retryable: false,
       };
     }
 
@@ -293,6 +301,7 @@ export class HubAgentRunner implements AgentRunnerContract {
       return {
         status: "failed",
         error: encodeReservationDenial(created.reservationDenied),
+        retryable: false,
       };
     }
 
@@ -455,7 +464,7 @@ export class HubAgentRunner implements AgentRunnerContract {
     const worktreeResult = resolveWorktree(request.target?.worktree, envMatch, {
       executionId,
       run,
-      stepMap: buildStepContextMap(steps),
+      stepMap: buildStepContextMap(steps, run.stateData),
       workflowValues,
     });
     if ("error" in worktreeResult) {
@@ -684,6 +693,7 @@ interface IRRenderContext {
 
 function buildStepContextMap(
   steps: readonly WorkflowStepRunRecord[],
+  stateData: unknown,
 ): Readonly<Record<string, StepExpressionState>> {
   const ordered = [...steps].sort(
     (left, right) => left.ordinal - right.ordinal || left.attempt - right.attempt,
@@ -691,7 +701,7 @@ function buildStepContextMap(
   const map: Record<string, StepExpressionState> = {};
   for (const step of ordered) {
     const prev = map[step.stepId];
-    const attempts = Math.max(prev?.attempts ?? 0, step.attempt);
+    const attempts = Math.max(prev?.attempts ?? 0, attemptVisit(stateData, step.id, step.attempt));
     if (step.status === "succeeded") {
       map[step.stepId] = {
         outcome: step.outcome ?? null,

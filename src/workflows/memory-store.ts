@@ -40,10 +40,17 @@ import {
   decideAdmission,
   paceWindowStart,
   placesFreed,
+  refusalForAdmission,
   resumeTime,
   UNLIMITED_ADMISSION,
   type StepUsage,
 } from "./step-limits.js";
+import {
+  attemptVisit,
+  withAttemptVisit,
+  withoutAttemptVisit,
+  type AttemptVisits,
+} from "./step-visits.js";
 
 export interface MemoryWorkflowStoreBacking {
   readonly triggerRuns: Map<string, TriggerRunRecord>;
@@ -71,6 +78,8 @@ interface StoredStateData extends RecordedRuntime {
   terminalReason?: string;
   terminalOutputs?: JsonObject;
   updatedAt?: string;
+  /** Loop visit number for step attempts whose logical visit differs from `workflow_step_runs.attempt`. */
+  attemptVisits?: AttemptVisits;
 }
 
 function serializeEvent(event: NonNullable<AcceptWorkflowRunInput["event"]>) {
@@ -289,11 +298,13 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
   }
 
   readonly enforcesStepLimits = true as const;
+  readonly supportsStepRetry = true as const;
 
   async beginStepAttempt(input: BeginStepAttemptInput): Promise<StepAttemptRecord> {
     const run = this.requireAcceptedRun(input.runId);
-    // With limits, admission records an attempt on a paused or ended run as cancelled.
-    if (input.limits === undefined && run.status !== "running") {
+    const managed = input.limits !== undefined || input.park !== undefined;
+    // With limits or park, admission records an attempt on a paused or ended run as cancelled.
+    if (!managed && run.status !== "running") {
       throw new Error(
         `cannot begin step attempt on run "${input.runId}" in status "${run.status}"`,
       );
@@ -343,10 +354,28 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     };
     this.backing.workflowStepRuns.set(saved.id, saved);
     const state = readStateData(run);
-    state.updatedAt = input.now.toISOString();
     const loops = { ...run.loopCounts };
     if (input.incrementLoop) {
       loops[input.stepId] = (loops[input.stepId] ?? 0) + 1;
+    }
+    const visit = loops[input.stepId] ?? 0;
+    const refusal = managed
+      ? refusalForAdmission(
+          {
+            status: mapRunStatusToWorkflow(run.status),
+            terminalReason: state.terminalReason,
+            failureReason: run.failureReason,
+          },
+          input.now,
+        )
+      : undefined;
+    if (refusal !== undefined) {
+      return this.refuseAttempt(saved, refusal.reason, refusal.at, visit);
+    }
+    state.updatedAt = input.now.toISOString();
+    const nextVisits = withAttemptVisit(state.attemptVisits, stepRowId, visit, nextAttemptNumber);
+    if (nextVisits !== undefined) {
+      state.attemptVisits = nextVisits;
     }
     const counted: AcceptedTriggerRunRecord = {
       ...run,
@@ -354,7 +383,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       stateData: toHubJsonRecord(state),
     };
     this.backing.triggerRuns.set(run.id, counted);
-    return this.admitAttempt(counted, saved, input.limits, input.now);
+    return this.admitAttempt(counted, saved, { limits: input.limits, park: input.park }, input.now);
   }
 
   async setAttemptLeases(attemptId: string, leases: readonly ActiveAuthLease[]): Promise<void> {
@@ -395,7 +424,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     const active = this.findActiveAttempt(attemptId);
     if (active === undefined || active.step.status !== "waiting") return undefined;
     const now = resumeTime(options);
-    return this.admitAttempt(active.run, active.step, options.limits, now);
+    return this.admitAttempt(active.run, active.step, { limits: options.limits }, now);
   }
 
   async findNextStepLimitWait(
@@ -415,15 +444,27 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
   }
 
   /**
-   * The one way an attempt starts, new or resumed. With `limits`, one that is over a limit is
-   * parked, and one whose run has paused or ended is refused.
+   * The one way an attempt starts, new or resumed. An explicit `park` holds the attempt without
+   * starting it. With `limits`, one that is over a limit is parked, and one whose run has paused
+   * or ended is refused.
    */
   private admitAttempt(
     run: AcceptedTriggerRunRecord,
     step: WorkflowStepRunRecord,
-    limits: StepLimitsIR | undefined,
+    options: {
+      readonly limits?: StepLimitsIR | undefined;
+      readonly park?: StepWaitSpec | undefined;
+    },
     now: Date | undefined,
   ): StepAttemptRecord {
+    const { limits, park } = options;
+    const visit = attemptVisit(run.stateData, step.id, step.attempt);
+    if (park !== undefined) {
+      if (now === undefined) {
+        throw new Error("cannot park step attempt without a timestamp");
+      }
+      return this.parkAttempt(run, step, park, now);
+    }
     const admission =
       limits === undefined || now === undefined
         ? UNLIMITED_ADMISSION
@@ -438,7 +479,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
             now,
           });
     if (admission.kind === "refuse") {
-      return this.refuseAttempt(step, admission.reason, admission.at);
+      return this.refuseAttempt(step, admission.reason, admission.at, visit);
     }
     if (admission.kind === "park") {
       return this.parkAttempt(run, step, admission.wait, admission.at);
@@ -460,10 +501,15 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     });
     const { wake } = admission;
     if (wake !== undefined) this.wakeNextInLine(run, step.stepId, wake.reasons, wake.at);
-    return this.toStepAttemptRecord(started);
+    return this.toStepAttemptRecord(started, visit);
   }
 
-  private refuseAttempt(step: WorkflowStepRunRecord, reason: string, now: Date): StepAttemptRecord {
+  private refuseAttempt(
+    step: WorkflowStepRunRecord,
+    reason: string,
+    now: Date,
+    visit: number,
+  ): StepAttemptRecord {
     const refused: WorkflowStepRunRecord = {
       ...step,
       status: "cancelled",
@@ -472,7 +518,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     };
     this.backing.workflowStepRuns.set(step.id, refused);
     this.waitsByAttempt.delete(step.id);
-    return this.toStepAttemptRecord(refused);
+    return this.toStepAttemptRecord(refused, visit);
   }
 
   /**
@@ -506,7 +552,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       currentState: step.stepId,
       stateData: toHubJsonRecord(state),
     });
-    return this.toStepAttemptRecord(parked);
+    return this.toStepAttemptRecord(parked, attemptVisit(run.stateData, step.id, step.attempt));
   }
 
   private readStepUsage(
@@ -829,15 +875,32 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     }
     this.waitsByAttempt.delete(attemptId);
     this.backing.workflowStepRuns.delete(attemptId);
-    if (decrementLoopStepId !== undefined) {
+    const state = readStateData(run);
+    const removedVisit = withoutAttemptVisit(state.attemptVisits, attemptId);
+    if (decrementLoopStepId !== undefined || removedVisit.changed) {
       const nextLoops = { ...run.loopCounts };
-      const prevCount = nextLoops[decrementLoopStepId] ?? 0;
-      if (prevCount <= 1) {
-        delete nextLoops[decrementLoopStepId];
-      } else {
-        nextLoops[decrementLoopStepId] = prevCount - 1;
+      if (decrementLoopStepId !== undefined) {
+        const prevCount = nextLoops[decrementLoopStepId] ?? 0;
+        if (prevCount <= 1) {
+          delete nextLoops[decrementLoopStepId];
+        } else {
+          nextLoops[decrementLoopStepId] = prevCount - 1;
+        }
       }
-      this.backing.triggerRuns.set(runId, { ...run, loopCounts: nextLoops });
+      if (removedVisit.changed) {
+        if (removedVisit.attemptVisits === undefined) {
+          delete state.attemptVisits;
+        } else {
+          state.attemptVisits = removedVisit.attemptVisits;
+        }
+        this.backing.triggerRuns.set(runId, {
+          ...run,
+          loopCounts: nextLoops,
+          stateData: toHubJsonRecord(state),
+        });
+      } else {
+        this.backing.triggerRuns.set(runId, { ...run, loopCounts: nextLoops });
+      }
     }
   }
 
@@ -1082,7 +1145,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     }
   }
 
-  private toStepAttemptRecord(step: WorkflowStepRunRecord): StepAttemptRecord {
+  private toStepAttemptRecord(step: WorkflowStepRunRecord, visit: number): StepAttemptRecord {
     const wait = this.waitsByAttempt.get(step.id)?.wait;
     const output =
       step.output !== null && typeof step.output === "object" && !Array.isArray(step.output)
@@ -1092,7 +1155,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       id: step.id,
       runId: step.triggerRunId,
       stepId: step.stepId,
-      attempt: step.attempt,
+      attempt: visit,
       executionId: step.executionId ?? step.agentExecutionId ?? step.id,
       status: mapStepStatusToAttempt(step.status),
       ...(step.outcome === null ? {} : { outcome: step.outcome }),
@@ -1109,7 +1172,9 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     const state = readStateData(run);
     const attempts = this.listStepsForRun(run.id)
       .filter((step) => step.status !== "pending")
-      .map((step) => this.toStepAttemptRecord(step));
+      .map((step) =>
+        this.toStepAttemptRecord(step, attemptVisit(run.stateData, step.id, step.attempt)),
+      );
     const event = state.event === undefined ? undefined : deserializeEvent(state.event);
     const status = mapRunStatusToWorkflow(run.status);
     const updatedAt =

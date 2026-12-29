@@ -44,10 +44,17 @@ import {
   decideAdmission,
   paceWindowStart,
   placesFreed,
+  refusalForAdmission,
   resumeTime,
   UNLIMITED_ADMISSION,
   type StepUsage,
 } from "./step-limits.js";
+import {
+  attemptVisit,
+  withAttemptVisit,
+  withoutAttemptVisit,
+  type AttemptVisits,
+} from "./step-visits.js";
 
 const VALID_RECEIPT_PROVIDERS = new Set([
   "github",
@@ -201,6 +208,8 @@ interface StoredStateData extends RecordedRuntime {
   updatedAt?: string;
   pendingSignals?: SerializedNormalizedEvent[];
   lastWaitPollAt?: Record<string, string>;
+  /** Loop visit number for step attempts whose logical visit differs from `workflow_step_runs.attempt`. */
+  attemptVisits?: AttemptVisits;
 }
 
 export interface SerializedNormalizedEvent {
@@ -410,13 +419,17 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
   }
 
   readonly enforcesStepLimits = true as const;
+  readonly supportsStepRetry = true as const;
 
   async beginStepAttempt(input: BeginStepAttemptInput): Promise<StepAttemptRecord> {
     return this.runtime.transaction(async (tx) => {
-      if (input.limits !== undefined) await this.lockStepLimits(tx, input.runId, input.stepId);
+      const managed = input.limits !== undefined || input.park !== undefined;
+      if (input.limits !== undefined && input.park === undefined) {
+        await this.lockStepLimits(tx, input.runId, input.stepId);
+      }
       const run = await this.lockScopedRunOnClient(tx, input.runId);
-      // With limits, admission records an attempt on a paused or ended run as cancelled.
-      if (input.limits === undefined && run.status !== "running") {
+      // With limits or park, admission records an attempt on a paused or ended run as cancelled.
+      if (!managed && run.status !== "running") {
         throw new Error(
           `cannot begin step attempt on run "${input.runId}" in status "${run.status}"`,
         );
@@ -439,43 +452,70 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       if (input.incrementLoop) {
         loopCounts[input.stepId] = (loopCounts[input.stepId] ?? 0) + 1;
       }
-      const nextData = updateStateData(run.state_data, { updatedAt: input.now.toISOString() });
+      const visit = loopCounts[input.stepId] ?? 0;
+      const { row: step, dbAttempt } = await this.insertWaitingAttempt(tx, run, input.stepId);
+      const runState = readStateData(run.state_data);
+      const refusal = managed
+        ? refusalForAdmission(
+            {
+              status: fromDbRunStatus(run.status),
+              terminalReason: runState.terminalReason,
+              failureReason: run.failure_reason,
+            },
+            input.now,
+          )
+        : undefined;
+      if (refusal !== undefined) {
+        return this.refuseAttempt(tx, step, refusal.reason, refusal.at, visit);
+      }
+      const nextVisits = withAttemptVisit(runState.attemptVisits, step.id, visit, dbAttempt);
+      const nextData = updateStateData(run.state_data, {
+        updatedAt: input.now.toISOString(),
+        ...(nextVisits === undefined ? {} : { attemptVisits: nextVisits }),
+      });
       await tx.query(`update trigger_runs set loop_counts = $2, state_data = $3 where id = $1`, [
         run.id,
         loopCounts,
         nextData,
       ]);
-
-      const attemptStats = await tx.query<{ max_attempt: number; max_ordinal: number }>(
-        `select
-           coalesce((select max(attempt) from workflow_step_runs where trigger_run_id = $1 and step_id = $2), 0)::int as max_attempt,
-           coalesce((select max(ordinal) from workflow_step_runs where trigger_run_id = $1), -1)::int as max_ordinal`,
-        [input.runId, input.stepId],
-      );
-      const dbAttempt = (attemptStats.rows[0]?.max_attempt ?? 0) + 1;
-      const ordinal = (attemptStats.rows[0]?.max_ordinal ?? -1) + 1;
-      const stepRowId = randomUUID();
-      const executionId = durableExecutionId({
-        triggerRunId: run.id,
-        configurationRevisionId: run.configuration_revision_id,
-        triggerName: run.configured_trigger_name,
-        workflowStepRunId: stepRowId,
-      });
-      const inserted = await tx.query<WorkflowStepRunRow>(
-        `insert into workflow_step_runs
-           (id, trigger_run_id, step_id, attempt, ordinal, execution_id, status, active_leases)
-         values ($1, $2, $3, $4, $5, $6, 'waiting', '[]'::jsonb)
-         returning *`,
-        [stepRowId, input.runId, input.stepId, dbAttempt, ordinal, executionId],
-      );
       return this.admitAttempt(
         tx,
         { ...run, state_data: { ...nextData } },
-        inserted.rows[0]!,
-        input.limits,
+        step,
+        { limits: input.limits, park: input.park },
         input.now,
       );
     });
+  }
+
+  private async insertWaitingAttempt(
+    tx: QueryHandle,
+    run: TriggerRunRow,
+    stepId: string,
+  ): Promise<{ row: WorkflowStepRunRow; dbAttempt: number }> {
+    const attemptStats = await tx.query<{ max_attempt: number; max_ordinal: number }>(
+      `select
+         coalesce((select max(attempt) from workflow_step_runs where trigger_run_id = $1 and step_id = $2), 0)::int as max_attempt,
+         coalesce((select max(ordinal) from workflow_step_runs where trigger_run_id = $1), -1)::int as max_ordinal`,
+      [run.id, stepId],
+    );
+    const dbAttempt = (attemptStats.rows[0]?.max_attempt ?? 0) + 1;
+    const ordinal = (attemptStats.rows[0]?.max_ordinal ?? -1) + 1;
+    const stepRowId = randomUUID();
+    const executionId = durableExecutionId({
+      triggerRunId: run.id,
+      configurationRevisionId: run.configuration_revision_id,
+      triggerName: run.configured_trigger_name,
+      workflowStepRunId: stepRowId,
+    });
+    const inserted = await tx.query<WorkflowStepRunRow>(
+      `insert into workflow_step_runs
+         (id, trigger_run_id, step_id, attempt, ordinal, execution_id, status, active_leases)
+       values ($1, $2, $3, $4, $5, $6, 'waiting', '[]'::jsonb)
+       returning *`,
+      [stepRowId, run.id, stepId, dbAttempt, ordinal, executionId],
+    );
+    return { row: inserted.rows[0]!, dbAttempt };
   }
 
   async setAttemptLeases(attemptId: string, leases: readonly ActiveAuthLease[]): Promise<void> {
@@ -529,7 +569,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       }
       const locked = await this.lockAttemptOnClient(tx, attemptId);
       if (locked === undefined || locked.step.status !== "waiting") return undefined;
-      return this.admitAttempt(tx, locked.run, locked.step, limits, now);
+      return this.admitAttempt(tx, locked.run, locked.step, { limits }, now);
     });
   }
 
@@ -569,16 +609,28 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
   }
 
   /**
-   * The one way an attempt starts, new or resumed. With `limits`, one that is over a limit is
-   * parked, and one whose run has paused or ended is refused.
+   * The one way an attempt starts, new or resumed. An explicit `park` holds the attempt without
+   * starting it. With `limits`, one that is over a limit is parked, and one whose run has paused
+   * or ended is refused.
    */
   private async admitAttempt(
     tx: QueryHandle,
     run: TriggerRunRow,
     step: WorkflowStepRunRow,
-    limits: StepLimitsIR | undefined,
+    options: {
+      readonly limits?: StepLimitsIR | undefined;
+      readonly park?: StepWaitSpec | undefined;
+    },
     now: Date | undefined,
   ): Promise<StepAttemptRecord> {
+    const { limits, park } = options;
+    const visit = attemptVisit(run.state_data, step.id, step.attempt);
+    if (park !== undefined) {
+      if (now === undefined) {
+        throw new Error("cannot park step attempt without a timestamp");
+      }
+      return this.parkAttempt(tx, run, step, park, now);
+    }
     const admission =
       limits === undefined || now === undefined
         ? UNLIMITED_ADMISSION
@@ -593,7 +645,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
             now,
           });
     if (admission.kind === "refuse") {
-      return this.refuseAttempt(tx, step, admission.reason, admission.at);
+      return this.refuseAttempt(tx, step, admission.reason, admission.at, visit);
     }
     if (admission.kind === "park") {
       return this.parkAttempt(tx, run, step, admission.wait, admission.at);
@@ -620,7 +672,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     if (wake !== undefined) {
       await this.wakeNextInLine(tx, run, step.step_id, wake.reasons, wake.at);
     }
-    return toStepAttemptRecord(started.rows[0]!);
+    return toStepAttemptRecord(started.rows[0]!, visit);
   }
 
   private async refuseAttempt(
@@ -628,6 +680,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     step: WorkflowStepRunRow,
     reason: string,
     now: Date,
+    visit: number,
   ): Promise<StepAttemptRecord> {
     await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [step.id]);
     const refused = await tx.query<WorkflowStepRunRow>(
@@ -637,7 +690,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
        returning *`,
       [step.id, reason, now],
     );
-    return toStepAttemptRecord(refused.rows[0]!);
+    return toStepAttemptRecord(refused.rows[0]!, visit);
   }
 
   /**
@@ -691,7 +744,11 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
        returning *`,
       [step.id, wait.kind === "pending"],
     );
-    return toStepAttemptRecord(parked.rows[0]!, wait);
+    return toStepAttemptRecord(
+      parked.rows[0]!,
+      attemptVisit(run.state_data, step.id, step.attempt),
+      wait,
+    );
   }
 
   private async readStepUsage(
@@ -1174,19 +1231,36 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       }
       await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [attemptId]);
       await tx.query(`delete from workflow_step_runs where id = $1`, [attemptId]);
-      if (decrementLoopStepId !== undefined) {
+      const prevData = readStateData(run.state_data);
+      const removedVisit = withoutAttemptVisit(prevData.attemptVisits, attemptId);
+      if (decrementLoopStepId !== undefined || removedVisit.changed) {
         const nextLoops: Record<string, number> =
           run.loop_counts === null ? {} : { ...run.loop_counts };
-        const prevCount = nextLoops[decrementLoopStepId] ?? 0;
-        if (prevCount <= 1) {
-          delete nextLoops[decrementLoopStepId];
-        } else {
-          nextLoops[decrementLoopStepId] = prevCount - 1;
+        if (decrementLoopStepId !== undefined) {
+          const prevCount = nextLoops[decrementLoopStepId] ?? 0;
+          if (prevCount <= 1) {
+            delete nextLoops[decrementLoopStepId];
+          } else {
+            nextLoops[decrementLoopStepId] = prevCount - 1;
+          }
         }
-        await tx.query(`update trigger_runs set loop_counts = $2 where id = $1`, [
-          runId,
-          nextLoops,
-        ]);
+        if (removedVisit.changed) {
+          const nextData = readStateData(run.state_data);
+          if (removedVisit.attemptVisits === undefined) {
+            delete nextData.attemptVisits;
+          } else {
+            nextData.attemptVisits = removedVisit.attemptVisits;
+          }
+          await tx.query(
+            `update trigger_runs set loop_counts = $2, state_data = $3 where id = $1`,
+            [runId, nextLoops, nextData],
+          );
+        } else {
+          await tx.query(`update trigger_runs set loop_counts = $2 where id = $1`, [
+            runId,
+            nextLoops,
+          ]);
+        }
       }
     });
   }
@@ -1544,10 +1618,14 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     const waitsByAttempt = new Map<string, StepWaitSpec>(
       waitsResult.rows.map((wait) => [wait.step_attempt_id, toStepWaitSpec(wait)]),
     );
-    const attempts = stepsResult.rows.map((step) =>
-      toStepAttemptRecord(step, waitsByAttempt.get(step.id)),
-    );
     const data = readStateData(row.state_data);
+    const attempts = stepsResult.rows.map((step) =>
+      toStepAttemptRecord(
+        step,
+        attemptVisit(row.state_data, step.id, step.attempt),
+        waitsByAttempt.get(step.id),
+      ),
+    );
     const status = fromDbRunStatus(row.status);
     const updatedAt =
       data.updatedAt !== undefined
@@ -1617,13 +1695,17 @@ function fromDbStepStatus(status: WorkflowStepRunRow["status"]): StepAttemptStat
   return status;
 }
 
-function toStepAttemptRecord(row: WorkflowStepRunRow, wait?: StepWaitSpec): StepAttemptRecord {
+function toStepAttemptRecord(
+  row: WorkflowStepRunRow,
+  visit: number,
+  wait?: StepWaitSpec,
+): StepAttemptRecord {
   const status = fromDbStepStatus(row.status);
   return {
     id: row.id,
     runId: row.trigger_run_id,
     stepId: row.step_id,
-    attempt: row.attempt,
+    attempt: visit,
     executionId: row.execution_id ?? row.agent_execution_id ?? row.id,
     status,
     ...(row.outcome === null ? {} : { outcome: row.outcome }),
