@@ -5,6 +5,8 @@ import {
   type IntegrationConnections,
   type JsonValue as WorkflowJsonValue,
   type NormalizedIntegrationEvent,
+  type StepRetryWaitReason,
+  type StepWaitSpec,
   type SuspendedWaitRecord,
   type WorkflowEngine,
   type WorkflowIR,
@@ -30,6 +32,7 @@ import type {
   DispatchLaunchMachineIntent,
   LaunchMachineIntent,
 } from "../dispatcher/launch-machine-intent.js";
+import { decodeEntitlementDenialFailureReason } from "../entitlements/denial.js";
 import type { EntitlementsService } from "../entitlements/service.js";
 import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { reportFailure } from "../failures/index.js";
@@ -282,8 +285,11 @@ export class WorkflowV2Engine {
     const database = this.options.database;
     if (database === null) return;
     const parked = await database.workflows.listSuspendedWaits("pending");
-    // A run held by a step limit is waiting for a place, which no daemon gives it.
-    const onDaemon = parked.filter((entry) => !isStepLimitWait(entry.wait));
+    // Only `target_unavailable` waits are unblocked by a daemon reconnect.
+    // Never wake step_retry_backoff, step_concurrency_limit, step_pace_limit, or lease_revocation_failed early.
+    const onDaemon = parked.filter(
+      (entry) => entry.wait.kind === "pending" && entry.wait.reason === "target_unavailable",
+    );
     for (const runId of new Set(onDaemon.map((entry) => entry.runId))) {
       await database.wakeWorkflowRun(runId, this.now());
     }
@@ -964,6 +970,7 @@ export class WorkflowV2Engine {
         runId: run.id,
         executionId: executionIdForEngine,
         error: res.error,
+        ...(res.retryable === undefined ? {} : { retryable: res.retryable }),
       });
     }
   }
@@ -1012,6 +1019,7 @@ export class WorkflowV2Engine {
       runId: run.id,
       executionId: executionIdForEngine,
       error,
+      ...(decodeEntitlementDenialFailureReason(error) === undefined ? {} : { retryable: false }),
     });
   }
 
@@ -1059,13 +1067,13 @@ export class WorkflowV2Engine {
   private async tickExpiredWaits(database: Database): Promise<number> {
     const now = this.now();
     const due = await database.workflows.findExpiredWaits(now);
-    // A run held by a step limit is retried from the wakeup queue, where one worker holds it.
-    const retries = due.filter((entry) => isStepLimitWait(entry.wait));
+    // A run held by a step limit or retry backoff is retried from the wakeup queue, where one worker holds it.
+    const retries = due.filter((entry) => isQueuedPendingWait(entry.wait));
     for (const { runId } of retries) await database.nudgeWorkflowRun(runId, now);
 
     const grouped = await this.groupRunsByScope(
       database,
-      due.filter((entry) => !isStepLimitWait(entry.wait)).map((entry) => entry.runId),
+      due.filter((entry) => !isQueuedPendingWait(entry.wait)).map((entry) => entry.runId),
     );
     for (const group of grouped.values()) {
       const dispatchErrors: DispatchErrors = new Map();
@@ -1561,6 +1569,8 @@ function delegateWorkflowStore(
           findNextStepLimitWait: (wfId, stepId, reasons) =>
             store.findNextStepLimitWait!(wfId, stepId, reasons),
         }),
+    // The engine refuses a workflow with step retry unless its store supports atomic parking.
+    ...(store.supportsStepRetry === true ? { supportsStepRetry: true as const } : {}),
     ...overrides,
   };
 }
@@ -1587,12 +1597,20 @@ function createSingleRunWaitStore(
   });
 }
 
-/** `scopedStore` for `tick()`, which leaves runs held by a step limit to the wakeup queue. */
+const STEP_RETRY_BACKOFF_REASON: StepRetryWaitReason = "step_retry_backoff";
+
+function isQueuedPendingWait(wait: StepWaitSpec): boolean {
+  return (
+    isStepLimitWait(wait) || (wait.kind === "pending" && wait.reason === STEP_RETRY_BACKOFF_REASON)
+  );
+}
+
+/** `scopedStore` for `tick()`, which leaves runs held by a step limit or retry backoff to the wakeup queue. */
 function createTimedWaitStore(scopedStore: HubWorkflowStoreContract): WorkflowStore {
   return delegateWorkflowStore(scopedStore, {
     findExpiredWaits: async (at) => {
       const waits = await scopedStore.findExpiredWaits(at);
-      return waits.filter((entry) => !isStepLimitWait(entry.wait));
+      return waits.filter((entry) => !isQueuedPendingWait(entry.wait));
     },
   });
 }

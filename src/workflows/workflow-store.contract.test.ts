@@ -932,6 +932,149 @@ function registerWorkflowStoreContractSuite(
         await fx.close();
       }
     });
+
+    it("declares supportsStepRetry and atomically parks a retry attempt without consuming loops, concurrency, or pace", async () => {
+      const fx = await createFixture();
+      try {
+        const limits = { concurrency: 1, pace: { max: 1, windowMs: HOUR_MS } };
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const t1 = new Date(t0.getTime() + 1_000);
+        const wakeAt = new Date(t0.getTime() + 30_000);
+        const first = await acceptLimitedRun(fx, "retry-park-first", t0);
+        assert.equal(first.store.supportsStepRetry, true);
+
+        const attempt1 = await first.begin(limits, t0);
+        assert.equal(attempt1.status, "running");
+        assert.equal(attempt1.attempt, 1);
+
+        await first.store.completeStepAttempt({
+          runId: first.runId,
+          attemptId: attempt1.id,
+          status: "failed",
+          error: "agent_interrupted",
+          now: t1,
+        });
+
+        const parkWait = {
+          kind: "pending",
+          reason: "step_retry_backoff",
+          wakeAt,
+        } as const;
+        const parked = await first.store.beginStepAttempt({
+          runId: first.runId,
+          stepId: "step_a",
+          incrementLoop: false,
+          limits,
+          park: parkWait,
+          now: t1,
+        });
+        assert.equal(parked.status, "waiting");
+        assert.equal(parked.attempt, 1);
+        assert.deepEqual(parked.wait, parkWait);
+
+        // Persisted step row has startedAt = null and unique DB attempt = 2.
+        const stepRows = await fx.database.listWorkflowStepRunsForTriggerRun(first.runId);
+        assert.deepEqual(
+          stepRows.map((row) => ({
+            attempt: row.attempt,
+            status: row.status,
+            startedAt: row.startedAt,
+          })),
+          [
+            { attempt: 1, status: "failed", startedAt: t0 },
+            { attempt: 2, status: "waiting", startedAt: null },
+          ],
+        );
+
+        // Run is waiting with loopCounts untouched and the wait recorded as pending.
+        const snapshot = await first.store.loadRun(first.runId);
+        assert.equal(snapshot?.status, "waiting");
+        assert.deepEqual(snapshot.loopCounts, { step_a: 1 });
+        assert.deepEqual(
+          snapshot.attempts.map((a) => ({ attempt: a.attempt, status: a.status })),
+          [
+            { attempt: 1, status: "failed" },
+            { attempt: 1, status: "waiting" },
+          ],
+        );
+        assert.deepEqual(await first.store.listSuspendedWaits("pending"), [
+          { runId: first.runId, attemptId: parked.id, stepId: "step_a", wait: parkWait },
+        ]);
+        // Retry backoff is not a concurrency/pace waiter until admitted.
+        assert.equal(
+          await first.store.findNextStepLimitWait?.("wf-limits", "step_a", [
+            "step_concurrency_limit",
+            "step_pace_limit",
+          ]),
+          undefined,
+        );
+
+        // A second run can take the concurrency slot while the retry is parked.
+        // (Use concurrency-only since attempt 1 already consumed the 1/hour pace start.)
+        const second = await acceptLimitedRun(fx, "retry-park-second", t1);
+        const secondAttempt = await second.begin({ concurrency: 1 }, t1);
+        assert.equal(secondAttempt.status, "running");
+
+        // Parking a new attempt on a run that is already running/waiting with no pace conflict
+        // does not consume a pace start either.
+        const t2 = new Date(t0.getTime() + 2 * HOUR_MS);
+        const third = await acceptLimitedRun(fx, "retry-pace-first", t2);
+        const parkedOnly = await third.store.beginStepAttempt({
+          runId: third.runId,
+          stepId: "step_a",
+          incrementLoop: false,
+          park: {
+            kind: "pending",
+            reason: "step_retry_backoff",
+            wakeAt: new Date(t2.getTime() + 60_000),
+          },
+          now: t2,
+        });
+        assert.equal(parkedOnly.status, "waiting");
+        const fourth = await acceptLimitedRun(fx, "retry-pace-second", t2);
+        const admitted = await fourth.begin({ pace: { max: 1, windowMs: HOUR_MS } }, t2);
+        assert.equal(admitted.status, "running");
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("refuses a parked retry attempt on paused or terminal runs without reviving them", async () => {
+      const fx = await createFixture();
+      try {
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const wakeAt = new Date(t0.getTime() + 30_000);
+        const park = { kind: "pending", reason: "step_retry_backoff", wakeAt } as const;
+
+        for (const terminalStatus of ["paused", "done", "failed", "cancelled"] as const) {
+          const run = await acceptLimitedRun(fx, `retry-refuse-${terminalStatus}`, t0);
+          await run.store.transitionRun({
+            runId: run.runId,
+            status: terminalStatus,
+            ...(terminalStatus === "paused" ? { pausedFromStatus: "running" as const } : {}),
+            ...(terminalStatus === "failed" ? { terminalReason: "boom" } : {}),
+            now: t0,
+          });
+          const refused = await run.store.beginStepAttempt({
+            runId: run.runId,
+            stepId: "step_a",
+            incrementLoop: false,
+            park,
+            now: t0,
+          });
+          assert.equal(refused.status, "cancelled");
+          const after = await run.store.loadRun(run.runId);
+          assert.equal(after?.status, terminalStatus);
+          assert.deepEqual(after.loopCounts, {});
+          assert.deepEqual(
+            await run.store.listSuspendedWaits("pending", { includePaused: true }),
+            [],
+          );
+        }
+      } finally {
+        await fx.close();
+      }
+    });
   });
 }
 
