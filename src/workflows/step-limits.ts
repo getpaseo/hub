@@ -39,23 +39,36 @@ export type Admission =
       readonly wake?: { readonly reasons: readonly StepLimitWaitReason[]; readonly at: Date };
     };
 
+export interface AdmissionRunState {
+  readonly status: WorkflowRunStatus;
+  readonly terminalReason: string | undefined;
+  readonly failureReason: string | null;
+}
+
 /** A step with no limits to check starts without reading usage. */
 export const UNLIMITED_ADMISSION: Admission = { kind: "start" };
 
+/**
+ * Returns a refusal decision when a run cannot start or park a new attempt, or `undefined` when
+ * the run is still live (`running` or `waiting`).
+ */
+export function refusalForAdmission(
+  run: AdmissionRunState,
+  now: Date,
+): Extract<Admission, { readonly kind: "refuse" }> | undefined {
+  if (run.status === "running" || run.status === "waiting") return undefined;
+  return { kind: "refuse", reason: run.terminalReason ?? run.failureReason ?? run.status, at: now };
+}
+
 export function decideAdmission(request: {
-  readonly run: {
-    readonly status: WorkflowRunStatus;
-    readonly terminalReason: string | undefined;
-    readonly failureReason: string | null;
-  };
+  readonly run: AdmissionRunState;
   readonly limits: StepLimitsIR;
   readonly usage: StepUsage;
   readonly now: Date;
 }): Admission {
   const { run, limits, usage, now: at } = request;
-  if (run.status !== "running" && run.status !== "waiting") {
-    return { kind: "refuse", reason: run.terminalReason ?? run.failureReason ?? run.status, at };
-  }
+  const refusal = refusalForAdmission(run, at);
+  if (refusal !== undefined) return refusal;
   const wait = stepLimitWait(limits, usage, at);
   if (wait !== undefined) return { kind: "park", wait, at };
   // Places freed together all wake one waiter, so a start that leaves room wakes the next.

@@ -1075,6 +1075,55 @@ function registerWorkflowStoreContractSuite(
         await fx.close();
       }
     });
+
+    it("removes the visit override when reverting an unstarted retry attempt while preserving remaining attempts", async () => {
+      const fx = await createFixture();
+      try {
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const t1 = new Date(t0.getTime() + 1_000);
+        const run = await acceptLimitedRun(fx, "retry-revert", t0);
+
+        const attempt1 = await run.begin({ concurrency: 1 }, t0);
+        await run.store.completeStepAttempt({
+          runId: run.runId,
+          attemptId: attempt1.id,
+          status: "failed",
+          error: "agent_interrupted",
+          now: t1,
+        });
+
+        const parked = await run.store.beginStepAttempt({
+          runId: run.runId,
+          stepId: "step_a",
+          incrementLoop: false,
+          park: {
+            kind: "pending",
+            reason: "step_retry_backoff",
+            wakeAt: new Date(t1.getTime() + 30_000),
+          },
+          now: t1,
+        });
+        assert.equal(parked.attempt, 1);
+
+        const resumed = await run.store.resumeStepAttempt(parked.id, { now: t1 });
+        assert.equal(resumed?.status, "running");
+        assert.equal(resumed.attempt, 1);
+
+        await run.store.revertUnstartedAttempt(run.runId, parked.id);
+
+        const reloaded = await run.store.loadRun(run.runId);
+        assert.deepEqual(
+          reloaded?.attempts.map((a) => ({ id: a.id, attempt: a.attempt, status: a.status })),
+          [{ id: attempt1.id, attempt: 1, status: "failed" }],
+        );
+        const persisted = await fx.database.findTriggerRunById(run.runId);
+        assert.ok(persisted?.outcome === "accepted");
+        const visits = (persisted.stateData as Record<string, unknown> | null)?.["attemptVisits"];
+        assert.equal(visits, undefined);
+      } finally {
+        await fx.close();
+      }
+    });
   });
 }
 

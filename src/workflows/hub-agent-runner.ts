@@ -37,6 +37,7 @@ import {
   readFailureReason,
 } from "./step-context.js";
 import { reportedOutcome } from "./step-outcome.js";
+import { attemptVisit } from "./step-visits.js";
 
 const DEFAULT_STEP_MAX_RUNTIME_MS = 60 * 60_000;
 const DEFAULT_STEP_IDLE_TIMEOUT_MS = 10 * 60_000;
@@ -463,7 +464,7 @@ export class HubAgentRunner implements AgentRunnerContract {
     const worktreeResult = resolveWorktree(request.target?.worktree, envMatch, {
       executionId,
       run,
-      stepMap: buildStepContextMap(steps),
+      stepMap: buildStepContextMap(steps, run.stateData),
       workflowValues,
     });
     if ("error" in worktreeResult) {
@@ -692,6 +693,7 @@ interface IRRenderContext {
 
 function buildStepContextMap(
   steps: readonly WorkflowStepRunRecord[],
+  stateData: unknown,
 ): Readonly<Record<string, StepExpressionState>> {
   const ordered = [...steps].sort(
     (left, right) => left.ordinal - right.ordinal || left.attempt - right.attempt,
@@ -699,7 +701,7 @@ function buildStepContextMap(
   const map: Record<string, StepExpressionState> = {};
   for (const step of ordered) {
     const prev = map[step.stepId];
-    const attempts = Math.max(prev?.attempts ?? 0, step.attempt);
+    const attempts = Math.max(prev?.attempts ?? 0, attemptVisit(stateData, step.id, step.attempt));
     if (step.status === "succeeded") {
       map[step.stepId] = {
         outcome: step.outcome ?? null,

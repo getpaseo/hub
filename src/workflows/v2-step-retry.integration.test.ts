@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { describe, it } from "vitest";
 import { createDaemonModule } from "../daemons/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
+import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
 import { decodeEntitlementDenialFailureReason } from "../entitlements/denial.js";
 import { authorityWithoutCredentials, fakeDaemonConnection } from "../test-utils/fake-daemon.js";
@@ -564,6 +565,129 @@ describe("v2 workflow step retry", () => {
       assert.deepEqual(hub.launched, ["PR 1", "PR 1"]);
     } finally {
       await hub.close();
+    }
+  });
+
+  it("evaluates steps.<id>.attempts identically in downstream prompt and worktree expressions after a retry", async () => {
+    const fx = await createWorkflowV2Fixture();
+    const yaml = `version: 2
+name: retryable
+on:
+  manual.run: {}
+initial: build
+states:
+  build:
+    kind: agent
+    retry:
+      max: 1
+      backoff: 0s
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "build"
+    on:
+      ok:
+        next: deploy
+  deploy:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+      worktree:
+        mode: checkout-branch
+        branch: "release-\${{ steps.build.attempts }}"
+    agent:
+      provider: codex
+    prompt: "release-\${{ steps.build.attempts }}"
+    on:
+      ok:
+        terminal: done
+`;
+    const saved = await fx.triggerStore.save({ yaml, userId: fx.userId });
+    const launchedIntents: LaunchMachineIntent[] = [];
+    const connection = fakeDaemonConnection();
+    const executionAuthority = authorityWithoutCredentials();
+    const daemonModule = createDaemonModule({
+      database: fx.database,
+      connectionForDaemon: (daemonId) => (daemonId === fx.daemonId ? connection : undefined),
+      executionAuthority,
+      publicBaseUrl: "https://hub.test",
+      completionTokenSecret: "test-completion-secret",
+      providers: [],
+      test: { deadlineClock: { now: () => START.getTime(), schedule: () => () => {} } },
+    });
+    const { handler, v2Engine } = createDispatcherWithEngine({
+      database: fx.database,
+      entitlements: fx.entitlements,
+      executionAuthority,
+      dispatchableDaemonIds: () => [fx.daemonId],
+      now: () => START,
+      dispatchLaunchMachineIntent: (intent, secrets) => {
+        launchedIntents.push(intent);
+        return daemonModule.lifecycle.handoffLaunchMachineIntent(intent, secrets);
+      },
+      onCancelExecution: async (execution) => {
+        await daemonModule.lifecycle.recoverWorkflowDeadlineExecutions([execution.id]);
+      },
+    });
+    try {
+      const accepted = await fx.database.persistManualEvent({
+        organizationId: fx.organizationId,
+        projectId: saved.trigger.runtimeProjectId,
+        deliveryId: `retry-expr-${randomUUID()}`,
+        source: "manual.run",
+        payload: { trigger: "retryable" },
+        receivedAt: START,
+      });
+      assert.equal(accepted.status, "accepted");
+      await handler(accepted.event);
+      await v2Engine.processAvailable();
+      const [run] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+        accepted.event.providerEventReceiptId,
+      );
+
+      // Fail build attempt 1 -> retries immediately (DB row attempt = 2, logical visit = 1).
+      const failBuild = (await fx.database.listWorkflowStepRunsForTriggerRun(run!.id)).find(
+        (s) => s.status === "running",
+      )!;
+      await fx.database.completeWorkflowAgentExecution({
+        executionId: failBuild.agentExecutionId!,
+        executionStatus: "failed",
+        stepStatus: "failed",
+        result: { status: "failed", reason: "agent_interrupted" },
+        failureReason: "agent_interrupted",
+        stepOutput: {},
+        observedAt: START,
+      });
+      await v2Engine.processAvailable();
+
+      // Succeed build on retry -> triggers downstream deploy step.
+      const retryBuild = (await fx.database.listWorkflowStepRunsForTriggerRun(run!.id)).find(
+        (s) => s.status === "running",
+      )!;
+      assert.equal(retryBuild.attempt, 2);
+      await fx.database.completeWorkflowAgentExecution({
+        executionId: retryBuild.agentExecutionId!,
+        executionStatus: "succeeded",
+        stepStatus: "succeeded",
+        result: { output: {} },
+        stepOutput: {},
+        observedAt: START,
+      });
+      await v2Engine.processAvailable();
+
+      const deployIntent = launchedIntents.find((intent) => intent.prompt.startsWith("release-"));
+      assert.ok(deployIntent, "expected downstream deploy launch intent");
+      assert.equal(deployIntent.prompt, "release-1");
+      assert.deepEqual(deployIntent.environment.worktree, {
+        mode: "checkout-branch",
+        branch: "release-1",
+      });
+    } finally {
+      await daemonModule.lifecycle.stop();
+      await fx.close();
     }
   });
 });
