@@ -402,6 +402,45 @@ describe("v2 workflow step auth.github", () => {
     }
   });
 
+  it("wakes and launches a mid-launch daemon_unavailable wait immediately on reconnect", async () => {
+    const fx = await createFixture();
+    const world = createWorld();
+    try {
+      const hub = await startHub(fx, world);
+      world.world.beforeTokenMinted = () => {
+        world.world.daemonOnline = false;
+      };
+      const runId = await hub.run(3);
+
+      assert.equal(world.world.mintedTokens.length, 1);
+      assert.deepEqual(world.world.revokedTokens, world.world.mintedTokens);
+      assert.equal(await count(fx, "select count(*) from agent_executions"), 0);
+      assert.deepEqual(await pendingWaits(fx), [
+        {
+          kind: "pending",
+          reason: "daemon_unavailable",
+          wakeAt: new Date(world.world.now.getTime() + 30_000),
+        },
+      ]);
+      assert.equal(await runStatus(fx, runId), "waiting");
+
+      // Reconnecting wakes the parked wait immediately without advancing past the 30s backstop.
+      world.world.beforeTokenMinted = () => {};
+      world.world.daemonOnline = true;
+      await hub.v2Engine.daemonConnected();
+      await hub.v2Engine.processAvailable();
+      await hub.stop();
+
+      assert.equal(world.world.mintedTokens.length, 2);
+      assert.equal(world.world.createdAgents[0]?.env["GH_TOKEN"], world.world.mintedTokens[1]);
+      assert.deepEqual(world.world.revokedTokens, [world.world.mintedTokens[0]]);
+      assert.equal(await count(fx, "select count(*) from workflow_waits"), 0);
+      assert.equal(await runStatus(fx, runId), "running");
+    } finally {
+      await fx.close();
+    }
+  });
+
   for (const status of ["succeeded", "failed"] as const) {
     it(`revokes after a restart when the step ${status}`, async () => {
       const fx = await createFixture();
