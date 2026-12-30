@@ -11,6 +11,7 @@ import { createPublicApi } from "../public-api/index.js";
 import type { PublicOperations } from "../public-operations/index.js";
 import { FailureLogStream } from "../test-utils/failure-logs.js";
 import { createSlackWebhookSource } from "../triggers/slack/webhook.js";
+import { INTERNAL_CLIENT_ADDRESS_HEADER } from "./client-address.js";
 import { readBoundedRequestBody } from "./request-body.js";
 import { createFetchServer, type FetchRequestOptions } from "./node-server.js";
 import { registerResponseFinishCleanup } from "./response-lifecycle.js";
@@ -188,6 +189,14 @@ describe("trusted request origin metadata", () => {
       await observedOrigin({ trustedClientIpHeader: "fly-client-ip" }, headers),
       "https://hub.example.test",
     );
+    const disabledOrigin = await observedRequest(
+      { trustProxy: false, trustedClientIpHeader: "fly-client-ip" },
+      { ...headers, "fly-client-ip": "198.51.100.20" },
+      "/",
+      (request) =>
+        `${request.headers.get(TRUSTED_REQUEST_ORIGIN_HEADER)} ${request.headers.get(INTERNAL_CLIENT_ADDRESS_HEADER)}`,
+    );
+    assert.equal(disabledOrigin, "http://hub.example.test 198.51.100.20");
 
     await withOriginServer(csrfStatus, { trustProxy: true }, async (send) => {
       assert.equal(
@@ -237,7 +246,7 @@ describe("trusted request origin metadata", () => {
     );
   });
 
-  it("pins request.url origin against protocol-relative and backslash targets and rejects non-origin-form targets with 400", async () => {
+  it("pins request.url origin against protocol-relative, backslash, mismatched, and credentialed targets while allowing matching absolute-form targets", async () => {
     const stream = new FailureLogStream();
     const observed: string[] = [];
     await withOriginServer(
@@ -267,14 +276,25 @@ describe("trusted request origin metadata", () => {
           "https://hub.paseo.sh//evil.example/_serverFn/accountState",
         ]);
 
-        const recordsBeforeAbsolute = stream.records().length;
+        const matchingAbsolute = await send("https://hub.paseo.sh/_serverFn/accountState", {
+          host: "hub.paseo.sh",
+          origin: "https://hub.paseo.sh",
+        });
+        assert.equal(matchingAbsolute.status, 200);
+
+        const recordsBeforeInvalid = stream.records().length;
         const absolute = await send("https://evil.example/_serverFn/accountState", {
           host: "hub.paseo.sh",
           origin: "https://evil.example",
         });
         assert.equal(absolute.status, 400);
-        assert.equal(observed.length, 2);
-        assert.equal(stream.records().length, recordsBeforeAbsolute);
+        const credentialed = await send("https://user:pass@hub.paseo.sh/_serverFn/accountState", {
+          host: "hub.paseo.sh",
+          origin: "https://hub.paseo.sh",
+        });
+        assert.equal(credentialed.status, 400);
+        assert.equal(observed.length, 3);
+        assert.equal(stream.records().length, recordsBeforeInvalid);
       },
     );
   });

@@ -80,7 +80,7 @@ async function forwardRequest(
       outgoing.end("Bad Request");
       return;
     }
-    const request = toRequest(incoming, clientAddress, origin, url, () => {
+    const request = toRequest(incoming, clientAddress, url, () => {
       // Let the client read the response before closing a connection with an unread body.
       outgoing.shouldKeepAlive = false;
     });
@@ -222,14 +222,13 @@ function safeRequestPath(value: string | undefined): string {
 function toRequest(
   incoming: IncomingMessage,
   clientAddress: string,
-  origin: string,
   url: URL,
   onBodyCancelled: () => void,
 ): Request {
   const method = incoming.method ?? "GET";
   const headers = requestHeaders(incoming);
   headers.set(INTERNAL_CLIENT_ADDRESS_HEADER, clientAddress);
-  headers.set(TRUSTED_REQUEST_ORIGIN_HEADER, origin);
+  headers.set(TRUSTED_REQUEST_ORIGIN_HEADER, url.origin);
   const base = { method, headers } satisfies RequestInit;
   if (method === "GET" || method === "HEAD") {
     return new Request(url, base);
@@ -243,15 +242,16 @@ function toRequest(
 }
 
 /**
- * Accepts only origin-form targets and pins the parsed URL's origin so protocol-relative
- * (`//evil.example/...`), backslash (`/\evil.example/...`), or absolute-form targets cannot
- * replace the request authority.
+ * Pins the parsed URL's origin so protocol-relative (`//evil.example/...`), backslash
+ * (`/\evil.example/...`), credentialed, or foreign absolute-form targets cannot replace the
+ * request authority. Matching credential-free HTTP(S) absolute-form proxy targets still pass.
  */
 function requestUrl(origin: string, rawTarget: string | undefined): URL | undefined {
   const target = rawTarget ?? "/";
-  if (!target.startsWith("/")) return undefined;
   try {
-    const url = new URL(`${origin}${target}`);
+    const url = target.startsWith("/") ? new URL(`${origin}${target}`) : new URL(target);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    if (url.username !== "" || url.password !== "") return undefined;
     return url.origin === origin ? url : undefined;
   } catch {
     return undefined;
@@ -321,7 +321,8 @@ function requestOrigin(incoming: IncomingMessage, options: FetchRequestOptions):
   if (options.canonicalRequestOrigin !== undefined) return options.canonicalRequestOrigin;
   const directProtocol = Reflect.get(incoming.socket, "encrypted") === true ? "https" : "http";
   const directHost = incoming.headers.host;
-  if (options.trustProxy !== true && options.trustedClientIpHeader === undefined) {
+  const trustsProxy = options.trustProxy ?? options.trustedClientIpHeader !== undefined;
+  if (!trustsProxy) {
     return validatedOrigin(directProtocol, directHost);
   }
   const forwardedProtocol = firstForwardedValue(

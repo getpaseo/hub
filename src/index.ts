@@ -273,7 +273,7 @@ export function readRuntimeConfig(environment: Record<string, string | undefined
   return {
     bind: environment["PASEO_HUB_BIND"] ?? "0.0.0.0",
     ...(trustedClientIpHeader === undefined ? {} : { trustedClientIpHeader }),
-    trustProxy,
+    ...(trustProxy === undefined ? {} : { trustProxy }),
     ...(originSecret === undefined ? {} : { originSecret }),
     authPolicy: readInstanceAuthPolicy(environment),
     enableTestWorkflowIntegration: environment["HUB_ENABLE_TEST_INTEGRATION"] === "1",
@@ -284,10 +284,11 @@ function loadRuntimeConfig(): RuntimeConfig {
   return readRuntimeConfig(process.env);
 }
 
-function parseTrustProxy(value: string | undefined): boolean {
+function parseTrustProxy(value: string | undefined): boolean | undefined {
   const normalized = nonEmptyEnvironment(value)?.trim().toLowerCase();
-  if (normalized === undefined || normalized === "false") return false;
+  if (normalized === undefined) return undefined;
   if (normalized === "true") return true;
+  if (normalized === "false") return false;
   throw new Error("PASEO_HUB_TRUST_PROXY must be 'true' or 'false'");
 }
 
@@ -342,7 +343,7 @@ async function main(): Promise<void> {
     ...(config.trustedClientIpHeader === undefined
       ? {}
       : { trustedClientIpHeader: config.trustedClientIpHeader }),
-    ...(config.trustProxy === true ? { trustProxy: true } : {}),
+    ...(config.trustProxy === undefined ? {} : { trustProxy: config.trustProxy }),
     ...(config.originSecret === undefined ? {} : { originSecret: config.originSecret }),
     ...(canonicalRequestOrigin === undefined ? {} : { canonicalRequestOrigin }),
   });

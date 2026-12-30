@@ -69,8 +69,8 @@ describe("production server failure ownership", () => {
 
 describe("runtime proxy configuration", () => {
   it("parses PASEO_HUB_TRUST_PROXY and rejects invalid values", () => {
-    assert.equal(readRuntimeConfig({}).trustProxy, false);
-    assert.equal(readRuntimeConfig({ PASEO_HUB_TRUST_PROXY: "" }).trustProxy, false);
+    assert.equal(readRuntimeConfig({}).trustProxy, undefined);
+    assert.equal(readRuntimeConfig({ PASEO_HUB_TRUST_PROXY: "" }).trustProxy, undefined);
     assert.equal(readRuntimeConfig({ PASEO_HUB_TRUST_PROXY: "false" }).trustProxy, false);
     assert.equal(readRuntimeConfig({ PASEO_HUB_TRUST_PROXY: "true" }).trustProxy, true);
     assert.throws(
