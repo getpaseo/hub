@@ -144,6 +144,10 @@ describe("server function request guard", () => {
       await refuseMalformedServerFunctionRequest(post("/_%2573erverFn/abc123", { body })),
       undefined,
     );
+    assert.equal(
+      await refuseMalformedServerFunctionRequest(post("//_serverFn/abc123", { body })),
+      undefined,
+    );
   });
 
   it("refuses payloads the framework cannot decode", async () => {

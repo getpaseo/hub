@@ -3,7 +3,11 @@ import { Duplex } from "node:stream";
 import { describe, it } from "vitest";
 import { createLogger } from "./logger.js";
 import { assertOneFailure, FailureLogStream } from "./test-utils/failure-logs.js";
-import { handleDaemonUpgradeRequest, shutdownProductionServer } from "./index.js";
+import {
+  handleDaemonUpgradeRequest,
+  readRuntimeConfig,
+  shutdownProductionServer,
+} from "./index.js";
 
 class UpgradeSocket extends Duplex {
   destroyedByOwner = false;
@@ -60,5 +64,18 @@ describe("production server failure ownership", () => {
       component: "server",
       canary,
     });
+  });
+});
+
+describe("runtime proxy configuration", () => {
+  it("parses PASEO_HUB_TRUST_PROXY and rejects invalid values", () => {
+    assert.equal(readRuntimeConfig({}).trustProxy, false);
+    assert.equal(readRuntimeConfig({ PASEO_HUB_TRUST_PROXY: "" }).trustProxy, false);
+    assert.equal(readRuntimeConfig({ PASEO_HUB_TRUST_PROXY: "false" }).trustProxy, false);
+    assert.equal(readRuntimeConfig({ PASEO_HUB_TRUST_PROXY: "true" }).trustProxy, true);
+    assert.throws(
+      () => readRuntimeConfig({ PASEO_HUB_TRUST_PROXY: "yes" }),
+      /PASEO_HUB_TRUST_PROXY/u,
+    );
   });
 });

@@ -265,17 +265,30 @@ async function initializeDatabaseRuntime(
   }
 }
 
-function loadRuntimeConfig(): RuntimeConfig {
-  const trustedClientIpHeader = process.env["PASEO_HUB_TRUSTED_CLIENT_IP_HEADER"];
+export function readRuntimeConfig(environment: Record<string, string | undefined>): RuntimeConfig {
+  const trustedClientIpHeader = environment["PASEO_HUB_TRUSTED_CLIENT_IP_HEADER"];
   if (trustedClientIpHeader !== undefined) validateHeaderName(trustedClientIpHeader);
-  const originSecret = nonEmptyEnvironment(process.env["PASEO_HUB_ORIGIN_SECRET"]);
+  const trustProxy = parseTrustProxy(environment["PASEO_HUB_TRUST_PROXY"]);
+  const originSecret = nonEmptyEnvironment(environment["PASEO_HUB_ORIGIN_SECRET"]);
   return {
-    bind: process.env["PASEO_HUB_BIND"] ?? "0.0.0.0",
+    bind: environment["PASEO_HUB_BIND"] ?? "0.0.0.0",
     ...(trustedClientIpHeader === undefined ? {} : { trustedClientIpHeader }),
+    trustProxy,
     ...(originSecret === undefined ? {} : { originSecret }),
-    authPolicy: readInstanceAuthPolicy(process.env),
-    enableTestWorkflowIntegration: process.env["HUB_ENABLE_TEST_INTEGRATION"] === "1",
+    authPolicy: readInstanceAuthPolicy(environment),
+    enableTestWorkflowIntegration: environment["HUB_ENABLE_TEST_INTEGRATION"] === "1",
   };
+}
+
+function loadRuntimeConfig(): RuntimeConfig {
+  return readRuntimeConfig(process.env);
+}
+
+function parseTrustProxy(value: string | undefined): boolean {
+  const normalized = nonEmptyEnvironment(value)?.trim().toLowerCase();
+  if (normalized === undefined || normalized === "false") return false;
+  if (normalized === "true") return true;
+  throw new Error("PASEO_HUB_TRUST_PROXY must be 'true' or 'false'");
 }
 
 interface HubIdentity {
@@ -329,6 +342,7 @@ async function main(): Promise<void> {
     ...(config.trustedClientIpHeader === undefined
       ? {}
       : { trustedClientIpHeader: config.trustedClientIpHeader }),
+    ...(config.trustProxy === true ? { trustProxy: true } : {}),
     ...(config.originSecret === undefined ? {} : { originSecret: config.originSecret }),
     ...(canonicalRequestOrigin === undefined ? {} : { canonicalRequestOrigin }),
   });

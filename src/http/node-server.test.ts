@@ -9,9 +9,10 @@ import { CliAuthorizations } from "../cli-authorizations/index.js";
 import { createLogger } from "../logger.js";
 import { createPublicApi } from "../public-api/index.js";
 import type { PublicOperations } from "../public-operations/index.js";
+import { FailureLogStream } from "../test-utils/failure-logs.js";
 import { createSlackWebhookSource } from "../triggers/slack/webhook.js";
 import { readBoundedRequestBody } from "./request-body.js";
-import { createFetchServer } from "./node-server.js";
+import { createFetchServer, type FetchRequestOptions } from "./node-server.js";
 import { registerResponseFinishCleanup } from "./response-lifecycle.js";
 import { TRUSTED_REQUEST_ORIGIN_HEADER } from "./request-origin.js";
 
@@ -173,6 +174,109 @@ describe("trusted request origin metadata", () => {
       (request) => request.url,
     );
     assert.equal(observed, "https://hub.example.test/_serverFn/accountState");
+  });
+
+  it("resolves forwarded protocol with Host when X-Forwarded-Host is omitted only when proxy trust is enabled", async () => {
+    const headers = {
+      host: "hub.example.test",
+      "x-forwarded-proto": "https",
+    };
+
+    assert.equal(await observedOrigin({}, headers), "http://hub.example.test");
+    assert.equal(await observedOrigin({ trustProxy: true }, headers), "https://hub.example.test");
+    assert.equal(
+      await observedOrigin({ trustedClientIpHeader: "fly-client-ip" }, headers),
+      "https://hub.example.test",
+    );
+
+    await withOriginServer(csrfStatus, { trustProxy: true }, async (send) => {
+      assert.equal(
+        (await send("/_serverFn/accountState", { ...headers, origin: "https://hub.example.test" }))
+          .status,
+        200,
+      );
+      assert.equal(
+        (await send("/_serverFn/accountState", { ...headers, origin: "http://hub.example.test" }))
+          .status,
+        403,
+      );
+    });
+
+    await withOriginServer(csrfStatus, {}, async (send) => {
+      assert.equal(
+        (await send("/_serverFn/accountState", { ...headers, origin: "https://hub.example.test" }))
+          .status,
+        403,
+      );
+      assert.equal(
+        (await send("/_serverFn/accountState", { ...headers, origin: "http://hub.example.test" }))
+          .status,
+        200,
+      );
+    });
+  });
+
+  it("enforces Sec-Fetch-Site alongside Origin and Referer fallback", async () => {
+    await withOriginServer(
+      csrfStatus,
+      { canonicalRequestOrigin: "https://hub.paseo.sh" },
+      async (send) => {
+        const request = async (headers: Record<string, string>) =>
+          (await send("/_serverFn/accountState", { host: "hub.paseo.sh", ...headers })).status;
+
+        assert.equal(await request({ "sec-fetch-site": "same-origin" }), 200);
+        assert.equal(
+          await request({
+            "sec-fetch-site": "cross-site",
+            origin: "https://hub.paseo.sh",
+          }),
+          403,
+        );
+        assert.equal(await request({ origin: "https://hub.paseo.sh" }), 200);
+      },
+    );
+  });
+
+  it("pins request.url origin against protocol-relative and backslash targets and rejects non-origin-form targets with 400", async () => {
+    const stream = new FailureLogStream();
+    const observed: string[] = [];
+    await withOriginServer(
+      async (request) => {
+        observed.push(request.url);
+        return csrfStatus(request);
+      },
+      {
+        canonicalRequestOrigin: "https://hub.paseo.sh",
+        logger: createLogger(stream),
+      },
+      async (send) => {
+        const protocolRelative = await send("//evil.example/_serverFn/accountState", {
+          host: "hub.paseo.sh",
+          origin: "https://evil.example",
+        });
+        assert.equal(protocolRelative.status, 403);
+
+        const backslash = await send("/\\evil.example/_serverFn/accountState", {
+          host: "hub.paseo.sh",
+          origin: "https://evil.example",
+        });
+        assert.equal(backslash.status, 403);
+
+        assert.deepEqual(observed, [
+          "https://hub.paseo.sh//evil.example/_serverFn/accountState",
+          "https://hub.paseo.sh//evil.example/_serverFn/accountState",
+        ]);
+
+        const recordsBeforeAbsolute = stream.records().length;
+        const absolute = await send("https://evil.example/_serverFn/accountState", {
+          host: "hub.paseo.sh",
+          origin: "https://evil.example",
+        });
+        assert.equal(absolute.status, 400);
+        assert.equal(observed.length, 2);
+        assert.equal(stream.records().length, recordsBeforeAbsolute);
+      },
+    );
   });
 });
 
@@ -497,7 +601,7 @@ function closeServer(server: ReturnType<typeof createFetchServer>): Promise<void
 }
 
 function observedOrigin(
-  options: { trustedClientIpHeader?: string; canonicalRequestOrigin?: string },
+  options: FetchRequestOptions,
   headers: Record<string, string>,
 ): Promise<string> {
   return observedRequest(options, headers, "/", (request) =>
@@ -506,7 +610,7 @@ function observedOrigin(
 }
 
 async function observedRequest(
-  options: { trustedClientIpHeader?: string; canonicalRequestOrigin?: string },
+  options: FetchRequestOptions,
   headers: Record<string, string>,
   path: string,
   select: (request: Request) => string | null,
@@ -520,7 +624,7 @@ async function observedRequest(
 
 async function withOriginServer<T>(
   handler: (request: Request) => Response | Promise<Response>,
-  options: { trustedClientIpHeader?: string; canonicalRequestOrigin?: string },
+  options: FetchRequestOptions,
   run: (
     send: (
       path: string,

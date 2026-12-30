@@ -133,7 +133,11 @@ value in an `x-paseo-origin-secret` request header. Hub then answers `403` to an
 WebSocket upgrade without it, except `/health`, and logs refusals as rate-limited `http.origin_gate`
 warnings. Leave it unset to accept every request. Set
 `PASEO_HUB_TRUSTED_CLIENT_IP_HEADER` (for example `cf-connecting-ip`) to the header your proxy uses for the
-client address, together with the origin secret so that header always comes from the proxy.
+client address, together with the origin secret so that header always comes from the proxy. When
+`PASEO_HUB_APP_URL` is unset behind a reverse proxy that terminates TLS, set
+`PASEO_HUB_TRUST_PROXY=true` so Hub reads `X-Forwarded-Proto` and `X-Forwarded-Host` (falling back to
+the direct protocol and `Host` when either is omitted). Only enable it when your proxy overwrites or
+strips client-supplied forwarded headers; prefer setting `PASEO_HUB_APP_URL` for a fixed public URL.
 
 See the [self-hosting guide](https://paseo.sh/docs/hub/self-hosting) for production deployment details.
 For Linear setup and workflows, see the public [Linear app](https://paseo.sh/docs/hub/self-hosting/linear-app) and [Linear triggers](https://paseo.sh/docs/hub/triggers/linear) guides.
