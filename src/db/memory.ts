@@ -12,6 +12,7 @@ import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "../workflo
 import { MemoryWorkflowStore } from "../workflows/memory-store.js";
 import { nudgeMemoryWorkflowRun, wakeMemoryWorkflowRun } from "./workflow-wakeups.js";
 import { isTerminalWorkflowStepStatus } from "../workflows/step-context.js";
+import { dedupeOrganizationTriggerRoutes, dedupeProjectTriggerRoutes } from "./trigger-routes.js";
 import type {
   AgentExecutionRecord,
   AgentExecutionOutputAttempt,
@@ -3224,14 +3225,8 @@ class MemoryDatabase implements Database {
     };
     this.organizationTriggerRevisions.set(revision.id, revision);
     this.organizationTriggers.set(trigger.id, trigger);
-    this.organizationTriggerRoutes.set(
-      trigger.id,
-      dedupeByKey(
-        input.routes,
-        (route) =>
-          `${route.provider}:${route.connectionId}:${route.resourceId ?? ""}:${route.configuredEventName}`,
-      ),
-    );
+    const organizationRoutes = dedupeOrganizationTriggerRoutes(input.routes);
+    this.organizationTriggerRoutes.set(trigger.id, organizationRoutes);
     const runtimeRevision = await this.insertProjectConfigurationRevision({
       projectId: runtimeProjectId,
       sourceKind: input.sourceKind,
@@ -3249,8 +3244,8 @@ class MemoryDatabase implements Database {
     await this.activateProjectConfigurationRevision(
       runtimeProjectId,
       runtimeRevision.id,
-      dedupeByKey(
-        input.routes.map((route) => ({
+      dedupeProjectTriggerRoutes(
+        organizationRoutes.map((route) => ({
           provider: route.provider,
           connectionId: route.connectionId,
           resourceId: route.resourceId,
@@ -3259,8 +3254,6 @@ class MemoryDatabase implements Database {
             configuration?.triggers[0]?.name ??
             input.name,
         })),
-        (route) =>
-          `${route.provider}:${route.connectionId}:${route.resourceId ?? ""}:${route.triggerName}`,
       ),
     );
     return { trigger };
@@ -4255,16 +4248,4 @@ function attachmentSourceKey(
   sourceId: string,
 ): string {
   return `${providerEventReceiptId}:${provider}:${sourceId}`;
-}
-
-function dedupeByKey<T>(items: readonly T[], keyOf: (item: T) => string): T[] {
-  const seen = new Set<string>();
-  const result: T[] = [];
-  for (const item of items) {
-    const key = keyOf(item);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(item);
-  }
-  return result;
 }

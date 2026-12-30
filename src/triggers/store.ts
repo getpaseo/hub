@@ -154,7 +154,7 @@ export class OrganizationTriggerStore {
         this.organizationId,
         {
           environments: workflow.environments,
-          events: workflow.eventBindings,
+          events: workflow.workflowIr.on,
           githubConnections: workflow.githubConnections,
         },
       );

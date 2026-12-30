@@ -1,7 +1,7 @@
+import type { TriggerIR } from "@getpaseo/workflows/ir";
 import { parseTriggerDocument } from "../triggers/configuration/index.js";
 import {
   isWorkflowV2Yaml,
-  type CompiledWorkflowV2EventBinding,
   type CompiledWorkflowV2ConnectionRequirement,
 } from "../workflows/v2-compile.js";
 import { dump, load } from "js-yaml";
@@ -640,7 +640,7 @@ export async function resolveWorkflowV2ConfigurationForOrganization(
   organizationId: string,
   input: {
     readonly environments: readonly CompiledHubConfig["environments"][number][];
-    readonly events: readonly CompiledWorkflowV2EventBinding[];
+    readonly events: readonly TriggerIR[];
     readonly githubConnections?: readonly CompiledWorkflowV2ConnectionRequirement[];
   },
 ): Promise<
@@ -706,9 +706,7 @@ export async function resolveWorkflowV2ConfigurationForOrganization(
   };
 }
 
-function buildWorkflowV2RouteFilter(
-  event: CompiledWorkflowV2EventBinding,
-): CompiledTriggerFilter | undefined {
+function buildWorkflowV2RouteFilter(event: TriggerIR): CompiledTriggerFilter | undefined {
   const filterRecord = event.filters;
   if (filterRecord === undefined && event.connection === undefined) return undefined;
   return {
@@ -726,7 +724,7 @@ async function resolveWorkflowV2EventRoute(
   database: Database,
   organizationId: string,
   usage: Awaited<ReturnType<Database["organizationConnectionUsage"]>>,
-  event: CompiledWorkflowV2EventBinding,
+  event: TriggerIR,
   index: number,
 ): Promise<{
   routes: {
@@ -737,7 +735,7 @@ async function resolveWorkflowV2EventRoute(
   }[];
   issues: { path: readonly (string | number)[]; message: string }[];
 }> {
-  const provider = providerForEvent(event.eventName);
+  const provider = providerForEvent(event.event);
   if (provider === undefined) return { routes: [], issues: [] };
 
   const filter = buildWorkflowV2RouteFilter(event);
@@ -784,7 +782,7 @@ async function resolveWorkflowV2EventRoute(
           provider,
           connectionId: resource.connectionId,
           resourceId: resource.resourceId,
-          configuredEventName: event.eventName,
+          configuredEventName: event.event,
         },
       ],
       issues: [],
@@ -795,7 +793,7 @@ async function resolveWorkflowV2EventRoute(
       provider,
       connectionId: connection.id,
       resourceId: null,
-      configuredEventName: event.eventName,
+      configuredEventName: event.event,
     })),
     issues: [],
   };

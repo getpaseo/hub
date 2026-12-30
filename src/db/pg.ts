@@ -27,6 +27,7 @@ import {
   mergeOverrides,
 } from "../entitlements/catalog.js";
 import { toDatabaseError } from "./errors.js";
+import { dedupeOrganizationTriggerRoutes, dedupeProjectTriggerRoutes } from "./trigger-routes.js";
 import { withApiKeySerialization } from "./api-key-serialization.js";
 import { ConnectionRepository } from "./connections.js";
 import { ProviderEventAcceptanceRepository } from "./trigger-acceptance.js";
@@ -3685,7 +3686,8 @@ class PgDatabase implements Database {
       await client.query(`delete from organization_trigger_routes where trigger_id = $1`, [
         trigger.id,
       ]);
-      for (const route of input.routes) {
+      const organizationRoutes = dedupeOrganizationTriggerRoutes(input.routes);
+      for (const route of organizationRoutes) {
         await client.query(
           `insert into organization_trigger_routes (
              organization_id, trigger_id, trigger_revision_id, provider,
@@ -3733,11 +3735,18 @@ class PgDatabase implements Database {
         input.format === "workflow_v2"
           ? undefined
           : parseCompiledHubConfig(input.normalizedConfiguration);
-      for (const route of input.routes) {
-        const configuredTriggerName =
-          configuration?.triggers.find(({ on }) => on === route.configuredEventName)?.name ??
-          configuration?.triggers[0]?.name ??
-          input.name;
+      const projectRoutes = dedupeProjectTriggerRoutes(
+        organizationRoutes.map((route) => ({
+          provider: route.provider,
+          connectionId: route.connectionId,
+          resourceId: route.resourceId,
+          triggerName:
+            configuration?.triggers.find(({ on }) => on === route.configuredEventName)?.name ??
+            configuration?.triggers[0]?.name ??
+            input.name,
+        })),
+      );
+      for (const route of projectRoutes) {
         await client.query(
           `insert into project_trigger_routes (
              organization_id, project_id, configuration_revision_id, provider,
@@ -3751,7 +3760,7 @@ class PgDatabase implements Database {
             route.provider,
             route.connectionId,
             route.resourceId,
-            configuredTriggerName,
+            route.triggerName,
           ],
         );
       }

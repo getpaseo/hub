@@ -5,7 +5,6 @@ import { activityQuery } from "../activity/query-contract.js";
 import { parseProjectConfiguration, ProjectConfigurationStore } from "../configuration/store.js";
 import { createDaemonModule } from "../daemons/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
-import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
 import {
   createGitHubTriggerProvider,
@@ -17,24 +16,8 @@ import { authorityWithoutCredentials, fakeDaemonConnection } from "../test-utils
 import {
   connectGitHub,
   createWorkflowV2Fixture,
-  type WorkflowV2Fixture,
+  recordLaunches,
 } from "../test-utils/workflow-v2-fixture.js";
-
-/** Answers each machine launch with the fixture's execution for that step and keeps the intents. */
-function recordLaunches(fx: WorkflowV2Fixture) {
-  const launched: LaunchMachineIntent[] = [];
-  return {
-    launched,
-    dispatchLaunchMachineIntent: async (intent: LaunchMachineIntent) => {
-      assert.ok(intent.workflowStepRunId !== undefined);
-      launched.push(intent);
-      const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-        intent.workflowStepRunId,
-      );
-      return { execution };
-    },
-  };
-}
 
 async function createPGliteFixture() {
   return { ...(await createWorkflowV2Fixture()), now: new Date("2026-10-01T12:00:00.000Z") };

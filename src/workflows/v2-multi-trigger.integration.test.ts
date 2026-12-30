@@ -4,7 +4,6 @@ import { validateWorkflowIR } from "@getpaseo/workflows/ir";
 import { describe, it } from "vitest";
 import type { AuthServer } from "../auth/server.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
-import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { HomeDashboard } from "../home/dashboard.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
 import { TriggerDashboard } from "../triggers/dashboard.js";
@@ -12,24 +11,10 @@ import { configuredTriggerEvents } from "../triggers/store.js";
 import {
   connectGitHub,
   createWorkflowV2Fixture,
+  recordLaunches,
   type WorkflowV2Fixture,
 } from "../test-utils/workflow-v2-fixture.js";
 import { migrateLegacyWorkflowIrTriggers } from "./v2-migration.js";
-
-function recordLaunches(fx: WorkflowV2Fixture) {
-  const launched: LaunchMachineIntent[] = [];
-  return {
-    launched,
-    dispatchLaunchMachineIntent: async (intent: LaunchMachineIntent) => {
-      assert.ok(intent.workflowStepRunId !== undefined);
-      launched.push(intent);
-      const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-        intent.workflowStepRunId,
-      );
-      return { execution };
-    },
-  };
-}
 
 function makeAccountAuth(organizationId: string, userId: string): AuthServer {
   return {
@@ -309,6 +294,16 @@ states:
       throw new Error("expected TriggerDocumentError");
     };
 
+    const hasPath = (error: TriggerDocumentError, expected: readonly (string | number)[]) =>
+      error.issues.some((issue) => {
+        try {
+          assert.deepEqual(issue.path, expected);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+
     // Old map-shaped version: 2 file is refused cleanly.
     const mapError = await expectError(`version: 2
 name: legacy-map
@@ -331,7 +326,8 @@ states:
     assert.ok(
       mapError.issues.some(
         (issue) =>
-          issue.path.join(".") === "on" &&
+          issue.path.length === 1 &&
+          issue.path[0] === "on" &&
           issue.message.includes('"on" must be a list of triggers, each with an "event"'),
       ),
     );
@@ -353,9 +349,9 @@ states:
       ok:
         terminal: done
 `);
-    assert.ok(emptyError.issues.some((issue) => issue.path.join(".") === "on"));
+    assert.ok(hasPath(emptyError, ["on"]));
 
-    // Invalid next step reports indexed path on.1.next.
+    // Invalid next step reports indexed path ["on", 1, "next"] with a numeric index segment.
     const badNextError = await expectError(`version: 2
 name: bad-next
 on:
@@ -380,9 +376,9 @@ states:
       ok:
         terminal: done
 `);
-    assert.ok(badNextError.issues.some((issue) => issue.path.join(".") === "on.1.next"));
+    assert.ok(hasPath(badNextError, ["on", 1, "next"]));
 
-    // Unknown repo reports indexed path on.1.filters.repo.
+    // Unknown repo reports indexed path ["on", 1, "filters", "repo"] with a numeric index segment.
     const badRepoError = await expectError(`version: 2
 name: bad-repo
 on:
@@ -407,9 +403,9 @@ states:
       ok:
         terminal: done
 `);
-    assert.ok(badRepoError.issues.some((issue) => issue.path.join(".") === "on.1.filters.repo"));
+    assert.ok(hasPath(badRepoError, ["on", 1, "filters", "repo"]));
 
-    // Duplicate unconditioned manual.run is refused at on.1.
+    // Duplicate unconditioned manual.run is refused at ["on", 1].
     const dupManualError = await expectError(`version: 2
 name: dup-manual
 on:
@@ -431,12 +427,106 @@ states:
         terminal: done
 `);
     assert.ok(
-      dupManualError.issues.some(
-        (issue) =>
-          issue.path.join(".") === "on.1" &&
-          issue.message.includes('earlier "manual.run" trigger always matches first'),
-      ),
+      dupManualError.issues.some((issue) => {
+        try {
+          assert.deepEqual(issue.path, ["on", 1]);
+          return issue.message.includes('earlier "manual.run" trigger always matches first');
+        } catch {
+          return false;
+        }
+      }),
     );
+
+    // manual.run with connection is rejected so it cannot shadow a following manual.run entry.
+    const manualConnectionError = await expectError(`version: 2
+name: manual-connection
+on:
+  - event: manual.run
+    connection: getpaseo
+    next: deploy
+  - event: manual.run
+    next: preview
+states:
+  deploy:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "Deploy"
+    on:
+      ok:
+        terminal: done
+  preview:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "Preview"
+    on:
+      ok:
+        terminal: done
+`);
+    assert.ok(hasPath(manualConnectionError, ["on", 0, "connection"]));
+  });
+
+  it("deduplicates connection-wide routes when filters.repo is omitted", async () => {
+    const fx = await createWorkflowV2Fixture();
+    await connectGitHub(fx);
+
+    const yaml = `version: 2
+name: connection-wide-dedupe
+on:
+  - event: github.issue_label_added
+    connection: getpaseo
+    filters:
+      label: a
+      from_users: [alice]
+    next: work
+  - event: github.issue_label_added
+    connection: getpaseo
+    filters:
+      label: b
+      from_users: [bob]
+    next: work
+states:
+  work:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/app
+    agent:
+      provider: codex
+    prompt: "Work"
+    on:
+      ok:
+        terminal: done
+`;
+    const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
+
+    const { rows: orgRoutes } = await fx.runtime.query<{
+      configured_event_name: string;
+      resource_id: string | null;
+    }>(
+      `select configured_event_name, resource_id from organization_trigger_routes where trigger_id = $1`,
+      [trigger.id],
+    );
+    assert.deepEqual(orgRoutes, [
+      { configured_event_name: "github.issue_label_added", resource_id: null },
+    ]);
+
+    const { rows: projectRoutes } = await fx.runtime.query<{
+      trigger_name: string;
+      resource_id: string | null;
+    }>(`select trigger_name, resource_id from project_trigger_routes where project_id = $1`, [
+      trigger.runtimeProjectId,
+    ]);
+    assert.deepEqual(projectRoutes, [
+      { trigger_name: "connection-wide-dedupe", resource_id: null },
+    ]);
   });
 
   it("routes a 5-trigger workflow with declaration-order first-match-wins, drops unmatched events/filters, and handles manual.run", async () => {

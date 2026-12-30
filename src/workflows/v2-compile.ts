@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { load } from "js-yaml";
 import { z } from "zod";
 import { WorkflowValidationError, type AgentSpecIR, type WorkflowIR } from "@getpaseo/workflows";
-import { validateWorkflowIR, type IntegrationStepIR } from "@getpaseo/workflows/ir";
+import { validateWorkflowIR, type IntegrationStepIR, type TriggerIR } from "@getpaseo/workflows/ir";
 import { compileWorkflowObject, WorkflowYamlError } from "@getpaseo/workflows/yaml";
 import type { CompiledEnvironment } from "../config/compiler.js";
 import {
@@ -53,12 +53,6 @@ export interface CompiledWorkflowV2AgentTarget {
   readonly agent: TriggerAgentConfig;
 }
 
-export interface CompiledWorkflowV2EventBinding {
-  readonly eventName: string;
-  readonly connection?: string;
-  readonly filters?: Readonly<Record<string, unknown>>;
-}
-
 /** A GitHub connection a step or its `auth` grant needs the organization to have. */
 export interface CompiledWorkflowV2ConnectionRequirement {
   readonly connection: string;
@@ -72,7 +66,6 @@ export interface CompiledWorkflowV2Document {
   readonly workflowIr: WorkflowIR;
   readonly environments: readonly CompiledEnvironment[];
   readonly agentTargets: readonly CompiledWorkflowV2AgentTarget[];
-  readonly eventBindings: readonly CompiledWorkflowV2EventBinding[];
   readonly githubConnections: readonly CompiledWorkflowV2ConnectionRequirement[];
   readonly authoredHash: string;
 }
@@ -122,19 +115,12 @@ export function compileWorkflowV2Document(
     throw new TriggerDocumentError(issues);
   }
 
-  const eventBindings: CompiledWorkflowV2EventBinding[] = workflowIr.on.map((trigger) => ({
-    eventName: trigger.event,
-    ...(trigger.connection === undefined ? {} : { connection: trigger.connection }),
-    ...(trigger.filters === undefined ? {} : { filters: trigger.filters }),
-  }));
-
   return {
     name: workflowIr.id,
     enabled: workflowIr.enabled,
     workflowIr,
     environments,
     agentTargets,
-    eventBindings,
     githubConnections,
     authoredHash: createHash("sha256").update(yaml).digest("hex"),
   };
@@ -369,17 +355,24 @@ function collectV2EventBindingIssues(
       });
       continue;
     }
-    collectV2FilterIssues(index, trigger.event, trigger.filters, issues);
+    collectV2FilterIssues(index, trigger, issues);
   }
 }
 
 function collectV2FilterIssues(
   index: number,
-  eventName: string,
-  filters: Readonly<Record<string, unknown>> | undefined,
+  trigger: TriggerIR,
   issues: TriggerDocumentIssue[],
 ): void {
+  const eventName = trigger.event;
+  const filters = trigger.filters;
   if (eventName === "manual.run") {
+    if (trigger.connection !== undefined) {
+      issues.push({
+        path: ["on", index, "connection"],
+        message: "manual.run triggers do not accept connection",
+      });
+    }
     if (filters !== undefined && Object.keys(filters).length > 0) {
       issues.push({
         path: ["on", index, "filters"],
