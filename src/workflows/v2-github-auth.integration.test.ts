@@ -402,7 +402,7 @@ describe("v2 workflow step auth.github", () => {
     }
   });
 
-  it("wakes and launches a mid-launch daemon_unavailable wait immediately on reconnect", async () => {
+  it("wakes and launches a mid-launch target_unavailable wait immediately on reconnect", async () => {
     const fx = await createFixture();
     const world = createWorld();
     try {
@@ -418,7 +418,7 @@ describe("v2 workflow step auth.github", () => {
       assert.deepEqual(await pendingWaits(fx), [
         {
           kind: "pending",
-          reason: "daemon_unavailable",
+          reason: "target_unavailable",
           wakeAt: new Date(world.world.now.getTime() + 30_000),
         },
       ]);

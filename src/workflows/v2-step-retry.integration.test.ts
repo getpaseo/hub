@@ -329,16 +329,17 @@ describe("v2 workflow step retry", () => {
     }
   });
 
-  it("wakes only daemon-unavailability waits on daemonConnected, never retry backoff, limit, or lease waits", async () => {
+  it("wakes only target_unavailable waits on daemonConnected, never retry backoff, limit, or lease waits", async () => {
     const hub = await createHub({
       limits: "concurrency: 1",
       retry: ["    retry:", "      max: 1", "      backoff: 5m"].join("\n"),
     });
-    const paceHub = await createHub({
-      limits: 'pace: "1 / 1h"',
-      retry: ["    retry:", "      max: 1", "      backoff: 5m"].join("\n"),
-    });
+    let paceHub: Awaited<ReturnType<typeof createHub>> | undefined;
     try {
+      paceHub = await createHub({
+        limits: 'pace: "1 / 1h"',
+        retry: ["    retry:", "      max: 1", "      backoff: 5m"].join("\n"),
+      });
       // PR 1: target_unavailable (daemon offline before canStart).
       hub.world.daemonOnline = false;
       await hub.run(1);
@@ -366,28 +367,6 @@ describe("v2 workflow step retry", () => {
         projectId: (await hub.fx.database.findTriggerRunById(hub.runId(1)))!.projectId,
         configurationRevisionId: (await hub.fx.database.findTriggerRunById(hub.runId(1)))!
           .configurationRevisionId,
-      });
-
-      // Seeded daemon_unavailable (mid-launch disconnect) must wake alongside target_unavailable.
-      const daemonWaitRun = await store.acceptRun({
-        workflowId: "retryable",
-        initialState: "work",
-        subjectData: {},
-        onConflict: "ignore",
-        inputs: {},
-        now: hub.world.now,
-      });
-      assert.equal(daemonWaitRun.action, "started");
-      await store.beginStepAttempt({
-        runId: daemonWaitRun.run.id,
-        stepId: "work",
-        incrementLoop: true,
-        park: {
-          kind: "pending",
-          reason: "daemon_unavailable",
-          wakeAt: new Date(START.getTime() + 30 * SECOND_MS),
-        },
-        now: hub.world.now,
       });
 
       // Seeded lease_revocation_failed must stay parked.
@@ -429,7 +408,7 @@ describe("v2 workflow step retry", () => {
         if (wakeup === undefined) break;
         woken.push(wakeup.triggerRunId);
       }
-      assert.deepEqual(woken.sort(), [hub.runId(1), daemonWaitRun.run.id].sort());
+      assert.deepEqual(woken, [hub.runId(1)]);
 
       const paceWoken = await paceHub.fx.database.claimV2WorkflowWakeup(
         paceHub.world.now,
@@ -438,7 +417,7 @@ describe("v2 workflow step retry", () => {
       );
       assert.equal(paceWoken, undefined);
     } finally {
-      await paceHub.close();
+      await paceHub?.close();
       await hub.close();
     }
   });
