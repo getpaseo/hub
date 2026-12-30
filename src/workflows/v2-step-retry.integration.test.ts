@@ -6,8 +6,13 @@ import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
 import { decodeEntitlementDenialFailureReason } from "../entitlements/denial.js";
+import { createExecutionAuthority } from "../execution-authority/index.js";
+import {
+  createGitHubWorkflowIntegration,
+  createOctokitGitHubWorkflowApiClient,
+} from "../integrations/github/index.js";
 import { authorityWithoutCredentials, fakeDaemonConnection } from "../test-utils/fake-daemon.js";
-import { createWorkflowV2Fixture } from "../test-utils/workflow-v2-fixture.js";
+import { connectGitHub, createWorkflowV2Fixture } from "../test-utils/workflow-v2-fixture.js";
 
 const START = new Date("2026-10-01T12:00:00.000Z");
 const SECOND_MS = 1_000;
@@ -20,6 +25,7 @@ function retryWorkflowYaml(options: {
   readonly limits?: string;
   readonly maxLoops?: number;
   readonly idleTimeout?: string;
+  readonly githubAuth?: boolean;
 }): string {
   const stepLines = [
     "  work:",
@@ -36,6 +42,16 @@ function retryWorkflowYaml(options: {
     "    target:",
     "      daemon: devbox",
     "      cwd: /workspace/app",
+    ...(options.githubAuth === true
+      ? [
+          "    auth:",
+          "      github:",
+          "        connection: getpaseo",
+          "        repositories: [getpaseo/paseo]",
+          "        permissions:",
+          "          contents: write",
+        ]
+      : []),
     "    agent:",
     "      provider: codex",
     `    idle_timeout: ${options.idleTimeout ?? "2h"}`,
@@ -70,14 +86,57 @@ async function createHub(options: {
   readonly limits?: string;
   readonly maxLoops?: number;
   readonly idleTimeout?: string;
+  readonly githubAuth?: boolean;
 }) {
   const fx = await createWorkflowV2Fixture();
+  if (options.githubAuth === true) {
+    await connectGitHub(fx);
+  }
   const saved = await fx.triggerStore.save({ yaml: retryWorkflowYaml(options), userId: fx.userId });
-  const world = { now: START, daemonOnline: true };
+  const world = { now: START, daemonOnline: true, dropDaemonOnMint: false };
   const clock = { now: () => world.now.getTime(), schedule: () => () => {} };
   const connection = fakeDaemonConnection();
   const launched: string[] = [];
-  const executionAuthority = authorityWithoutCredentials();
+  const executionAuthority =
+    options.githubAuth === true
+      ? createExecutionAuthority({
+          database: fx.database,
+          connectionsForProject: () => () => {
+            throw new Error("unexpected connection lookup");
+          },
+          githubAuthority: {
+            mint: async () => {
+              if (world.dropDaemonOnMint) {
+                world.dropDaemonOnMint = false;
+                world.daemonOnline = false;
+              }
+              return {
+                token: `ghs_test_${randomUUID()}`,
+                expiresAt: world.now.getTime() + HOUR_MS,
+                botUserId: 7,
+                botLogin: "hub-app[bot]",
+              };
+            },
+            revoke: async () => {},
+          },
+          clock,
+          isExecutionActive: async (executionId) => {
+            const execution = await fx.database.findAgentExecutionById(executionId);
+            return execution?.status === "spawning" || execution?.status === "running";
+          },
+        })
+      : authorityWithoutCredentials();
+  const integrations =
+    options.githubAuth === true
+      ? [
+          createGitHubWorkflowIntegration({
+            client: createOctokitGitHubWorkflowApiClient({
+              appAuth: { createInstallationOctokit: () => Promise.reject(new Error("unused")) },
+            }),
+            credentials: executionAuthority,
+          }),
+        ]
+      : undefined;
   const daemonModule = createDaemonModule({
     database: fx.database,
     connectionForDaemon: (daemonId) =>
@@ -92,6 +151,7 @@ async function createHub(options: {
     database: fx.database,
     entitlements: fx.entitlements,
     executionAuthority,
+    ...(integrations === undefined ? {} : { integrations }),
     dispatchableDaemonIds: () => (world.daemonOnline ? [fx.daemonId] : []),
     now: () => world.now,
     dispatchLaunchMachineIntent: (intent, secrets) => {
@@ -178,6 +238,9 @@ async function createHub(options: {
     },
     close: async () => {
       await daemonModule.lifecycle.stop();
+      if (options.githubAuth === true) {
+        await executionAuthority.stop();
+      }
       await fx.close();
     },
   };
@@ -329,42 +392,58 @@ describe("v2 workflow step retry", () => {
     }
   });
 
-  it("wakes only target_unavailable waits on daemonConnected, never retry backoff, limit, or lease waits", async () => {
+  it("wakes only daemon-unavailability waits on daemonConnected, never retry backoff, limit, or lease waits", async () => {
     const hub = await createHub({
       limits: "concurrency: 1",
       retry: ["    retry:", "      max: 1", "      backoff: 5m"].join("\n"),
+      githubAuth: true,
+    });
+    const paceHub = await createHub({
+      limits: 'pace: "1 / 1h"',
+      retry: ["    retry:", "      max: 1", "      backoff: 5m"].join("\n"),
     });
     try {
-      // PR 1: target_unavailable (daemon offline).
+      // PR 1: target_unavailable (daemon offline before canStart).
       hub.world.daemonOnline = false;
       await hub.run(1);
       const pr1Wait = await hub.parkedWait(1);
       assert.equal(pr1Wait?.kind === "pending" ? pr1Wait.reason : undefined, "target_unavailable");
 
-      // PR 2: step_retry_backoff (failed transiently).
+      // PR 2: daemon_unavailable (daemon disconnects mid-launch between canStart and start).
       hub.world.daemonOnline = true;
+      hub.world.dropDaemonOnMint = true;
       await hub.run(2);
-      await hub.finish(2, "failed", "agent_interrupted");
       const pr2Wait = await hub.parkedWait(2);
-      assert.equal(pr2Wait?.kind === "pending" ? pr2Wait.reason : undefined, "step_retry_backoff");
+      assert.deepEqual(pr2Wait, {
+        kind: "pending",
+        reason: "daemon_unavailable",
+        wakeAt: new Date(START.getTime() + 30 * SECOND_MS),
+      });
 
-      // PR 3 running, PR 4 held on step_concurrency_limit.
+      // PR 3: step_retry_backoff (failed transiently).
+      hub.world.daemonOnline = true;
       await hub.run(3);
+      await hub.finish(3, "failed", "agent_interrupted");
+      const pr3Wait = await hub.parkedWait(3);
+      assert.equal(pr3Wait?.kind === "pending" ? pr3Wait.reason : undefined, "step_retry_backoff");
+
+      // PR 4 running, PR 5 held on step_concurrency_limit.
       await hub.run(4);
-      const pr4Wait = await hub.parkedWait(4);
+      await hub.run(5);
+      const pr5Wait = await hub.parkedWait(5);
       assert.equal(
-        pr4Wait?.kind === "pending" ? pr4Wait.reason : undefined,
+        pr5Wait?.kind === "pending" ? pr5Wait.reason : undefined,
         "step_concurrency_limit",
       );
 
-      // PR 5: lease_revocation_failed (simulated directly on a parked attempt).
+      // PR 6: lease_revocation_failed (simulated directly on a parked attempt).
       const store = hub.fx.database.workflowStore({
         organizationId: hub.fx.organizationId,
         projectId: (await hub.fx.database.findTriggerRunById(hub.runId(1)))!.projectId,
         configurationRevisionId: (await hub.fx.database.findTriggerRunById(hub.runId(1)))!
           .configurationRevisionId,
       });
-      const accepted5 = await store.acceptRun({
+      const accepted6 = await store.acceptRun({
         workflowId: "retryable",
         initialState: "work",
         subjectData: {},
@@ -372,9 +451,9 @@ describe("v2 workflow step retry", () => {
         inputs: {},
         now: hub.world.now,
       });
-      assert.equal(accepted5.action, "started");
+      assert.equal(accepted6.action, "started");
       await store.beginStepAttempt({
-        runId: accepted5.run.id,
+        runId: accepted6.run.id,
         stepId: "work",
         incrementLoop: true,
         park: {
@@ -385,7 +464,14 @@ describe("v2 workflow step retry", () => {
         now: hub.world.now,
       });
 
+      // Pace hub PR 1 consumes the pace window; PR 2 waits on step_pace_limit.
+      await paceHub.run(1);
+      await paceHub.run(2);
+      const paceWait = await paceHub.parkedWait(2);
+      assert.equal(paceWait?.kind === "pending" ? paceWait.reason : undefined, "step_pace_limit");
+
       await hub.v2Engine.daemonConnected();
+      await paceHub.v2Engine.daemonConnected();
 
       const woken: string[] = [];
       for (;;) {
@@ -395,7 +481,39 @@ describe("v2 workflow step retry", () => {
         if (wakeup === undefined) break;
         woken.push(wakeup.triggerRunId);
       }
-      assert.deepEqual(woken, [hub.runId(1)]);
+      assert.deepEqual(woken.sort(), [hub.runId(1), hub.runId(2)].sort());
+
+      const paceWoken = await paceHub.fx.database.claimV2WorkflowWakeup(
+        paceHub.world.now,
+        MINUTE_MS,
+        [paceHub.fx.daemonId],
+      );
+      assert.equal(paceWoken, undefined);
+    } finally {
+      await paceHub.close();
+      await hub.close();
+    }
+  });
+
+  it("wakes and launches a mid-launch daemon_unavailable wait immediately on daemonConnected", async () => {
+    const hub = await createHub({ githubAuth: true });
+    try {
+      hub.world.dropDaemonOnMint = true;
+      await hub.run(1);
+      assert.deepEqual(hub.launched, []);
+      assert.deepEqual(await hub.parkedWait(1), {
+        kind: "pending",
+        reason: "daemon_unavailable",
+        wakeAt: new Date(START.getTime() + 30 * SECOND_MS),
+      });
+
+      hub.world.daemonOnline = true;
+      await hub.v2Engine.daemonConnected();
+      await hub.v2Engine.processAvailable();
+
+      assert.deepEqual(hub.launched, ["PR 1"]);
+      assert.equal(await hub.status(1), "running");
+      assert.equal(await hub.parkedWait(1), undefined);
     } finally {
       await hub.close();
     }

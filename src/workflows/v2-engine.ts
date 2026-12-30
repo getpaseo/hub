@@ -48,6 +48,7 @@ import type { TriggerDispatchOutcome } from "../triggers/index.js";
 import {
   evaluateWorkflowIRString,
   HubAgentRunner,
+  isDaemonUnavailableWait,
   type HubAgentRunnerScope,
 } from "./hub-agent-runner.js";
 import { HubGateSink } from "./hub-gate-sink.js";
@@ -285,11 +286,9 @@ export class WorkflowV2Engine {
     const database = this.options.database;
     if (database === null) return;
     const parked = await database.workflows.listSuspendedWaits("pending");
-    // Only `target_unavailable` waits are unblocked by a daemon reconnect.
+    // Only daemon-unavailability waits (`target_unavailable`, `daemon_unavailable`) are unblocked by a daemon reconnect.
     // Never wake step_retry_backoff, step_concurrency_limit, step_pace_limit, or lease_revocation_failed early.
-    const onDaemon = parked.filter(
-      (entry) => entry.wait.kind === "pending" && entry.wait.reason === "target_unavailable",
-    );
+    const onDaemon = parked.filter((entry) => isDaemonUnavailableWait(entry.wait));
     for (const runId of new Set(onDaemon.map((entry) => entry.runId))) {
       await database.wakeWorkflowRun(runId, this.now());
     }

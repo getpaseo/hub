@@ -3,6 +3,7 @@ import type {
   AgentRunner as AgentRunnerContract,
   AgentStepRequest as AgentStepReq,
   AgentStepStartResult as AgentStepRes,
+  StepWaitSpec,
 } from "@getpaseo/workflows";
 import type { Logger } from "pino";
 import { parseCompiledHubConfig, type CompiledHubConfig } from "../config/compiler.js";
@@ -43,6 +44,21 @@ const DEFAULT_STEP_MAX_RUNTIME_MS = 60 * 60_000;
 const DEFAULT_STEP_IDLE_TIMEOUT_MS = 10 * 60_000;
 /** Backstop for a daemon that reconnects while the step is still being parked. */
 const DAEMON_UNAVAILABLE_RETRY_MS = 30_000;
+const DAEMON_UNAVAILABLE_WAIT_REASON = "daemon_unavailable";
+/**
+ * Pending wait reasons unblocked by a daemon reconnect:
+ * - `target_unavailable`: `@getpaseo/workflows` parked before `start` because `canStart` was false.
+ * - `daemon_unavailable`: `HubAgentRunner` parked mid-launch between `canStart` and `start`.
+ */
+const DAEMON_UNAVAILABLE_WAIT_REASONS: ReadonlySet<string> = new Set([
+  "target_unavailable",
+  DAEMON_UNAVAILABLE_WAIT_REASON,
+]);
+
+/** Whether a suspended wait is parked on an unavailable daemon and should wake on reconnect. */
+export function isDaemonUnavailableWait(wait: StepWaitSpec): boolean {
+  return wait.kind === "pending" && DAEMON_UNAVAILABLE_WAIT_REASONS.has(wait.reason);
+}
 
 /** The workflow revision a runner launches steps for. */
 export interface HubAgentRunnerScope {
@@ -257,7 +273,7 @@ export class HubAgentRunner implements AgentRunnerContract {
       // Nothing may exist yet for a parked attempt: the engine never cancels one.
       return {
         status: "pending",
-        reason: "daemon_unavailable",
+        reason: DAEMON_UNAVAILABLE_WAIT_REASON,
         retryAfterMs: DAEMON_UNAVAILABLE_RETRY_MS,
       };
     }
