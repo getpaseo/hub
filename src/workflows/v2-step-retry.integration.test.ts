@@ -329,17 +329,12 @@ describe("v2 workflow step retry", () => {
     }
   });
 
-  it("wakes only target_unavailable waits on daemonConnected, never retry backoff, limit, or lease waits", async () => {
+  it("wakes only target_unavailable waits on daemonConnected, never retry backoff, concurrency limit, or lease waits", async () => {
     const hub = await createHub({
       limits: "concurrency: 1",
       retry: ["    retry:", "      max: 1", "      backoff: 5m"].join("\n"),
     });
-    let paceHub: Awaited<ReturnType<typeof createHub>> | undefined;
     try {
-      paceHub = await createHub({
-        limits: 'pace: "1 / 1h"',
-        retry: ["    retry:", "      max: 1", "      backoff: 5m"].join("\n"),
-      });
       // PR 1: target_unavailable (daemon offline before canStart).
       hub.world.daemonOnline = false;
       await hub.run(1);
@@ -362,14 +357,13 @@ describe("v2 workflow step retry", () => {
         "step_concurrency_limit",
       );
 
+      // PR 5: lease_revocation_failed (simulated directly on a parked attempt).
       const store = hub.fx.database.workflowStore({
         organizationId: hub.fx.organizationId,
         projectId: (await hub.fx.database.findTriggerRunById(hub.runId(1)))!.projectId,
         configurationRevisionId: (await hub.fx.database.findTriggerRunById(hub.runId(1)))!
           .configurationRevisionId,
       });
-
-      // Seeded lease_revocation_failed must stay parked.
       const leaseWaitRun = await store.acceptRun({
         workflowId: "retryable",
         initialState: "work",
@@ -391,14 +385,7 @@ describe("v2 workflow step retry", () => {
         now: hub.world.now,
       });
 
-      // Pace hub PR 1 consumes the pace window; PR 2 waits on step_pace_limit.
-      await paceHub.run(1);
-      await paceHub.run(2);
-      const paceWait = await paceHub.parkedWait(2);
-      assert.equal(paceWait?.kind === "pending" ? paceWait.reason : undefined, "step_pace_limit");
-
       await hub.v2Engine.daemonConnected();
-      await paceHub.v2Engine.daemonConnected();
 
       const woken: string[] = [];
       for (;;) {
@@ -409,15 +396,29 @@ describe("v2 workflow step retry", () => {
         woken.push(wakeup.triggerRunId);
       }
       assert.deepEqual(woken, [hub.runId(1)]);
-
-      const paceWoken = await paceHub.fx.database.claimV2WorkflowWakeup(
-        paceHub.world.now,
-        MINUTE_MS,
-        [paceHub.fx.daemonId],
-      );
-      assert.equal(paceWoken, undefined);
     } finally {
-      await paceHub?.close();
+      await hub.close();
+    }
+  });
+
+  it("never wakes step_pace_limit waits on daemonConnected", async () => {
+    const hub = await createHub({
+      limits: 'pace: "1 / 1h"',
+    });
+    try {
+      // PR 1 consumes the pace window; PR 2 waits on step_pace_limit.
+      await hub.run(1);
+      await hub.run(2);
+      const paceWait = await hub.parkedWait(2);
+      assert.equal(paceWait?.kind === "pending" ? paceWait.reason : undefined, "step_pace_limit");
+
+      await hub.v2Engine.daemonConnected();
+
+      const woken = await hub.fx.database.claimV2WorkflowWakeup(hub.world.now, MINUTE_MS, [
+        hub.fx.daemonId,
+      ]);
+      assert.equal(woken, undefined);
+    } finally {
       await hub.close();
     }
   });
