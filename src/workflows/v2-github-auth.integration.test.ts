@@ -368,39 +368,52 @@ describe("v2 workflow step auth.github", () => {
     }
   });
 
-  it("revokes and parks when the daemon drops after the token is minted", async () => {
-    const fx = await createFixture();
-    const world = createWorld();
-    try {
-      const hub = await startHub(fx, world);
-      world.world.beforeTokenMinted = () => {
-        world.world.daemonOnline = false;
-      };
-      const runId = await hub.run(3);
+  for (const recovery of ["backstop timer", "reconnect"] as const) {
+    it(`revokes and parks when the daemon drops after the token is minted, recovering on ${recovery}`, async () => {
+      const fx = await createFixture();
+      const world = createWorld();
+      try {
+        const hub = await startHub(fx, world);
+        world.world.beforeTokenMinted = () => {
+          world.world.daemonOnline = false;
+        };
+        const runId = await hub.run(3);
 
-      assert.equal(world.world.mintedTokens.length, 1);
-      assert.deepEqual(world.world.revokedTokens, world.world.mintedTokens);
-      assert.equal(await count(fx, "select count(*) from agent_executions"), 0);
-      assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 0);
-      const waits = await pendingWaits(fx);
-      assert.equal(waits.length, 1);
-      assert.ok(waits[0]?.wakeAt);
-      assert.equal(await runStatus(fx, runId), "waiting");
+        assert.equal(world.world.mintedTokens.length, 1);
+        assert.deepEqual(world.world.revokedTokens, world.world.mintedTokens);
+        assert.equal(await count(fx, "select count(*) from agent_executions"), 0);
+        assert.equal(await count(fx, "select count(*) from execution_credential_leases"), 0);
+        assert.deepEqual(await pendingWaits(fx), [
+          {
+            kind: "pending",
+            reason: "target_unavailable",
+            wakeAt: new Date(world.world.now.getTime() + 30_000),
+          },
+        ]);
+        assert.equal(await runStatus(fx, runId), "waiting");
 
-      // The retry backstop alone recovers when no reconnect notification arrives.
-      world.world.beforeTokenMinted = () => {};
-      world.world.daemonOnline = true;
-      world.world.now = new Date(world.world.now.getTime() + 31_000);
-      await hub.v2Engine.processAvailable();
-      await hub.stop();
+        world.world.beforeTokenMinted = () => {};
+        world.world.daemonOnline = true;
+        if (recovery === "backstop timer") {
+          // The retry backstop alone recovers when no reconnect notification arrives.
+          world.world.now = new Date(world.world.now.getTime() + 31_000);
+        } else {
+          // Reconnecting wakes the parked wait immediately without advancing past the 30s backstop.
+          await hub.v2Engine.daemonConnected();
+        }
+        await hub.v2Engine.processAvailable();
+        await hub.stop();
 
-      assert.equal(world.world.mintedTokens.length, 2);
-      assert.equal(world.world.createdAgents[0]?.env["GH_TOKEN"], world.world.mintedTokens[1]);
-      assert.deepEqual(world.world.revokedTokens, [world.world.mintedTokens[0]]);
-    } finally {
-      await fx.close();
-    }
-  });
+        assert.equal(world.world.mintedTokens.length, 2);
+        assert.equal(world.world.createdAgents[0]?.env["GH_TOKEN"], world.world.mintedTokens[1]);
+        assert.deepEqual(world.world.revokedTokens, [world.world.mintedTokens[0]]);
+        assert.equal(await count(fx, "select count(*) from workflow_waits"), 0);
+        assert.equal(await runStatus(fx, runId), "running");
+      } finally {
+        await fx.close();
+      }
+    });
+  }
 
   for (const status of ["succeeded", "failed"] as const) {
     it(`revokes after a restart when the step ${status}`, async () => {

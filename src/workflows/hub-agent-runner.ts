@@ -255,9 +255,10 @@ export class HubAgentRunner implements AgentRunnerContract {
     const dispatchable = this.options.dispatchableDaemonIds?.();
     if (dispatchable !== undefined && !dispatchable.includes(intent.environment.daemonId)) {
       // Nothing may exist yet for a parked attempt: the engine never cancels one.
+      // Reuse `target_unavailable` from `@getpaseo/workflows` so reconnect wakes both offline paths.
       return {
         status: "pending",
-        reason: "daemon_unavailable",
+        reason: "target_unavailable",
         retryAfterMs: DAEMON_UNAVAILABLE_RETRY_MS,
       };
     }
