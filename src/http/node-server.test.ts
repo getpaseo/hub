@@ -1,6 +1,7 @@
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import assert from "node:assert/strict";
 import { Writable } from "node:stream";
+import { isCsrfRequestAllowed } from "@tanstack/react-start";
 import { describe, it } from "vitest";
 import { z } from "zod";
 import { createMemoryDatabase } from "../db/memory.js";
@@ -8,9 +9,11 @@ import { CliAuthorizations } from "../cli-authorizations/index.js";
 import { createLogger } from "../logger.js";
 import { createPublicApi } from "../public-api/index.js";
 import type { PublicOperations } from "../public-operations/index.js";
+import { FailureLogStream } from "../test-utils/failure-logs.js";
 import { createSlackWebhookSource } from "../triggers/slack/webhook.js";
+import { INTERNAL_CLIENT_ADDRESS_HEADER } from "./client-address.js";
 import { readBoundedRequestBody } from "./request-body.js";
-import { createFetchServer } from "./node-server.js";
+import { createFetchServer, type FetchRequestOptions } from "./node-server.js";
 import { registerResponseFinishCleanup } from "./response-lifecycle.js";
 import { TRUSTED_REQUEST_ORIGIN_HEADER } from "./request-origin.js";
 
@@ -100,6 +103,199 @@ describe("trusted request origin metadata", () => {
           canonicalRequestOrigin: "https://operator:secret@hub.example.test",
         }),
       /invalid origin/u,
+    );
+  });
+
+  it("constructs request.url with the trusted origin for CSRF checks behind TLS termination", async () => {
+    await withOriginServer(
+      csrfStatus,
+      {
+        canonicalRequestOrigin: "https://hub.paseo.sh",
+        trustedClientIpHeader: "fly-client-ip",
+      },
+      async (send) => {
+        const request = async (headers: Record<string, string>) =>
+          (
+            await send("/_serverFn/accountState", {
+              host: "hub.paseo.sh",
+              "x-forwarded-proto": "http",
+              "x-forwarded-host": "evil.example",
+              ...headers,
+            })
+          ).status;
+
+        assert.equal(await request({ origin: "https://hub.paseo.sh" }), 200);
+        assert.equal(await request({ referer: "https://hub.paseo.sh/dashboard" }), 200);
+        assert.equal(await request({ origin: "https://evil.example" }), 403);
+        assert.equal(await request({ origin: "https://paseo.sh" }), 403);
+        assert.equal(await request({ origin: "http://hub.paseo.sh" }), 403);
+        assert.equal(await request({ referer: "http://hub.paseo.sh/dashboard" }), 403);
+        assert.equal(await request({ referer: "https://evil.example/" }), 403);
+        assert.equal(await request({}), 403);
+      },
+    );
+  });
+
+  it("keeps request.url on HTTP for untrusted direct localhost requests even with spoofed proxy headers", async () => {
+    await withOriginServer(csrfStatus, {}, async (send, port) => {
+      assert.equal(
+        (
+          await send("/_serverFn/accountState", {
+            host: `localhost:${port}`,
+            origin: `http://localhost:${port}`,
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "hub.paseo.sh",
+          })
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await send("/_serverFn/accountState", {
+            host: `localhost:${port}`,
+            origin: "https://hub.paseo.sh",
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "hub.paseo.sh",
+          })
+        ).status,
+        403,
+      );
+    });
+  });
+
+  it("uses trusted forwarded protocol and host for request.url when no canonical origin is set", async () => {
+    const observed = await observedRequest(
+      { trustedClientIpHeader: "fly-client-ip" },
+      {
+        host: "internal:3000",
+        "x-forwarded-host": "hub.example.test",
+        "x-forwarded-proto": "https",
+      },
+      "/_serverFn/accountState",
+      (request) => request.url,
+    );
+    assert.equal(observed, "https://hub.example.test/_serverFn/accountState");
+  });
+
+  it("resolves forwarded protocol with Host when X-Forwarded-Host is omitted only when proxy trust is enabled", async () => {
+    const headers = {
+      host: "hub.example.test",
+      "x-forwarded-proto": "https",
+    };
+
+    assert.equal(await observedOrigin({}, headers), "http://hub.example.test");
+    assert.equal(await observedOrigin({ trustProxy: true }, headers), "https://hub.example.test");
+    assert.equal(
+      await observedOrigin({ trustedClientIpHeader: "fly-client-ip" }, headers),
+      "https://hub.example.test",
+    );
+    const disabledOrigin = await observedRequest(
+      { trustProxy: false, trustedClientIpHeader: "fly-client-ip" },
+      { ...headers, "fly-client-ip": "198.51.100.20" },
+      "/",
+      (request) =>
+        `${request.headers.get(TRUSTED_REQUEST_ORIGIN_HEADER)} ${request.headers.get(INTERNAL_CLIENT_ADDRESS_HEADER)}`,
+    );
+    assert.equal(disabledOrigin, "http://hub.example.test 198.51.100.20");
+
+    await withOriginServer(csrfStatus, { trustProxy: true }, async (send) => {
+      assert.equal(
+        (await send("/_serverFn/accountState", { ...headers, origin: "https://hub.example.test" }))
+          .status,
+        200,
+      );
+      assert.equal(
+        (await send("/_serverFn/accountState", { ...headers, origin: "http://hub.example.test" }))
+          .status,
+        403,
+      );
+    });
+
+    await withOriginServer(csrfStatus, {}, async (send) => {
+      assert.equal(
+        (await send("/_serverFn/accountState", { ...headers, origin: "https://hub.example.test" }))
+          .status,
+        403,
+      );
+      assert.equal(
+        (await send("/_serverFn/accountState", { ...headers, origin: "http://hub.example.test" }))
+          .status,
+        200,
+      );
+    });
+  });
+
+  it("enforces Sec-Fetch-Site alongside Origin and Referer fallback", async () => {
+    await withOriginServer(
+      csrfStatus,
+      { canonicalRequestOrigin: "https://hub.paseo.sh" },
+      async (send) => {
+        const request = async (headers: Record<string, string>) =>
+          (await send("/_serverFn/accountState", { host: "hub.paseo.sh", ...headers })).status;
+
+        assert.equal(await request({ "sec-fetch-site": "same-origin" }), 200);
+        assert.equal(
+          await request({
+            "sec-fetch-site": "cross-site",
+            origin: "https://hub.paseo.sh",
+          }),
+          403,
+        );
+        assert.equal(await request({ origin: "https://hub.paseo.sh" }), 200);
+      },
+    );
+  });
+
+  it("pins request.url origin against protocol-relative, backslash, mismatched, and credentialed targets while allowing matching absolute-form targets", async () => {
+    const stream = new FailureLogStream();
+    const observed: string[] = [];
+    await withOriginServer(
+      async (request) => {
+        observed.push(request.url);
+        return csrfStatus(request);
+      },
+      {
+        canonicalRequestOrigin: "https://hub.paseo.sh",
+        logger: createLogger(stream),
+      },
+      async (send) => {
+        const protocolRelative = await send("//evil.example/_serverFn/accountState", {
+          host: "hub.paseo.sh",
+          origin: "https://evil.example",
+        });
+        assert.equal(protocolRelative.status, 403);
+
+        const backslash = await send("/\\evil.example/_serverFn/accountState", {
+          host: "hub.paseo.sh",
+          origin: "https://evil.example",
+        });
+        assert.equal(backslash.status, 403);
+
+        assert.deepEqual(observed, [
+          "https://hub.paseo.sh//evil.example/_serverFn/accountState",
+          "https://hub.paseo.sh//evil.example/_serverFn/accountState",
+        ]);
+
+        const matchingAbsolute = await send("https://hub.paseo.sh/_serverFn/accountState", {
+          host: "hub.paseo.sh",
+          origin: "https://hub.paseo.sh",
+        });
+        assert.equal(matchingAbsolute.status, 200);
+
+        const recordsBeforeInvalid = stream.records().length;
+        const absolute = await send("https://evil.example/_serverFn/accountState", {
+          host: "hub.paseo.sh",
+          origin: "https://evil.example",
+        });
+        assert.equal(absolute.status, 400);
+        const credentialed = await send("https://user:pass@hub.paseo.sh/_serverFn/accountState", {
+          host: "hub.paseo.sh",
+          origin: "https://hub.paseo.sh",
+        });
+        assert.equal(credentialed.status, 400);
+        assert.equal(observed.length, 3);
+        assert.equal(stream.records().length, recordsBeforeInvalid);
+      },
     );
   });
 });
@@ -424,33 +620,78 @@ function closeServer(server: ReturnType<typeof createFetchServer>): Promise<void
   });
 }
 
-async function observedOrigin(
-  options: { trustedClientIpHeader?: string; canonicalRequestOrigin?: string },
+function observedOrigin(
+  options: FetchRequestOptions,
   headers: Record<string, string>,
 ): Promise<string> {
-  const server = createFetchServer(
-    (request) => new Response(request.headers.get(TRUSTED_REQUEST_ORIGIN_HEADER)),
-    options,
+  return observedRequest(options, headers, "/", (request) =>
+    request.headers.get(TRUSTED_REQUEST_ORIGIN_HEADER),
   );
+}
+
+async function observedRequest(
+  options: FetchRequestOptions,
+  headers: Record<string, string>,
+  path: string,
+  select: (request: Request) => string | null,
+): Promise<string> {
+  return withOriginServer(
+    (request) => new Response(select(request)),
+    options,
+    async (send) => (await send(path, headers)).body,
+  );
+}
+
+async function withOriginServer<T>(
+  handler: (request: Request) => Response | Promise<Response>,
+  options: FetchRequestOptions,
+  run: (
+    send: (
+      path: string,
+      headers: Record<string, string>,
+    ) => Promise<{ status: number; body: string }>,
+    port: number,
+  ) => Promise<T>,
+): Promise<T> {
+  const server = createFetchServer(handler, options);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("server did not bind");
   try {
-    return await new Promise<string>((resolve, reject) => {
-      const outgoing = httpRequest(
-        { host: "127.0.0.1", port: address.port, path: "/", headers },
-        (incoming) => {
-          const chunks: Buffer[] = [];
-          incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
-          incoming.once("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-        },
-      );
-      outgoing.once("error", reject);
-      outgoing.end();
-    });
+    const send = (path: string, headers: Record<string, string>) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const outgoing = httpRequest(
+          { host: "127.0.0.1", port: address.port, path, headers },
+          (incoming) => {
+            const chunks: Buffer[] = [];
+            incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
+            incoming.once("end", () =>
+              resolve({
+                status: incoming.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+          },
+        );
+        outgoing.once("error", reject);
+        outgoing.end();
+      });
+    return await run(send, address.port);
   } finally {
     await closeServer(server);
   }
+}
+
+async function csrfStatus(request: Request): Promise<Response> {
+  const ctx: Parameters<typeof isCsrfRequestAllowed>[1] = {
+    request,
+    pathname: new URL(request.url).pathname,
+    handlerType: "serverFn",
+    context: undefined,
+    next: () => Promise.reject(new Error("unexpected next call")),
+  };
+  const allowed = await isCsrfRequestAllowed({}, ctx);
+  return new Response(allowed ? "ok" : "Forbidden", { status: allowed ? 200 : 403 });
 }
 
 class CliAuthorizationServer {

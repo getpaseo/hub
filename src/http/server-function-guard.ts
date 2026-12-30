@@ -1,4 +1,5 @@
 import { defaultSerovalPlugins } from "@tanstack/router-core";
+import { getNormalizedURL } from "@tanstack/router-core/ssr/server";
 import { fromJSON, type SerovalJSON } from "seroval";
 import { readBoundedRequestBody } from "./request-body.js";
 
@@ -18,7 +19,10 @@ const MAX_POST_BODY_BYTES = 2 * 1024 * 1024;
  * unknown function ids (a tab from an earlier deploy) and handler failures stay Start's to answer.
  */
 export async function guardServerFunctionRequest(request: Request): Promise<Request | Response> {
-  const url = new URL(request.url);
+  // Match Start's own URL normalization so encoded paths like /_%73erverFn/ hit the same guard,
+  // while leaving protocol-relative URLs (e.g. //_serverFn/) for Start's 308 redirect.
+  const { url, handledProtocolRelativeURL } = getNormalizedURL(request.url);
+  if (handledProtocolRelativeURL) return request;
   if (!url.pathname.startsWith(SERVER_FUNCTION_BASE)) return request;
   if (functionId(url.pathname) === "") return badRequest();
   if (request.headers.get(SERVER_FUNCTION_HEADER) !== "true") return badRequest();

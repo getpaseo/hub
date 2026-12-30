@@ -27,6 +27,8 @@ interface StreamingRequestInit extends RequestInit {
 
 export interface FetchRequestOptions {
   trustedClientIpHeader?: string;
+  /** Trust X-Forwarded-Proto and X-Forwarded-Host when canonicalRequestOrigin is unset. */
+  trustProxy?: boolean;
   /** Explicit public URL whose origin is authoritative over proxy request metadata. */
   canonicalRequestOrigin?: string;
   logger?: Pick<Logger, "warn" | "error">;
@@ -70,7 +72,15 @@ async function forwardRequest(
 ): Promise<void> {
   try {
     const clientAddress = resolveClientAddress(incoming, options.trustedClientIpHeader);
-    const request = toRequest(incoming, clientAddress, options, () => {
+    const origin = requestOrigin(incoming, options);
+    const url = requestUrl(origin, incoming.url);
+    if (url === undefined) {
+      outgoing.statusCode = 400;
+      outgoing.setHeader("content-type", "text/plain; charset=utf-8");
+      outgoing.end("Bad Request");
+      return;
+    }
+    const request = toRequest(incoming, clientAddress, url, () => {
       // Let the client read the response before closing a connection with an unread body.
       outgoing.shouldKeepAlive = false;
     });
@@ -212,24 +222,40 @@ function safeRequestPath(value: string | undefined): string {
 function toRequest(
   incoming: IncomingMessage,
   clientAddress: string,
-  options: FetchRequestOptions,
+  url: URL,
   onBodyCancelled: () => void,
 ): Request {
   const method = incoming.method ?? "GET";
-  const origin = `http://${incoming.headers.host ?? "localhost"}`;
   const headers = requestHeaders(incoming);
   headers.set(INTERNAL_CLIENT_ADDRESS_HEADER, clientAddress);
-  headers.set(TRUSTED_REQUEST_ORIGIN_HEADER, requestOrigin(incoming, options));
+  headers.set(TRUSTED_REQUEST_ORIGIN_HEADER, url.origin);
   const base = { method, headers } satisfies RequestInit;
   if (method === "GET" || method === "HEAD") {
-    return new Request(new URL(incoming.url ?? "/", origin), base);
+    return new Request(url, base);
   }
   const streaming = {
     ...base,
     body: requestBody(incoming, onBodyCancelled),
     duplex: "half",
   } satisfies StreamingRequestInit;
-  return new Request(new URL(incoming.url ?? "/", origin), streaming);
+  return new Request(url, streaming);
+}
+
+/**
+ * Pins the parsed URL's origin so protocol-relative (`//evil.example/...`), backslash
+ * (`/\evil.example/...`), credentialed, or foreign absolute-form targets cannot replace the
+ * request authority. Matching credential-free HTTP(S) absolute-form proxy targets still pass.
+ */
+function requestUrl(origin: string, rawTarget: string | undefined): URL | undefined {
+  const target = rawTarget ?? "/";
+  try {
+    const url = target.startsWith("/") ? new URL(`${origin}${target}`) : new URL(target);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    if (url.username !== "" || url.password !== "") return undefined;
+    return url.origin === origin ? url : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function resolveClientAddress(
@@ -295,14 +321,15 @@ function requestOrigin(incoming: IncomingMessage, options: FetchRequestOptions):
   if (options.canonicalRequestOrigin !== undefined) return options.canonicalRequestOrigin;
   const directProtocol = Reflect.get(incoming.socket, "encrypted") === true ? "https" : "http";
   const directHost = incoming.headers.host;
-  if (options.trustedClientIpHeader === undefined) {
+  const trustsProxy = options.trustProxy ?? options.trustedClientIpHeader !== undefined;
+  if (!trustsProxy) {
     return validatedOrigin(directProtocol, directHost);
   }
-  const forwardedProtocol = firstForwardedValue(incoming.headers["x-forwarded-proto"]);
+  const forwardedProtocol = firstForwardedValue(
+    incoming.headers["x-forwarded-proto"],
+  )?.toLowerCase();
   const forwardedHost = firstForwardedValue(incoming.headers["x-forwarded-host"]);
-  return forwardedProtocol === undefined || forwardedHost === undefined
-    ? validatedOrigin(directProtocol, directHost)
-    : validatedOrigin(forwardedProtocol, forwardedHost);
+  return validatedOrigin(forwardedProtocol ?? directProtocol, forwardedHost ?? directHost);
 }
 
 function parseHttpOrigin(value: string): string {
@@ -313,8 +340,8 @@ function parseHttpOrigin(value: string): string {
 }
 
 function firstForwardedValue(value: string | string[] | undefined): string | undefined {
-  const first = Array.isArray(value) ? value[0] : value?.split(",", 1)[0];
-  const normalized = first?.trim();
+  const candidate = Array.isArray(value) ? value[0] : value;
+  const normalized = candidate?.split(",", 1)[0]?.trim();
   return normalized === undefined || normalized.length === 0 ? undefined : normalized;
 }
 

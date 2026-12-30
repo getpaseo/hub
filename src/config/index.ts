@@ -45,6 +45,8 @@ export type {
 export interface RuntimeConfig {
   bind: string;
   trustedClientIpHeader?: string;
+  /** Trust X-Forwarded-Proto and X-Forwarded-Host when PASEO_HUB_APP_URL is unset. */
+  trustProxy?: boolean;
   /** Shared secret a fronting proxy adds to every request. Unset accepts every request. */
   originSecret?: string;
   authPolicy: InstanceAuthPolicy;

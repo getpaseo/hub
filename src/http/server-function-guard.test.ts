@@ -109,6 +109,47 @@ describe("server function request guard", () => {
     );
   });
 
+  it("refuses percent-encoded server function paths that skip the protocol header", async () => {
+    const body = await browserPayload({ organizationSlug: "acme" });
+
+    await assertOpaqueRejection(
+      await refuseMalformedServerFunctionRequest(post("/_%73erverFn/abc123", { body })),
+    );
+    await assertOpaqueRejection(
+      await refuseMalformedServerFunctionRequest(post("/%5fserverFn/abc123", { body })),
+    );
+    await assertOpaqueRejection(
+      await refuseMalformedServerFunctionRequest(post("/_%73erverFn/%E0%A4%A", { body })),
+    );
+    await assertOpaqueRejection(
+      await refuseMalformedServerFunctionRequest(post("/_%73erverFn/%", { body })),
+    );
+  });
+
+  it("forwards a valid percent-encoded server function call and ignores malformed non-matching paths", async () => {
+    const body = await browserPayload({ organizationSlug: "acme" });
+
+    assert.equal(
+      await refuseMalformedServerFunctionRequest(
+        post("/_%73erverFn/abc123", { headers: { "x-tsr-serverFn": "true" }, body }),
+      ),
+      undefined,
+    );
+    assert.equal(
+      await refuseMalformedServerFunctionRequest(new Request(`${ORIGIN}/%E0%A4%A`)),
+      undefined,
+    );
+    assert.equal(await refuseMalformedServerFunctionRequest(new Request(`${ORIGIN}/%`)), undefined);
+    assert.equal(
+      await refuseMalformedServerFunctionRequest(post("/_%2573erverFn/abc123", { body })),
+      undefined,
+    );
+    assert.equal(
+      await refuseMalformedServerFunctionRequest(post("//_serverFn/abc123", { body })),
+      undefined,
+    );
+  });
+
   it("refuses payloads the framework cannot decode", async () => {
     const headers = { "x-tsr-serverFn": "true" };
     for (const body of ["garbage", "", "{", '{"t":{"t":99,"i":0},"f":0,"m":[]}', "1"]) {
