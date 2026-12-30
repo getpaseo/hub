@@ -93,16 +93,16 @@ async function createGitHubV2Fixture() {
 const FACTORY_LOOP_YAML = `version: 2
 name: paseo-issue-to-pr-v2
 on:
-  github.issue_label_added:
+  - event: github.issue_label_added
     connection: getpaseo
     filters:
       repo: getpaseo/paseo
       label: factory-v2
       from_users: [boudra]
+    next: fix
 subject:
   key: "issue-\${{ event.issue.number }}"
   on_conflict: ignore
-initial: fix
 states:
   fix:
     kind: agent
@@ -453,8 +453,8 @@ describe("Workflows v2 GitHub steps (github.wait_ci, github.merge_pr) & webhook 
       const manualWaitAndMergeYaml = `version: 2
 name: wait-merge-edge-cases
 on:
-  manual.run: {}
-initial: wait_ci
+  - event: manual.run
+    next: wait_ci
 states:
   wait_ci:
     kind: github.wait_ci
@@ -682,8 +682,8 @@ run:
       const manualV2Yaml = `version: 2
 name: manual-wait-ci-v2
 on:
-  manual.run: {}
-initial: wait_ci
+  - event: manual.run
+    next: wait_ci
 states:
   wait_ci:
     kind: github.wait_ci
@@ -1007,8 +1007,8 @@ states:
       const yaml = `version: 2
 name: mid-flight-signal-v2
 on:
-  manual.run: {}
-initial: wait_ci
+  - event: manual.run
+    next: wait_ci
 states:
   wait_ci:
     kind: github.wait_ci
@@ -1161,8 +1161,8 @@ states:
       const err1 = await expectValidationError(`version: 2
 name: bad-step-kind
 on:
-  manual.run: {}
-initial: s1
+  - event: manual.run
+    next: s1
 states:
   s1:
     kind: github.approve_pr
@@ -1183,8 +1183,8 @@ states:
       const err2 = await expectValidationError(`version: 2
 name: bad-conn-input
 on:
-  manual.run: {}
-initial: s1
+  - event: manual.run
+    next: s1
 states:
   s1:
     kind: github.wait_ci
@@ -1209,8 +1209,8 @@ states:
       const err3 = await expectValidationError(`version: 2
 name: bad-conn-auth
 on:
-  manual.run: {}
-initial: s1
+  - event: manual.run
+    next: s1
 states:
   s1:
     kind: github.merge_pr
@@ -1247,8 +1247,8 @@ states:
       const err4 = await expectValidationError(`version: 2
 name: bad-repo-method
 on:
-  manual.run: {}
-initial: s1
+  - event: manual.run
+    next: s1
 states:
   s1:
     kind: github.merge_pr
@@ -1271,8 +1271,8 @@ states:
       const err5 = await expectValidationError(`version: 2
 name: bad-auth-permissions
 on:
-  manual.run: {}
-initial: s1
+  - event: manual.run
+    next: s1
 states:
   s1:
     kind: github.merge_pr
@@ -1311,12 +1311,12 @@ states:
       const v1LabelYaml = `version: 2
 name: stale-rev-wait-ci
 on:
-  github.issue_label_added:
+  - event: github.issue_label_added
     filters:
       repo: getpaseo/paseo
       label: run-ci
       from_users: [boudra]
-initial: wait_ci
+    next: wait_ci
 states:
   wait_ci:
     kind: github.wait_ci
@@ -1403,8 +1403,8 @@ states:
         yaml: `version: 2
 name: stale-rev-wait-ci
 on:
-  manual.run: {}
-initial: wait_ci
+  - event: manual.run
+    next: wait_ci
 states:
   wait_ci:
     kind: github.wait_ci

@@ -154,8 +154,8 @@ const AGENT_TARGET = `    target:
 const TRIAGE_YAML = `version: 2
 name: triage-outcomes
 on:
-  manual.run: {}
-initial: triage
+  - event: manual.run
+    next: triage
 states:
   triage:
     kind: agent
@@ -234,8 +234,8 @@ describe("version 2 step outcomes", () => {
     const verdict = await startRun(`version: 2
 name: verdict-only
 on:
-  manual.run: {}
-initial: review
+  - event: manual.run
+    next: review
 states:
   review:
     kind: agent
@@ -259,8 +259,8 @@ ${AGENT_TARGET}
     const lookup = await startRun(`version: 2
 name: nullable-output
 on:
-  manual.run: {}
-initial: lookup
+  - event: manual.run
+    next: lookup
 states:
   lookup:
     kind: agent
@@ -285,8 +285,8 @@ function githubWorkflow(routes: { waitCi: string; merge: string }) {
   return `version: 2
 name: merge-on-green
 on:
-  manual.run: {}
-initial: wait
+  - event: manual.run
+    next: wait
 states:
   wait:
     kind: github.wait_ci
@@ -364,8 +364,8 @@ describe("deploying a version 2 workflow", () => {
 const approvalWorkflow = (name: string) => `version: 2
 name: ${name}
 on:
-  manual.run: {}
-initial: approve
+  - event: manual.run
+    next: approve
 states:
   approve:
     kind: gate
@@ -476,8 +476,8 @@ describe("an agent running while Hub is upgraded", () => {
     const review = await startRun(`version: 2
 name: in-flight
 on:
-  manual.run: {}
-initial: review
+  - event: manual.run
+    next: review
 states:
   review:
     kind: agent

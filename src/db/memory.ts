@@ -12,6 +12,7 @@ import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "../workflo
 import { MemoryWorkflowStore } from "../workflows/memory-store.js";
 import { nudgeMemoryWorkflowRun, wakeMemoryWorkflowRun } from "./workflow-wakeups.js";
 import { isTerminalWorkflowStepStatus } from "../workflows/step-context.js";
+import { dedupeOrganizationTriggerRoutes, dedupeProjectTriggerRoutes } from "./trigger-routes.js";
 import type {
   AgentExecutionRecord,
   AgentExecutionOutputAttempt,
@@ -3224,7 +3225,8 @@ class MemoryDatabase implements Database {
     };
     this.organizationTriggerRevisions.set(revision.id, revision);
     this.organizationTriggers.set(trigger.id, trigger);
-    this.organizationTriggerRoutes.set(trigger.id, [...input.routes]);
+    const organizationRoutes = dedupeOrganizationTriggerRoutes(input.routes);
+    this.organizationTriggerRoutes.set(trigger.id, organizationRoutes);
     const runtimeRevision = await this.insertProjectConfigurationRevision({
       projectId: runtimeProjectId,
       sourceKind: input.sourceKind,
@@ -3242,15 +3244,17 @@ class MemoryDatabase implements Database {
     await this.activateProjectConfigurationRevision(
       runtimeProjectId,
       runtimeRevision.id,
-      input.routes.map((route) => ({
-        provider: route.provider,
-        connectionId: route.connectionId,
-        resourceId: route.resourceId,
-        triggerName:
-          configuration?.triggers.find(({ on }) => on === route.configuredEventName)?.name ??
-          configuration?.triggers[0]?.name ??
-          input.name,
-      })),
+      dedupeProjectTriggerRoutes(
+        organizationRoutes.map((route) => ({
+          provider: route.provider,
+          connectionId: route.connectionId,
+          resourceId: route.resourceId,
+          triggerName:
+            configuration?.triggers.find(({ on }) => on === route.configuredEventName)?.name ??
+            configuration?.triggers[0]?.name ??
+            input.name,
+        })),
+      ),
     );
     return { trigger };
   }

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -5,6 +6,7 @@ import { join } from "node:path";
 import { onTestFinished } from "vitest";
 import { createDatabase } from "../db/pg.js";
 import { type DatabaseRuntime, embeddedDatabaseRuntime } from "../db/runtime/index.js";
+import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
 import { EntitlementsService } from "../entitlements/service.js";
 import { OrganizationTriggerStore } from "../triggers/store.js";
@@ -113,4 +115,20 @@ export async function connectGitHub(fx: WorkflowV2Fixture) {
     [fx.organizationId, githubConnectionId, repositoryId],
   );
   return { githubConnectionId, installationId, repositoryId };
+}
+
+/** Answers each machine launch with the fixture's execution for that step and keeps the intents. */
+export function recordLaunches(fx: WorkflowV2Fixture) {
+  const launched: LaunchMachineIntent[] = [];
+  return {
+    launched,
+    dispatchLaunchMachineIntent: async (intent: LaunchMachineIntent) => {
+      assert.ok(intent.workflowStepRunId !== undefined);
+      launched.push(intent);
+      const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
+        intent.workflowStepRunId,
+      );
+      return { execution };
+    },
+  };
 }

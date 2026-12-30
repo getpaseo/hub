@@ -157,7 +157,8 @@ async function createMockIntegrationHarness(options: {
 const FULL_MOCK_WORKFLOW_YAML = `version: 2
 name: simulated-factory
 on:
-  manual.run: {}
+  - event: manual.run
+    next: triage
 inputs:
   pr:
     type: string
@@ -165,7 +166,6 @@ inputs:
 subject:
   key: "pr-\${{ inputs.pr }}"
   on_conflict: ignore
-initial: triage
 states:
   triage:
     kind: mock.step
@@ -506,8 +506,8 @@ describe("Workflows v2 mock integration (PGlite)", () => {
       const badAuthYaml = `version: 2
 name: bad-mock-auth
 on:
-  manual.run: {}
-initial: step_one
+  - event: manual.run
+    next: step_one
 states:
   step_one:
     kind: mock.step

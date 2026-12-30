@@ -14,7 +14,7 @@ import {
   type WorkflowStore,
   WorkflowValidationError,
 } from "@getpaseo/workflows";
-import { validateWorkflowIR } from "@getpaseo/workflows/ir";
+import { validateWorkflowIR, type TriggerIR } from "@getpaseo/workflows/ir";
 import type { Logger } from "pino";
 import { NormalizedGitHubEventSchema, type NormalizedGitHubEvent } from "../auth/github-events.js";
 import type { JsonValue } from "../config/compiler.js";
@@ -151,12 +151,18 @@ export class WorkflowV2Engine {
     const normalized = await this.normalizeProviderEvent(database, event, ghEvent, ghSemanticEvent);
 
     if (event.source === "manual.run") {
-      const manualBinding = workflowIr.enabled ? workflowIr.on["manual.run"] : undefined;
-      return this.acceptManualTriggerEvent(database, event, normalized, workflowIr, manualBinding);
+      const manualTrigger = workflowIr.enabled
+        ? workflowIr.on.find((trigger) => trigger.event === "manual.run")
+        : undefined;
+      return this.acceptManualTriggerEvent(database, event, normalized, workflowIr, manualTrigger);
     }
 
-    const matchedBinding = resolveMatchingBinding(workflowIr, event.source, ghSemanticEvent);
-    if (matchedBinding === undefined) {
+    const candidates = workflowIr.enabled
+      ? workflowIr.on.filter(
+          (trigger) => trigger.event === event.source || trigger.event === ghSemanticEvent,
+        )
+      : [];
+    if (candidates.length === 0) {
       await database.markProviderEventDropped(
         event.providerEventReceiptId,
         "no_trigger_for_source",
@@ -164,17 +170,22 @@ export class WorkflowV2Engine {
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
-    const dropReason = matchBindingOrDropReason({
-      workflowId: workflowIr.id,
-      matchedEventName: matchedBinding.eventName,
-      binding: matchedBinding.binding,
-      event: normalized,
-      ghEvent,
-      connectionId: event.connectionId,
-      integrations: this.integrations,
-    });
-    if (dropReason !== undefined) {
-      await database.markProviderEventDropped(event.providerEventReceiptId, dropReason);
+    const matchedTrigger = candidates.find(
+      (trigger) =>
+        matchTriggerOrDropReason({
+          workflowId: workflowIr.id,
+          trigger,
+          event: normalized,
+          ghEvent,
+          connectionId: event.connectionId,
+          integrations: this.integrations,
+        }) === undefined,
+    );
+    if (matchedTrigger === undefined) {
+      await database.markProviderEventDropped(
+        event.providerEventReceiptId,
+        "trigger_filters_rejected",
+      );
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
@@ -202,6 +213,7 @@ export class WorkflowV2Engine {
         },
       },
       workflowIr,
+      matchedTrigger.next,
       normalized,
       resolveInputsWithDefaults(workflowIr, {}),
       event.providerEventReceiptId,
@@ -314,13 +326,13 @@ export class WorkflowV2Engine {
     event: DurableProviderEvent,
     normalized: NormalizedIntegrationEvent,
     workflowIr: WorkflowIR,
-    binding: WorkflowIR["on"][string] | undefined,
+    trigger: TriggerIR | undefined,
   ): Promise<TriggerDispatchOutcome> {
     const payload = isRecord(event.payload) ? event.payload : {};
     const requestedTrigger =
       typeof payload["trigger"] === "string" ? payload["trigger"] : undefined;
     if (
-      binding === undefined ||
+      trigger === undefined ||
       (requestedTrigger !== undefined && requestedTrigger !== workflowIr.id)
     ) {
       await database.markProviderEventDropped(
@@ -363,6 +375,7 @@ export class WorkflowV2Engine {
         outputContext: { provider: "manual" },
       },
       workflowIr,
+      trigger.next,
       invocation.prompt === undefined ? normalized : { ...normalized, prompt: invocation.prompt },
       invocation.inputs,
       event.providerEventReceiptId,
@@ -378,6 +391,7 @@ export class WorkflowV2Engine {
     database: Database,
     scope: HubWorkflowStoreScope,
     workflowIr: WorkflowIR,
+    initialState: string,
     event: NormalizedIntegrationEvent,
     inputs: Readonly<Record<string, WorkflowJsonValue>>,
     providerEventReceiptId: string,
@@ -391,7 +405,7 @@ export class WorkflowV2Engine {
     const now = this.now();
     const accepted = await scopedStore.acceptRun({
       workflowId: workflowIr.id,
-      initialState: workflowIr.initial,
+      initialState,
       ...(subjectKey === undefined ? {} : { subjectKey }),
       subjectData,
       ...(workflowIr.subject?.onConflict === undefined
@@ -757,7 +771,14 @@ export class WorkflowV2Engine {
     }
 
     // No active running attempt: advance the accepted running run natively via @getpaseo/workflows.
-    await this.advanceAcceptedRun(database, run, workflowIr, scopedStore, runner);
+    const scopedEngine = this.createScopedEngine(
+      database,
+      scopedStore,
+      [workflowIr],
+      runner,
+      run.organizationId,
+    );
+    await scopedEngine.advance(run.id);
     if (await this.settleDispatchErrors(database, dispatchErrors, run.id)) {
       return;
     }
@@ -1020,46 +1041,6 @@ export class WorkflowV2Engine {
       executionId: executionIdForEngine,
       error,
       ...(decodeEntitlementDenialFailureReason(error) === undefined ? {} : { retryable: false }),
-    });
-  }
-
-  /**
-   * Advances an already-accepted `"running"` run through `@getpaseo/workflows` without faking
-   * `loadRun` state: `start()` calls `acceptRun` once to obtain the existing snapshot and then
-   * drives `advanceRun(runId)` natively against real DB state.
-   */
-  private async advanceAcceptedRun(
-    database: Database,
-    run: AcceptedTriggerRunRecord,
-    workflowIr: WorkflowIR,
-    scopedStore: HubWorkflowStoreContract,
-    runner: HubAgentRunner,
-  ): Promise<void> {
-    const existing = await scopedStore.loadRun(run.id);
-    if (existing === undefined || existing.status !== "running") return;
-    let handedOff = false;
-    const startStore = delegateWorkflowStore(scopedStore, {
-      acceptRun: async (input) => {
-        if (!handedOff && input.workflowId === existing.workflowId) {
-          handedOff = true;
-          return { action: "started", run: existing };
-        }
-        return scopedStore.acceptRun(input);
-      },
-    });
-    const scopedEngine = this.createScopedEngine(
-      database,
-      startStore,
-      [workflowIr],
-      runner,
-      run.organizationId,
-    );
-    await scopedEngine.start({
-      workflowId: workflowIr.id,
-      inputs: existing.inputs,
-      ...(existing.event === undefined ? {} : { event: existing.event }),
-      ...(existing.subjectKey === undefined ? {} : { subjectKey: existing.subjectKey }),
-      subjectData: existing.subjectData,
     });
   }
 
@@ -1375,21 +1356,6 @@ function extractActor(
   return undefined;
 }
 
-function resolveMatchingBinding(
-  workflowIr: WorkflowIR,
-  source: string,
-  semanticEvent: string | undefined,
-): { eventName: string; binding: WorkflowIR["on"][string] } | undefined {
-  if (!workflowIr.enabled) return undefined;
-  if (workflowIr.on[source] !== undefined) {
-    return { eventName: source, binding: workflowIr.on[source] };
-  }
-  if (semanticEvent !== undefined && workflowIr.on[semanticEvent] !== undefined) {
-    return { eventName: semanticEvent, binding: workflowIr.on[semanticEvent] };
-  }
-  return undefined;
-}
-
 function parseNormalizedGitHubEvent(
   event: DurableProviderEvent,
 ): NormalizedGitHubEvent | undefined {
@@ -1397,26 +1363,24 @@ function parseNormalizedGitHubEvent(
   return parsed.success ? parsed.data : undefined;
 }
 
-function matchBindingOrDropReason(input: {
+function matchTriggerOrDropReason(input: {
   readonly workflowId: string;
-  readonly matchedEventName: string;
-  readonly binding: WorkflowIR["on"][string];
+  readonly trigger: TriggerIR;
   readonly event: NormalizedIntegrationEvent;
   readonly ghEvent: NormalizedGitHubEvent | undefined;
   readonly connectionId: string | null;
   readonly integrations: readonly HubWorkflowIntegration[];
 }): ProviderEventDropReasonCode | undefined {
-  const { workflowId, matchedEventName, binding, event, ghEvent, connectionId, integrations } =
-    input;
-  if (binding.connection !== undefined && binding.connection !== event.connection) {
+  const { workflowId, trigger, event, ghEvent, connectionId, integrations } = input;
+  if (trigger.connection !== undefined && trigger.connection !== event.connection) {
     return "trigger_filters_rejected";
   }
-  const filters = binding.filters;
-  const dotIdx = matchedEventName.indexOf(".");
+  const filters = trigger.filters;
+  const dotIdx = trigger.event.indexOf(".");
   if (dotIdx > 0) {
-    const integrationId = matchedEventName.slice(0, dotIdx);
+    const integrationId = trigger.event.slice(0, dotIdx);
     const integration = integrations.find((item) => item.id === integrationId);
-    const triggerSpec = integration?.triggers?.[matchedEventName];
+    const triggerSpec = integration?.triggers?.[trigger.event];
     if (triggerSpec?.matchFilters !== undefined) {
       return triggerSpec.matchFilters(event, filters ?? {})
         ? undefined
@@ -1440,7 +1404,7 @@ function matchBindingOrDropReason(input: {
       triggers: [
         {
           name: workflowId,
-          on: matchedEventName,
+          on: trigger.event,
           filters: parsedFilter.data,
         },
       ],

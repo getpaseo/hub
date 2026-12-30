@@ -5,7 +5,6 @@ import { activityQuery } from "../activity/query-contract.js";
 import { parseProjectConfiguration, ProjectConfigurationStore } from "../configuration/store.js";
 import { createDaemonModule } from "../daemons/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
-import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
 import {
   createGitHubTriggerProvider,
@@ -17,24 +16,8 @@ import { authorityWithoutCredentials, fakeDaemonConnection } from "../test-utils
 import {
   connectGitHub,
   createWorkflowV2Fixture,
-  type WorkflowV2Fixture,
+  recordLaunches,
 } from "../test-utils/workflow-v2-fixture.js";
-
-/** Answers each machine launch with the fixture's execution for that step and keeps the intents. */
-function recordLaunches(fx: WorkflowV2Fixture) {
-  const launched: LaunchMachineIntent[] = [];
-  return {
-    launched,
-    dispatchLaunchMachineIntent: async (intent: LaunchMachineIntent) => {
-      assert.ok(intent.workflowStepRunId !== undefined);
-      launched.push(intent);
-      const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
-        intent.workflowStepRunId,
-      );
-      return { execution };
-    },
-  };
-}
 
 async function createPGliteFixture() {
   return { ...(await createWorkflowV2Fixture()), now: new Date("2026-10-01T12:00:00.000Z") };
@@ -55,8 +38,8 @@ run:
 const V2_TWO_STATE_YAML = `version: 2
 name: two-step-v2
 on:
-  manual.run: {}
-initial: open_pr
+  - event: manual.run
+    next: open_pr
 states:
   open_pr:
     kind: agent
@@ -448,8 +431,8 @@ describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
       const loopingYaml = `version: 2
 name: loop-test-v2
 on:
-  manual.run: {}
-initial: fix
+  - event: manual.run
+    next: fix
 states:
   fix:
     kind: agent
@@ -541,11 +524,11 @@ states:
       ) => `version: 2
 name: ${name}
 on:
-  manual.run: {}
+  - event: manual.run
+    next: work
 subject:
   key: "issue-\${{ event.issue_number }}"
   on_conflict: ${policy}
-initial: work
 states:
   work:
     kind: agent
@@ -689,7 +672,7 @@ states:
           fx.triggerStore.validate(`version: 2
 name: bad-shorthand
 on:
-  manual.run: {}
+  - event: manual.run
 run:
   target:
     daemon: devbox
@@ -707,8 +690,8 @@ run:
           fx.triggerStore.validate(`version: 2
 name: bad-cwd
 on:
-  manual.run: {}
-initial: a
+  - event: manual.run
+    next: a
 states:
   a:
     kind: agent
@@ -731,8 +714,8 @@ states:
           fx.triggerStore.validate(`version: 2
 name: bad-daemon
 on:
-  manual.run: {}
-initial: a
+  - event: manual.run
+    next: a
 states:
   a:
     kind: agent
@@ -755,8 +738,8 @@ states:
           fx.triggerStore.validate(`version: 2
 name: bad-schedule
 on:
-  schedule.tick: {}
-initial: a
+  - event: schedule.tick
+    next: a
 states:
   a:
     kind: agent
@@ -779,8 +762,8 @@ states:
           fx.triggerStore.validate(`version: 2
 name: bad-webhook
 on:
-  webhook.received: {}
-initial: a
+  - event: webhook.received
+    next: a
 states:
   a:
     kind: agent
@@ -804,8 +787,8 @@ states:
             fx.triggerStore.validate(`version: 2
 name: bad-${unsupportedEvent.replace(".", "-")}
 on:
-  ${unsupportedEvent}: {}
-initial: a
+  - event: ${unsupportedEvent}
+    next: a
 states:
   a:
     kind: agent
@@ -829,13 +812,13 @@ states:
           fx.triggerStore.validate(`version: 2
 name: bad-filter-typo
 on:
-  github.issue_label_added:
+  - event: github.issue_label_added
     filters:
       from_users:
         - "*"
       lables:
         - bug
-initial: a
+    next: a
 states:
   a:
     kind: agent
@@ -858,10 +841,10 @@ states:
           fx.triggerStore.validate(`version: 2
 name: bad-filter-shape
 on:
-  github.issue_label_added:
+  - event: github.issue_label_added
     filters:
       labels: bug
-initial: a
+    next: a
 states:
   a:
     kind: agent
@@ -884,8 +867,8 @@ states:
         await fx.triggerStore.validate(`version: 2
 name: missing-agent-provider
 on:
-  manual.run: {}
-initial: a
+  - event: manual.run
+    next: a
 states:
   a:
     kind: agent
@@ -913,8 +896,8 @@ states:
         await fx.triggerStore.validate(`version: 2
 name: bad-continuation-mode
 on:
-  manual.run: {}
-initial: a
+  - event: manual.run
+    next: a
 states:
   a:
     kind: agent
@@ -966,12 +949,12 @@ states:
       const closedByDefaultYaml = `version: 2
 name: gh-closed-default
 on:
-  github.issue_label_added:
+  - event: github.issue_label_added
     connection: acme-gh
     filters:
       repo: acme/app
       label: factory-v2
-initial: triage
+    next: triage
 states:
   triage:
     kind: agent
@@ -993,14 +976,14 @@ states:
       const githubV2Yaml = `version: 2
 name: gh-label-v2
 on:
-  github.issue_label_added:
+  - event: github.issue_label_added
     connection: acme-gh
     filters:
       repo: acme/app
       label: factory-v2
       from_users:
         - alice
-initial: triage
+    next: triage
 states:
   triage:
     kind: agent
@@ -1125,7 +1108,7 @@ states:
       const ownerOnlyYaml = `version: 2
 name: gh-owner-title-v2
 on:
-  github.issue_label_added:
+  - event: github.issue_label_added
     connection: acme-gh
     filters:
       repo: acme/app
@@ -1134,7 +1117,7 @@ on:
         - OWNER
       pattern: "[paseo]"
       contains: "Ship v2"
-initial: triage
+    next: triage
 states:
   triage:
     kind: agent
@@ -1238,11 +1221,11 @@ states:
       const cancelYaml = `version: 2
 name: live-cancel-v2
 on:
-  manual.run: {}
+  - event: manual.run
+    next: work
 subject:
   key: "pr-\${{ event.pr_number }}"
   on_conflict: cancel_previous
-initial: work
 states:
   work:
     kind: agent
@@ -1388,11 +1371,11 @@ states:
       const cancelYaml = `version: 2
 name: replay-safe-v2
 on:
-  manual.run: {}
+  - event: manual.run
+    next: work
 subject:
   key: "issue-\${{ event.issue_number }}"
   on_conflict: cancel_previous
-initial: work
 states:
   work:
     kind: agent
@@ -1455,11 +1438,11 @@ states:
       const cancelYaml = `version: 2
 name: cas-guard-v2
 on:
-  manual.run: {}
+  - event: manual.run
+    next: step_a
 subject:
   key: "issue-\${{ event.issue_number }}"
   on_conflict: cancel_previous
-initial: step_a
 states:
   step_a:
     kind: agent
@@ -1565,11 +1548,11 @@ states:
       const queueYaml = `version: 2
 name: deadline-dequeue-v2
 on:
-  manual.run: {}
+  - event: manual.run
+    next: work
 subject:
   key: "issue-\${{ event.issue_number }}"
   on_conflict: queue
-initial: work
 states:
   work:
     kind: agent
@@ -1685,7 +1668,8 @@ states:
 name: manual-inputs-v2
 max_runtime: 1h
 on:
-  manual.run: {}
+  - event: manual.run
+    next: triage
 inputs:
   issue_number:
     type: number
@@ -1698,7 +1682,6 @@ values:
 subject:
   key: "issue-\${{ values.issue }}"
   on_conflict: ignore
-initial: triage
 states:
   triage:
     kind: agent
@@ -1819,14 +1802,14 @@ states:
     const yaml = `version: 2
 name: ${name}
 on:
-  github.issue_label_added:
+  - event: github.issue_label_added
     connection: getpaseo
     filters:
       repo: getpaseo/paseo
       label: triage
       from_users:
         - alice
-initial: triage
+    next: triage
 states:
   triage:
     kind: agent
