@@ -43,7 +43,9 @@ export function configuredTriggerEvents(
 ): readonly string[] {
   if (revision === undefined) return [];
   if (format === "workflow_v2") {
-    return revision.workflowIr !== null ? Object.keys(revision.workflowIr.on) : [];
+    return revision.workflowIr !== null
+      ? [...new Set(revision.workflowIr.on.map((trigger) => trigger.event))]
+      : [];
   }
   if (format === "legacy_multistep") {
     const inline = /^on:\s+([a-z]+(?:\.[a-z_]+)+)\s*$/mu.exec(revision.yaml)?.[1];

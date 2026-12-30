@@ -24,11 +24,11 @@ import { connectGitHub, createWorkflowV2Fixture } from "../test-utils/workflow-v
 const AUTH_YAML = `version: 2
 name: auth-v2
 on:
-  manual.run: {}
+  - event: manual.run
+    next: work
 subject:
   key: "pr-\${{ event.pr_number }}"
   on_conflict: cancel_previous
-initial: work
 states:
   work:
     kind: agent

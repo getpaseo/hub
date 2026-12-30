@@ -51,6 +51,7 @@ import { createInvitationMailer } from "./invitations/index.js";
 import { composeEmailDelivery } from "./email/index.js";
 import { createAccountMailer } from "./auth/account-emails.js";
 import { migrateLegacyProjectTriggers } from "./triggers/migration.js";
+import { migrateLegacyWorkflowIrTriggers } from "./workflows/v2-migration.js";
 
 export function startProductionRuntime(): Promise<ApplicationRuntime> {
   return startApplication(createProductionRuntime);
@@ -82,6 +83,10 @@ async function createProductionRuntime(): Promise<ApplicationRuntime> {
     const migration = await migrateLegacyProjectTriggers(database);
     if (migration.projects > 0) {
       logger.info(migration, "migrated project configurations to organization triggers");
+    }
+    const workflowIrMigration = await migrateLegacyWorkflowIrTriggers(runtime);
+    if (workflowIrMigration.organizationRevisions > 0 || workflowIrMigration.projectRevisions > 0) {
+      logger.info(workflowIrMigration, "converted legacy workflow_ir trigger maps to lists");
     }
     const identity = await resolveHubIdentity(runtime, readPort());
     const entitlements = composeEntitlements(database, runtime);

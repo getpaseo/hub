@@ -3690,7 +3690,8 @@ class PgDatabase implements Database {
           `insert into organization_trigger_routes (
              organization_id, trigger_id, trigger_revision_id, provider,
              connection_id, resource_id, configured_event_name
-           ) values ($1, $2, $3, $4, $5, $6, $7)`,
+           ) values ($1, $2, $3, $4, $5, $6, $7)
+           on conflict do nothing`,
           [
             input.organizationId,
             trigger.id,
@@ -3741,7 +3742,8 @@ class PgDatabase implements Database {
           `insert into project_trigger_routes (
              organization_id, project_id, configuration_revision_id, provider,
              connection_id, resource_id, trigger_name
-           ) values ($1, $2, $3, $4, $5, $6, $7)`,
+           ) values ($1, $2, $3, $4, $5, $6, $7)
+           on conflict do nothing`,
           [
             input.organizationId,
             trigger.runtime_project_id,

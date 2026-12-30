@@ -232,8 +232,7 @@ async function acceptThenPromoteQueuedRun(
 /** A gate whose timeout ends the run `done`; a `failed` run means the timeout was misread. */
 const TIMED_GATE = compileWorkflowObject({
   name: "wf-timed",
-  on: { "manual.run": {} },
-  initial: "step_a",
+  on: [{ event: "manual.run", next: "step_a" }],
   states: {
     step_a: {
       kind: "gate",
@@ -249,8 +248,7 @@ const TIMED_GATE = compileWorkflowObject({
 /** A step whose condition never holds, so the engine records it as skipped. */
 const SKIPPED_STEP = compileWorkflowObject({
   name: "wf-skipped",
-  on: { "manual.run": {} },
-  initial: "step_a",
+  on: [{ event: "manual.run", next: "step_a" }],
   states: {
     step_a: {
       kind: "gate",

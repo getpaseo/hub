@@ -48,8 +48,8 @@ function retryWorkflowYaml(options: {
   return `version: 2
 name: retryable
 on:
-  manual.run: {}
-initial: work
+  - event: manual.run
+    next: work
 states:
 ${stepLines.join("\n")}
   escalate:
@@ -595,8 +595,8 @@ describe("v2 workflow step retry", () => {
     const yaml = `version: 2
 name: retryable
 on:
-  manual.run: {}
-initial: build
+  - event: manual.run
+    next: build
 states:
   build:
     kind: agent

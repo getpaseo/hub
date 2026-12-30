@@ -3224,7 +3224,14 @@ class MemoryDatabase implements Database {
     };
     this.organizationTriggerRevisions.set(revision.id, revision);
     this.organizationTriggers.set(trigger.id, trigger);
-    this.organizationTriggerRoutes.set(trigger.id, [...input.routes]);
+    this.organizationTriggerRoutes.set(
+      trigger.id,
+      dedupeByKey(
+        input.routes,
+        (route) =>
+          `${route.provider}:${route.connectionId}:${route.resourceId ?? ""}:${route.configuredEventName}`,
+      ),
+    );
     const runtimeRevision = await this.insertProjectConfigurationRevision({
       projectId: runtimeProjectId,
       sourceKind: input.sourceKind,
@@ -3242,15 +3249,19 @@ class MemoryDatabase implements Database {
     await this.activateProjectConfigurationRevision(
       runtimeProjectId,
       runtimeRevision.id,
-      input.routes.map((route) => ({
-        provider: route.provider,
-        connectionId: route.connectionId,
-        resourceId: route.resourceId,
-        triggerName:
-          configuration?.triggers.find(({ on }) => on === route.configuredEventName)?.name ??
-          configuration?.triggers[0]?.name ??
-          input.name,
-      })),
+      dedupeByKey(
+        input.routes.map((route) => ({
+          provider: route.provider,
+          connectionId: route.connectionId,
+          resourceId: route.resourceId,
+          triggerName:
+            configuration?.triggers.find(({ on }) => on === route.configuredEventName)?.name ??
+            configuration?.triggers[0]?.name ??
+            input.name,
+        })),
+        (route) =>
+          `${route.provider}:${route.connectionId}:${route.resourceId ?? ""}:${route.triggerName}`,
+      ),
     );
     return { trigger };
   }
@@ -4244,4 +4255,16 @@ function attachmentSourceKey(
   sourceId: string,
 ): string {
   return `${providerEventReceiptId}:${provider}:${sourceId}`;
+}
+
+function dedupeByKey<T>(items: readonly T[], keyOf: (item: T) => string): T[] {
+  const seen = new Set<string>();
+  const result: T[] = [];
+  for (const item of items) {
+    const key = keyOf(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(item);
+  }
+  return result;
 }

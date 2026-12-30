@@ -110,8 +110,8 @@ export function compileWorkflowV2Document(
     workflowIr,
     options.enforceAbsoluteCwd !== false,
   );
-  if (Object.keys(workflowIr.on).length === 0) {
-    issues.push({ path: ["on"], message: "at least one event is required" });
+  if (workflowIr.on.length === 0) {
+    issues.push({ path: ["on"], message: "at least one trigger is required" });
   }
   collectV2EventBindingIssues(workflowIr.on, issues);
   const githubConnections = [
@@ -122,17 +122,11 @@ export function compileWorkflowV2Document(
     throw new TriggerDocumentError(issues);
   }
 
-  const eventBindings: CompiledWorkflowV2EventBinding[] = [];
-  for (const [eventName, binding] of Object.entries(workflowIr.on)) {
-    const entry: {
-      eventName: string;
-      connection?: string;
-      filters?: Readonly<Record<string, unknown>>;
-    } = { eventName };
-    if (binding.connection !== undefined) entry.connection = binding.connection;
-    if (binding.filters !== undefined) entry.filters = binding.filters;
-    eventBindings.push(entry);
-  }
+  const eventBindings: CompiledWorkflowV2EventBinding[] = workflowIr.on.map((trigger) => ({
+    eventName: trigger.event,
+    ...(trigger.connection === undefined ? {} : { connection: trigger.connection }),
+    ...(trigger.filters === undefined ? {} : { filters: trigger.filters }),
+  }));
 
   return {
     name: workflowIr.id,
@@ -185,13 +179,18 @@ function validateV2Envelope(raw: Record<string, unknown>): void {
   if (raw["run"] !== undefined) {
     issues.push({
       path: ["run"],
-      message: 'version: 2 workflows require "initial" and "states" (not "run")',
+      message: 'version: 2 workflows require "on" triggers with "next" and "states" (not "run")',
     });
   }
-  if (typeof raw["initial"] !== "string" || raw["initial"].trim().length === 0) {
+  if (!Array.isArray(raw["on"])) {
     issues.push({
-      path: ["initial"],
-      message: 'version: 2 workflows require a non-empty "initial" state',
+      path: ["on"],
+      message: '"on" must be a list of triggers, each with an "event"',
+    });
+  } else if (raw["on"].length === 0) {
+    issues.push({
+      path: ["on"],
+      message: "at least one trigger is required",
     });
   }
   const rawStates = raw["states"] ?? raw["steps"];
@@ -358,22 +357,24 @@ function isSupportedV2TriggerEvent(eventName: string): boolean {
 }
 
 function collectV2EventBindingIssues(
-  bindings: WorkflowIR["on"],
+  triggers: WorkflowIR["on"],
   issues: TriggerDocumentIssue[],
 ): void {
-  for (const [eventName, binding] of Object.entries(bindings)) {
-    if (!isSupportedV2TriggerEvent(eventName)) {
+  for (let index = 0; index < triggers.length; index += 1) {
+    const trigger = triggers[index]!;
+    if (!isSupportedV2TriggerEvent(trigger.event)) {
       issues.push({
-        path: ["on", eventName],
-        message: `"${eventName}" triggers are not supported in version: 2 workflows yet (supported: manual.run, github.*)`,
+        path: ["on", index],
+        message: `"${trigger.event}" triggers are not supported in version: 2 workflows yet (supported: manual.run, github.*)`,
       });
       continue;
     }
-    collectV2FilterIssues(eventName, binding.filters, issues);
+    collectV2FilterIssues(index, trigger.event, trigger.filters, issues);
   }
 }
 
 function collectV2FilterIssues(
+  index: number,
   eventName: string,
   filters: Readonly<Record<string, unknown>> | undefined,
   issues: TriggerDocumentIssue[],
@@ -381,7 +382,7 @@ function collectV2FilterIssues(
   if (eventName === "manual.run") {
     if (filters !== undefined && Object.keys(filters).length > 0) {
       issues.push({
-        path: ["on", eventName, "filters"],
+        path: ["on", index, "filters"],
         message: "manual.run triggers do not accept filters",
       });
     }
@@ -391,7 +392,7 @@ function collectV2FilterIssues(
   if (!parsed.success) {
     for (const issue of parsed.error.issues) {
       issues.push({
-        path: ["on", eventName, "filters", ...issue.path.map((segment) => String(segment))],
+        path: ["on", index, "filters", ...issue.path.map((segment) => String(segment))],
         message: issue.message,
       });
     }
@@ -399,13 +400,13 @@ function collectV2FilterIssues(
   }
   if (parsed.data.author_associations !== undefined && !reportsAuthorAssociation(eventName)) {
     issues.push({
-      path: ["on", eventName, "filters", "author_associations"],
+      path: ["on", index, "filters", "author_associations"],
       message: `filters.author_associations is not available for ${eventName}`,
     });
   }
   if (parsed.data.from_users === undefined && parsed.data.author_associations === undefined) {
     issues.push({
-      path: ["on", eventName, "filters"],
+      path: ["on", index, "filters"],
       message: `${eventName} requires a non-empty filters.from_users or filters.author_associations allowlist`,
     });
   }
@@ -416,7 +417,8 @@ function parseErrorPath(path: string): readonly (string | number)[] {
   return path
     .replace(/^\$\.?/u, "")
     .split(".")
-    .filter((segment) => segment.length > 0);
+    .filter((segment) => segment.length > 0)
+    .map((segment) => (/^\d+$/u.test(segment) ? Number(segment) : segment));
 }
 
 function collectV2IntegrationStepConnectionsAndIssues(

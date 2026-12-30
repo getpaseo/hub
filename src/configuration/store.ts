@@ -680,8 +680,8 @@ export async function resolveWorkflowV2ConfigurationForOrganization(
   }[] = [];
   const issues: { path: readonly (string | number)[]; message: string }[] = [];
 
-  for (const event of input.events) {
-    const result = await resolveWorkflowV2EventRoute(database, organizationId, usage, event);
+  for (const [index, event] of input.events.entries()) {
+    const result = await resolveWorkflowV2EventRoute(database, organizationId, usage, event, index);
     routes.push(...result.routes);
     issues.push(...result.issues);
   }
@@ -727,6 +727,7 @@ async function resolveWorkflowV2EventRoute(
   organizationId: string,
   usage: Awaited<ReturnType<Database["organizationConnectionUsage"]>>,
   event: CompiledWorkflowV2EventBinding,
+  index: number,
 ): Promise<{
   routes: {
     provider: ConnectionProvider;
@@ -747,7 +748,7 @@ async function resolveWorkflowV2EventRoute(
       routes: [],
       issues: [
         {
-          path: ["on", event.eventName, "connection"],
+          path: ["on", index, "connection"],
           message: `"${event.connection}" does not match any ${providerLabel(provider)} connection (${formatConnectionCandidates(provider, usage[provider])})`,
         },
       ],
@@ -766,7 +767,7 @@ async function resolveWorkflowV2EventRoute(
         routes: [],
         issues: [
           {
-            path: ["on", event.eventName, "filters", resourceField(provider)],
+            path: ["on", index, "filters", resourceField(provider)],
             message: `"${authored}" does not match any ${resourceLabel(provider)} (${await formatResourceCandidates(
               database,
               organizationId,

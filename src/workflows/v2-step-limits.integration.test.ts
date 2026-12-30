@@ -21,11 +21,11 @@ function workflowYaml({ limits, revision = "one", maxRuntime }: LimitedWorkflow)
   return `version: 2
 name: limited
 on:
-  manual.run: {}
+  - event: manual.run
+    next: work
 ${maxRuntime === undefined ? "" : `max_runtime: ${maxRuntime}\n`}subject:
   key: "pr-\${{ event.pr_number }}"
   on_conflict: cancel_previous
-initial: work
 states:
   work:
     kind: agent
