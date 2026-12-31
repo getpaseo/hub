@@ -10,7 +10,10 @@ const stripeSecretKeySchema = z
   .string()
   .trim()
   .min(1, "STRIPE_SECRET_KEY must not be blank")
-  .refine((value) => value.startsWith("sk_"), 'STRIPE_SECRET_KEY must start with "sk_"');
+  .refine(
+    (value) => value.startsWith("sk_") || value.startsWith("rk_"),
+    'STRIPE_SECRET_KEY must start with "sk_" or "rk_"',
+  );
 
 const stripeWebhookSecretSchema = z
   .string()
