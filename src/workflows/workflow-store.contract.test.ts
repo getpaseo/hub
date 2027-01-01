@@ -14,7 +14,9 @@ import {
   embeddedDatabaseRuntime,
   postgresDatabaseRuntime,
 } from "../db/runtime/index.js";
-import type { Database } from "../db/types.js";
+import type { Database, TriggerRunRecord, WorkflowStepRunRecord } from "../db/types.js";
+import { HubWorkflowStore } from "./hub-store.js";
+import { MemoryWorkflowStore } from "./memory-store.js";
 
 interface ContractFixture {
   readonly database: Database;
@@ -1061,14 +1063,81 @@ function registerWorkflowStoreContractSuite(
             now: t0,
           });
           assert.equal(refused.status, "cancelled");
+          assert.equal(refused.attempt, 0);
           const after = await run.store.loadRun(run.runId);
           assert.equal(after?.status, terminalStatus);
           assert.deepEqual(after.loopCounts, {});
+          assert.equal(after.attempts[0]?.attempt, 0);
           assert.deepEqual(
             await run.store.listSuspendedWaits("pending", { includePaused: true }),
             [],
           );
         }
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("persists attemptVisits when a refused attempt has a visit override", async () => {
+      const fx = await createFixture();
+      try {
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const t1 = new Date(t0.getTime() + 1_000);
+        const t2 = new Date(t0.getTime() + 2_000);
+        const park = {
+          kind: "pending",
+          reason: "step_retry_backoff",
+          wakeAt: new Date(t1.getTime() + 30_000),
+        } as const;
+        const run = await acceptLimitedRun(fx, "retry-refuse-visit", t0);
+
+        const first = await run.begin({ concurrency: 1 }, t0);
+        assert.equal(first.attempt, 1);
+        await run.store.completeStepAttempt({
+          runId: run.runId,
+          attemptId: first.id,
+          status: "failed",
+          error: "agent_interrupted",
+          now: t1,
+        });
+        await run.store.transitionRun({
+          runId: run.runId,
+          status: "paused",
+          pausedFromStatus: "running",
+          now: t1,
+        });
+
+        const refusedSecond = await run.store.beginStepAttempt({
+          runId: run.runId,
+          stepId: "step_a",
+          incrementLoop: false,
+          park,
+          now: t1,
+        });
+        const refusedThird = await run.store.beginStepAttempt({
+          runId: run.runId,
+          stepId: "step_a",
+          incrementLoop: false,
+          limits: { concurrency: 1 },
+          now: t2,
+        });
+
+        assert.equal(refusedSecond.status, "cancelled");
+        assert.equal(refusedSecond.attempt, 1);
+        assert.equal(refusedThird.status, "cancelled");
+        assert.equal(refusedThird.attempt, 1);
+
+        const reloaded = await run.store.loadRun(run.runId);
+        assert.equal(reloaded?.status, "paused");
+        assert.deepEqual(reloaded.loopCounts, { step_a: 1 });
+        assert.deepEqual(
+          reloaded.attempts.map((a) => ({ id: a.id, attempt: a.attempt, status: a.status })),
+          [
+            { id: first.id, attempt: 1, status: "failed" },
+            { id: refusedSecond.id, attempt: 1, status: "cancelled" },
+            { id: refusedThird.id, attempt: 1, status: "cancelled" },
+          ],
+        );
       } finally {
         await fx.close();
       }
@@ -1127,6 +1196,221 @@ function registerWorkflowStoreContractSuite(
 
 registerWorkflowStoreContractSuite("MemoryWorkflowStore", createMemoryFixture);
 registerWorkflowStoreContractSuite("HubWorkflowStore / PGlite", createPGliteFixture);
+
+describe("WorkflowStore admitAttempt invariant on unlimited steps", () => {
+  const nonLiveCases = [
+    { dbStatus: "paused", expectedStatus: "paused", expectedReason: "paused" },
+    { dbStatus: "cancelled", expectedStatus: "cancelled", expectedReason: "user_cancelled" },
+    { dbStatus: "succeeded", expectedStatus: "done", expectedReason: "done" },
+    { dbStatus: "failed", expectedStatus: "failed", expectedReason: "boom" },
+    { dbStatus: "timed_out", expectedStatus: "failed", expectedReason: "whole_run_timeout" },
+  ] as const;
+
+  it("refuses non-live runs in MemoryWorkflowStore when limits or now are omitted", async () => {
+    const t0 = new Date("2026-10-01T12:00:00.000Z");
+    const triggerRuns = new Map<string, TriggerRunRecord>();
+    const workflowStepRuns = new Map<string, WorkflowStepRunRecord>();
+    const store = new MemoryWorkflowStore({
+      triggerRuns,
+      workflowStepRuns,
+      workflowWakeups: new Map(),
+      scope: {
+        organizationId: "org_mem",
+        projectId: "proj_mem",
+        configurationRevisionId: "rev_mem",
+      },
+    });
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- exercises the private admission invariant directly because public callers guard status ahead of it
+    const memStore = store as unknown as {
+      admitAttempt(
+        run: TriggerRunRecord,
+        step: WorkflowStepRunRecord,
+        options: { readonly limits?: StepLimitsIR },
+        now: Date | undefined,
+      ): { status: string; error?: string };
+    };
+    const admitAttempt = memStore.admitAttempt.bind(store);
+
+    for (const testCase of nonLiveCases) {
+      for (const now of [t0, undefined]) {
+        const accepted = await store.acceptRun({
+          workflowId: "wf-unlimited",
+          initialState: "step_a",
+          subjectData: {},
+          onConflict: "ignore",
+          inputs: {},
+          now: t0,
+        });
+        assert.equal(accepted.action, "started");
+        const runId = accepted.run.id;
+        await store.transitionRun({
+          runId,
+          status: testCase.expectedStatus,
+          ...(testCase.dbStatus === "paused" ? { pausedFromStatus: "running" as const } : {}),
+          ...(testCase.dbStatus === "cancelled" ||
+          testCase.dbStatus === "failed" ||
+          testCase.dbStatus === "timed_out"
+            ? { terminalReason: testCase.expectedReason }
+            : {}),
+          now: t0,
+        });
+        if (testCase.dbStatus === "timed_out") {
+          const existing = triggerRuns.get(runId);
+          assert.ok(existing?.outcome === "accepted");
+          triggerRuns.set(runId, { ...existing, status: "timed_out" });
+        }
+
+        const step: WorkflowStepRunRecord = {
+          id: randomUUID(),
+          triggerRunId: runId,
+          stepId: "step_a",
+          attempt: 1,
+          ordinal: 0,
+          status: "waiting",
+          executionId: randomUUID(),
+          agentExecutionId: null,
+          outcome: null,
+          output: null,
+          activeLeases: [],
+          failureReason: null,
+          deadlineKind: null,
+          deadlineAt: null,
+          idleDeadlineAt: null,
+          startedAt: null,
+          completedAt: null,
+          dispatchIntent: null,
+        };
+        workflowStepRuns.set(step.id, step);
+
+        const run = triggerRuns.get(runId);
+        assert.ok(run?.outcome === "accepted");
+        const result = admitAttempt(run, step, {}, now);
+        assert.equal(result.status, "cancelled");
+        assert.equal(result.error, testCase.expectedReason);
+        assert.equal(triggerRuns.get(runId)?.status, testCase.dbStatus);
+        assert.equal((await store.loadRun(runId))?.status, testCase.expectedStatus);
+      }
+    }
+  });
+
+  it("refuses non-live and concurrently-paused runs atomically in HubWorkflowStore when limits or now are omitted", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-hub-wf-admit-"));
+    tempDirs.push(dir);
+    const { runtime, locks } = await embeddedDatabaseRuntime(dir);
+    await runtime.migrate();
+    const database = createDatabase(runtime, locks);
+    try {
+      const t0 = new Date("2026-10-01T12:00:00.000Z");
+      const organizationId = `org_${randomUUID()}`;
+      await runtime.query(`insert into organization (id, name, slug) values ($1, 'Acme', $2)`, [
+        organizationId,
+        `acme-${randomUUID().slice(0, 8)}`,
+      ]);
+      const project = await database.createProject({
+        organizationId,
+        name: "PG Admit Project",
+        slug: "pg-admit-project",
+        createdByUserId: null,
+      });
+      const configurationRevisionId = await saveRevision(database, project.id);
+      const store = new HubWorkflowStore({
+        runtime,
+        locks,
+        scope: {
+          organizationId,
+          projectId: project.id,
+          configurationRevisionId,
+        },
+      });
+      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- exercises the private admission invariant and SQL guard directly because public callers guard status ahead of it
+      const pgStore = store as unknown as {
+        admitAttempt(
+          tx: unknown,
+          run: Record<string, unknown>,
+          step: Record<string, unknown>,
+          options: { readonly limits?: StepLimitsIR },
+          now: Date | undefined,
+        ): Promise<{ status: string; error?: string }>;
+      };
+      const admitAttempt = pgStore.admitAttempt.bind(store);
+
+      const createWaitingAttempt = async (dbStatus: string, reason?: string) => {
+        const accepted = await store.acceptRun({
+          workflowId: "wf-unlimited",
+          initialState: "step_a",
+          subjectData: {},
+          onConflict: "ignore",
+          inputs: {},
+          now: t0,
+        });
+        assert.equal(accepted.action, "started");
+        const runId = accepted.run.id;
+        const stepId = randomUUID();
+        const step = (
+          await runtime.query(
+            `insert into workflow_step_runs
+               (id, trigger_run_id, step_id, attempt, ordinal, execution_id, status, active_leases)
+             values ($1, $2, 'step_a', 1, 0, $3, 'waiting', '[]'::jsonb)
+             returning *`,
+            [stepId, runId, randomUUID()],
+          )
+        ).rows[0]!;
+        const liveRun = (await runtime.query(`select * from trigger_runs where id = $1`, [runId]))
+          .rows[0]!;
+        const updatedRun = (
+          await runtime.query(
+            `update trigger_runs
+             set status = $2,
+                 failure_reason = $3,
+                 state_data = case when $3::text is not null then jsonb_set(coalesce(state_data, '{}'::jsonb), '{terminalReason}', to_jsonb($3::text)) else state_data end
+             where id = $1
+             returning *`,
+            [runId, dbStatus, reason ?? null],
+          )
+        ).rows[0]!;
+        return { runId, liveRun, updatedRun, step };
+      };
+
+      for (const testCase of nonLiveCases) {
+        for (const now of [t0, undefined]) {
+          const reason =
+            testCase.dbStatus === "paused" || testCase.dbStatus === "succeeded"
+              ? undefined
+              : testCase.expectedReason;
+          const { runId, updatedRun, step } = await createWaitingAttempt(testCase.dbStatus, reason);
+          const result = await runtime.transaction((tx) =>
+            admitAttempt(tx, updatedRun, step, {}, now),
+          );
+          assert.equal(result.status, "cancelled");
+          assert.equal(result.error, testCase.expectedReason);
+          const persisted = (
+            await runtime.query<{ status: string }>(
+              `select status from trigger_runs where id = $1`,
+              [runId],
+            )
+          ).rows[0];
+          assert.equal(persisted?.status, testCase.dbStatus);
+        }
+      }
+
+      // Stale snapshot claiming the run is still 'running' while DB row is already 'paused'.
+      const stale = await createWaitingAttempt("paused");
+      const guarded = await runtime.transaction((tx) =>
+        admitAttempt(tx, stale.liveRun, stale.step, {}, t0),
+      );
+      assert.equal(guarded.status, "cancelled");
+      assert.equal(guarded.error, "paused");
+      const afterStale = (
+        await runtime.query<{ status: string }>(`select status from trigger_runs where id = $1`, [
+          stale.runId,
+        ])
+      ).rows[0];
+      assert.equal(afterStale?.status, "paused");
+    } finally {
+      await database.close();
+    }
+  });
+});
 
 // PGlite runs one transaction at a time, so only Postgres can show two admissions racing.
 describe("WorkflowStore step limits across Postgres connections", () => {

@@ -37,12 +37,13 @@ import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
 import { inputContext } from "./step-context.js";
 import {
-  decideAdmission,
+  decideLiveAdmission,
   paceWindowStart,
   placesFreed,
   refusalForAdmission,
   resumeTime,
   UNLIMITED_ADMISSION,
+  type AdmissionRunState,
   type StepUsage,
 } from "./step-limits.js";
 import {
@@ -143,6 +144,14 @@ function isActiveWorkflowStatus(status: WorkflowRunStatus): boolean {
 
 function readStateData(run: AcceptedTriggerRunRecord): StoredStateData {
   return structuredClone((run.stateData ?? {}) as StoredStateData);
+}
+
+function admissionRunState(run: AcceptedTriggerRunRecord): AdmissionRunState {
+  return {
+    status: mapRunStatusToWorkflow(run.status),
+    terminalReason: readStateData(run).terminalReason,
+    failureReason: run.failureReason,
+  };
 }
 
 /** Whose runs share a step's limits: every revision of one workflow in one project. */
@@ -359,24 +368,21 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       loops[input.stepId] = (loops[input.stepId] ?? 0) + 1;
     }
     const visit = loops[input.stepId] ?? 0;
-    const refusal = managed
-      ? refusalForAdmission(
-          {
-            status: mapRunStatusToWorkflow(run.status),
-            terminalReason: state.terminalReason,
-            failureReason: run.failureReason,
-          },
-          input.now,
-        )
-      : undefined;
-    if (refusal !== undefined) {
-      return this.refuseAttempt(saved, refusal.reason, refusal.at, visit);
-    }
-    state.updatedAt = input.now.toISOString();
+    const refusal = managed ? refusalForAdmission(admissionRunState(run), input.now) : undefined;
     const nextVisits = withAttemptVisit(state.attemptVisits, stepRowId, visit, nextAttemptNumber);
     if (nextVisits !== undefined) {
       state.attemptVisits = nextVisits;
     }
+    if (refusal !== undefined) {
+      if (nextVisits !== undefined) {
+        this.backing.triggerRuns.set(run.id, {
+          ...run,
+          stateData: toHubJsonRecord(state),
+        });
+      }
+      return this.refuseAttempt(saved, refusal.reason, refusal.at, visit);
+    }
+    state.updatedAt = input.now.toISOString();
     const counted: AcceptedTriggerRunRecord = {
       ...run,
       loopCounts: loops,
@@ -444,9 +450,9 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
   }
 
   /**
-   * The one way an attempt starts, new or resumed. An explicit `park` holds the attempt without
-   * starting it. With `limits`, one that is over a limit is parked, and one whose run has paused
-   * or ended is refused.
+   * The one way an attempt starts, new or resumed. One whose run has paused or ended is refused,
+   * even without `limits`. An explicit `park` holds the attempt without starting it. With
+   * `limits`, one that is over a limit is parked.
    */
   private admitAttempt(
     run: AcceptedTriggerRunRecord,
@@ -459,6 +465,11 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
   ): StepAttemptRecord {
     const { limits, park } = options;
     const visit = attemptVisit(run.stateData, step.id, step.attempt);
+    const at = now ?? new Date();
+    const refusal = refusalForAdmission(admissionRunState(run), at);
+    if (refusal !== undefined) {
+      return this.refuseAttempt(step, refusal.reason, refusal.at, visit);
+    }
     if (park !== undefined) {
       if (now === undefined) {
         throw new Error("cannot park step attempt without a timestamp");
@@ -468,19 +479,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     const admission =
       limits === undefined || now === undefined
         ? UNLIMITED_ADMISSION
-        : decideAdmission({
-            run: {
-              status: mapRunStatusToWorkflow(run.status),
-              terminalReason: readStateData(run).terminalReason,
-              failureReason: run.failureReason,
-            },
-            limits,
-            usage: this.readStepUsage(run, step, limits, now),
-            now,
-          });
-    if (admission.kind === "refuse") {
-      return this.refuseAttempt(step, admission.reason, admission.at, visit);
-    }
+        : decideLiveAdmission(limits, this.readStepUsage(run, step, limits, now), now);
     if (admission.kind === "park") {
       return this.parkAttempt(run, step, admission.wait, admission.at);
     }
