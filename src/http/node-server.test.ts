@@ -106,6 +106,52 @@ describe("trusted request origin metadata", () => {
     );
   });
 
+  it.each([
+    { name: "Host containing whitespace", options: {}, headers: { host: "bad host" } },
+    { name: "Host containing a path", options: {}, headers: { host: "hub.example.test/path" } },
+    {
+      name: "Host containing credentials",
+      options: {},
+      headers: { host: "user@hub.example.test" },
+    },
+    { name: "Host containing a query", options: {}, headers: { host: "hub.example.test?a=1" } },
+    { name: "Host with an out-of-range port", options: {}, headers: { host: "hub.test:99999" } },
+    {
+      name: "X-Forwarded-Host",
+      options: { trustProxy: true },
+      headers: { host: "hub.example.test", "x-forwarded-host": "bad host" },
+    },
+    {
+      name: "X-Forwarded-Proto",
+      options: { trustProxy: true },
+      headers: { host: "hub.example.test", "x-forwarded-proto": "ftp" },
+    },
+  ])(
+    "answers 400 without reporting a failure for a malformed $name",
+    async ({ options, headers }) => {
+      const stream = new FailureLogStream();
+      let handled = 0;
+      await withOriginServer(
+        () => {
+          handled += 1;
+          return new Response("ok");
+        },
+        { ...options, logger: createLogger(stream) },
+        async (send) => {
+          for (const path of ["/", "/api/v1/projects"]) {
+            assert.deepEqual(await send(path, headers), {
+              status: 400,
+              contentType: "text/plain; charset=utf-8",
+              body: "Bad Request",
+            });
+          }
+        },
+      );
+      assert.equal(handled, 0);
+      assert.deepEqual(stream.records(), []);
+    },
+  );
+
   it("constructs request.url with the trusted origin for CSRF checks behind TLS termination", async () => {
     await withOriginServer(
       csrfStatus,
@@ -642,14 +688,17 @@ async function observedRequest(
   );
 }
 
+interface ObservedResponse {
+  status: number;
+  contentType: string | undefined;
+  body: string;
+}
+
 async function withOriginServer<T>(
   handler: (request: Request) => Response | Promise<Response>,
   options: FetchRequestOptions,
   run: (
-    send: (
-      path: string,
-      headers: Record<string, string>,
-    ) => Promise<{ status: number; body: string }>,
+    send: (path: string, headers: Record<string, string>) => Promise<ObservedResponse>,
     port: number,
   ) => Promise<T>,
 ): Promise<T> {
@@ -659,7 +708,7 @@ async function withOriginServer<T>(
   if (address === null || typeof address === "string") throw new Error("server did not bind");
   try {
     const send = (path: string, headers: Record<string, string>) =>
-      new Promise<{ status: number; body: string }>((resolve, reject) => {
+      new Promise<ObservedResponse>((resolve, reject) => {
         const outgoing = httpRequest(
           { host: "127.0.0.1", port: address.port, path, headers },
           (incoming) => {
@@ -668,6 +717,7 @@ async function withOriginServer<T>(
             incoming.once("end", () =>
               resolve({
                 status: incoming.statusCode ?? 0,
+                contentType: incoming.headers["content-type"],
                 body: Buffer.concat(chunks).toString("utf8"),
               }),
             );
