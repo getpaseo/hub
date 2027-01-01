@@ -33,7 +33,6 @@ import type {
   DispatchLaunchMachineIntent,
   LaunchMachineIntent,
 } from "../dispatcher/launch-machine-intent.js";
-import { decodeEntitlementDenialFailureReason } from "../entitlements/denial.js";
 import type { EntitlementsService } from "../entitlements/service.js";
 import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { reportFailure } from "../failures/index.js";
@@ -56,7 +55,7 @@ import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-stor
 import { isStepLimitWait } from "./step-limits.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { isRecord, isRecoverablePreHandoffExecution, readFailureReason } from "./step-context.js";
-import { reportedOutcome } from "./step-outcome.js";
+import { reportedOutcome, stepFailure } from "./step-outcome.js";
 import { recordRuntime } from "./run-deadline.js";
 import { attemptVisit } from "./step-visits.js";
 import { V2GitHubTriggerFilterSchema } from "./v2-compile.js";
@@ -1041,8 +1040,7 @@ export class WorkflowV2Engine {
     await scopedEngine.completeAgentStep({
       runId: run.id,
       executionId: executionIdForEngine,
-      error,
-      ...(decodeEntitlementDenialFailureReason(error) === undefined ? {} : { retryable: false }),
+      ...stepFailure(error),
     });
   }
 

@@ -23,10 +23,7 @@ import {
   type LaunchMachineIntent,
 } from "../dispatcher/launch-machine-intent.js";
 import { EntitlementDenied } from "../entitlements/catalog.js";
-import {
-  decodeEntitlementDenialFailureReason,
-  encodeEntitlementDenialFailureReason,
-} from "../entitlements/denial.js";
+import { encodeEntitlementDenialFailureReason } from "../entitlements/denial.js";
 import type { EntitlementsService } from "../entitlements/service.js";
 import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { CompiledIntegrationToolGrantsSchema } from "../integration-tools/grants.js";
@@ -39,7 +36,7 @@ import {
   isRecoverablePreHandoffExecution,
   readFailureReason,
 } from "./step-context.js";
-import { reportedOutcome } from "./step-outcome.js";
+import { reportedOutcome, stepFailure } from "./step-outcome.js";
 import { attemptVisit } from "./step-visits.js";
 
 const DEFAULT_STEP_MAX_RUNTIME_MS = 60 * 60_000;
@@ -229,7 +226,8 @@ export class HubAgentRunner implements AgentRunnerContract {
     }
     if (execution.status === "failed") {
       await this.releaseAuthorityIfOwned(execution.id);
-      return failedResultFromExecution(execution);
+      const error = readFailureReason(execution.result) ?? "agent_execution_failed";
+      return { status: "failed", ...stepFailure(error) };
     }
     return { status: "running", executionId: execution.id };
   }
@@ -292,8 +290,7 @@ export class HubAgentRunner implements AgentRunnerContract {
       await this.releaseAuthority(executionId);
       return {
         status: "failed",
-        error: encodeReservationDenial(created.reservationDenied),
-        retryable: false,
+        ...stepFailure(encodeReservationDenial(created.reservationDenied)),
       };
     }
 
@@ -765,13 +762,6 @@ function completedResultFromExecution(
     ...(outcome === undefined ? {} : { outcome }),
     ...(output === undefined ? {} : { output }),
   };
-}
-
-function failedResultFromExecution(execution: Pick<AgentExecutionRecord, "result">): AgentStepRes {
-  const error = readFailureReason(execution.result) ?? "agent_execution_failed";
-  // The engine retries a failure unless told not to, and a denial does not clear on a retry.
-  const denied = decodeEntitlementDenialFailureReason(error) !== undefined;
-  return { status: "failed", error, ...(denied ? { retryable: false } : {}) };
 }
 
 function encodeReservationDenial(denied: MeterReservationDenied): string {

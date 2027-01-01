@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
 import { describe, it, onTestFinished, vi } from "vitest";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
@@ -7,7 +6,7 @@ import { EntitlementDenied } from "../entitlements/catalog.js";
 import { encodeEntitlementDenialFailureReason } from "../entitlements/denial.js";
 import { createMockWorkflowIntegration } from "../integrations/mock/index.js";
 import { authorityWithoutCredentials } from "../test-utils/fake-daemon.js";
-import { createWorkflowV2Fixture } from "../test-utils/workflow-v2-fixture.js";
+import { createWorkflowV2Fixture, runManually } from "../test-utils/workflow-v2-fixture.js";
 import { OrganizationTriggerStore } from "../triggers/store.js";
 import { HubAgentRunner } from "./hub-agent-runner.js";
 
@@ -101,31 +100,21 @@ async function createHub(options: {
       return { execution: await find() };
     },
   });
-  const runIds: string[] = [];
-
   return {
     fx,
     world,
     v2Engine,
     launched,
-    async run() {
-      const accepted = await fx.database.persistManualEvent({
-        organizationId: fx.organizationId,
-        projectId: saved.trigger.runtimeProjectId,
-        deliveryId: `resume-${randomUUID()}`,
-        source: "manual.run",
-        payload: { trigger: "resumable" },
-        receivedAt: world.now,
-      });
-      assert.equal(accepted.status, "accepted");
-      await handler(accepted.event);
-      await v2Engine.processAvailable();
-      const [run] = await fx.database.findTriggerRunsByProviderEventReceiptId(
-        accepted.event.providerEventReceiptId,
-      );
-      runIds.push(run!.id);
-      return run!.id;
-    },
+    run: () =>
+      runManually(
+        fx,
+        { handler, v2Engine },
+        {
+          projectId: saved.trigger.runtimeProjectId,
+          trigger: "resumable",
+          receivedAt: world.now,
+        },
+      ),
     async advanceTo(msAfterStart: number) {
       world.now = new Date(START.getTime() + msAfterStart);
       await v2Engine.processAvailable();
@@ -147,7 +136,7 @@ describe("v2 workflow step resume and retry edges", () => {
     kind: mock.step
     pace: "1 / 1h"
     input:
-      outcomes_by_attempt: [ok]
+      outcomes_by_attempt: [ok, conflict]
     on:
       ok:
         terminal: done
@@ -161,7 +150,8 @@ describe("v2 workflow step resume and retry edges", () => {
 
     await hub.advanceTo(HOUR_MS);
 
-    // `mock.step` refuses to run `outcomes_by_attempt` without `ctx.attempt`.
+    // `mock.step` refuses `outcomes_by_attempt` without `ctx.attempt`, and reports `conflict`
+    // for any attempt after the first.
     const run = await hub.runRecord(parked);
     assert.deepEqual([run.status, run.failureReason], ["succeeded", null]);
   });
