@@ -70,6 +70,7 @@ async function createHub(options: {
   readonly limits?: string;
   readonly maxLoops?: number;
   readonly idleTimeout?: string;
+  readonly leaseMs?: number;
 }) {
   const fx = await createWorkflowV2Fixture();
   const saved = await fx.triggerStore.save({ yaml: retryWorkflowYaml(options), userId: fx.userId });
@@ -78,6 +79,23 @@ async function createHub(options: {
   const connection = fakeDaemonConnection();
   const launched: string[] = [];
   const executionAuthority = authorityWithoutCredentials();
+  let dropDeleteForRunId: string | undefined;
+  const engineDatabase: typeof fx.database = new Proxy(fx.database, {
+    get(target, prop, receiver): unknown {
+      if (prop === "deleteWorkflowWakeup") {
+        return async (triggerRunId: string) => {
+          if (triggerRunId === dropDeleteForRunId) {
+            dropDeleteForRunId = undefined;
+            throw new Error("simulated crash before deleteWorkflowWakeup");
+          }
+          return target.deleteWorkflowWakeup(triggerRunId);
+        };
+      }
+      const value: unknown = Reflect.get(target, prop, receiver);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+    },
+  });
   const daemonModule = createDaemonModule({
     database: fx.database,
     connectionForDaemon: (daemonId) =>
@@ -89,11 +107,12 @@ async function createHub(options: {
     test: { deadlineClock: clock },
   });
   const { handler, v2Engine } = createDispatcherWithEngine({
-    database: fx.database,
+    database: engineDatabase,
     entitlements: fx.entitlements,
     executionAuthority,
     dispatchableDaemonIds: () => (world.daemonOnline ? [fx.daemonId] : []),
     now: () => world.now,
+    ...(options.leaseMs === undefined ? {} : { leaseMs: options.leaseMs }),
     dispatchLaunchMachineIntent: (intent, secrets) => {
       launched.push(intent.prompt);
       return daemonModule.lifecycle.handoffLaunchMachineIntent(intent, secrets);
@@ -118,6 +137,9 @@ async function createHub(options: {
     v2Engine,
     launched,
     runId: (pr: number) => runIds.get(pr)!,
+    dropNextWakeupDelete: (pr: number) => {
+      dropDeleteForRunId = runIds.get(pr);
+    },
     stepsOf,
     advanceTo: async (msAfterStart: number) => {
       world.now = new Date(START.getTime() + msAfterStart);
@@ -585,6 +607,55 @@ describe("v2 workflow step retry", () => {
       // Once Worker A's lease expires, the retry is claimed once and launched once.
       await hub.advanceTo(10 * MINUTE_MS + 30 * SECOND_MS);
       assert.deepEqual(hub.launched, ["PR 1", "PR 1"]);
+    } finally {
+      await hub.close();
+    }
+  });
+
+  it("preserves future wakeAt when a leased wakeup parks on step_retry_backoff and survives without deletion", async () => {
+    const hub = await createHub({
+      limits: "concurrency: 1",
+      retry: ["    retry:", "      max: 1", "      backoff: 60s", "      strategy: fixed"].join(
+        "\n",
+      ),
+      leaseMs: 30 * SECOND_MS,
+    });
+    try {
+      await hub.run(1);
+      await hub.run(2);
+
+      // Fail PR 1 transiently: parks step_retry_backoff for START + 60s and immediately wakes PR 2.
+      hub.dropNextWakeupDelete(1);
+      await hub.finish(1, "failed", "agent_interrupted");
+
+      // PR 2 was woken immediately (wakeNextInLine) and launched right away.
+      assert.deepEqual(hub.launched, ["PR 1", "PR 2"]);
+
+      // PR 1's surviving wakeup row must hold the future wakeAt (START + 60s), not stale START.
+      const expectedWakeAt = new Date(START.getTime() + 60 * SECOND_MS);
+      const rows = await hub.fx.runtime.query<{
+        available_at: Date;
+        lease_expires_at: Date | null;
+      }>(`select available_at, lease_expires_at from workflow_wakeups where trigger_run_id = $1`, [
+        hub.runId(1),
+      ]);
+      assert.equal(rows.rows.length, 1);
+      assert.equal(rows.rows[0]!.available_at.getTime(), expectedWakeAt.getTime());
+      assert.ok(rows.rows[0]!.lease_expires_at !== null);
+
+      // After the 30s lease expires (still 30s before wakeAt), no worker may claim PR 1 early.
+      const earlyClaim = await hub.fx.database.claimV2WorkflowWakeup(
+        new Date(START.getTime() + 30 * SECOND_MS),
+        30 * SECOND_MS,
+        [hub.fx.daemonId],
+      );
+      assert.equal(earlyClaim, undefined);
+
+      // At wakeAt (START + 60s), PR 1 becomes claimable right on schedule.
+      const dueClaim = await hub.fx.database.claimV2WorkflowWakeup(expectedWakeAt, 30 * SECOND_MS, [
+        hub.fx.daemonId,
+      ]);
+      assert.equal(dueClaim?.triggerRunId, hub.runId(1));
     } finally {
       await hub.close();
     }
