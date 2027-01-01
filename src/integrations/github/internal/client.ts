@@ -1,7 +1,21 @@
 import type { IntegrationContext } from "@getpaseo/workflows";
 import { z } from "zod";
 import type { GitHubAuth } from "../../../auth/github.js";
-import type { GitHubMergeMethod } from "./schemas.js";
+import { parseGitHubRepo, type GitHubMergeMethod, type ParsedGitHubRepo } from "./schemas.js";
+
+export class GitHubPullRequestNotFoundError extends Error {
+  readonly owner: string;
+  readonly repo: string;
+  readonly prNumber: number;
+
+  constructor(owner: string, repo: string, prNumber: number) {
+    super(`Pull request #${String(prNumber)} not found in ${owner}/${repo}`);
+    this.name = "GitHubPullRequestNotFoundError";
+    this.owner = owner;
+    this.repo = repo;
+    this.prNumber = prNumber;
+  }
+}
 
 export interface GitHubPullRequestState {
   readonly number: number;
@@ -11,6 +25,7 @@ export interface GitHubPullRequestState {
   readonly draft?: boolean;
   readonly headSha: string;
   readonly headRef: string;
+  readonly baseRef: string;
   readonly headRepoFullName: string | null;
   readonly baseRepoFullName: string | null;
   readonly mergeable: boolean | null;
@@ -99,6 +114,7 @@ const PullRequestApiSchema = z
       .passthrough(),
     base: z
       .object({
+        ref: z.string(),
         repo: z
           .object({
             full_name: z.string(),
@@ -177,11 +193,19 @@ export function createOctokitGitHubWorkflowApiClient(input: {
   return {
     async getPullRequest(req) {
       const octokit = await octokitFor(req);
-      const response = await octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
-        owner: req.owner,
-        repo: req.repo,
-        pull_number: req.prNumber,
-      });
+      let response;
+      try {
+        response = await octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
+          owner: req.owner,
+          repo: req.repo,
+          pull_number: req.prNumber,
+        });
+      } catch (error) {
+        if (readHttpStatus(error) === 404) {
+          throw new GitHubPullRequestNotFoundError(req.owner, req.repo, req.prNumber);
+        }
+        throw error;
+      }
       const pr = PullRequestApiSchema.parse(response.data);
       return {
         number: pr.number,
@@ -191,6 +215,7 @@ export function createOctokitGitHubWorkflowApiClient(input: {
         ...(pr.draft === undefined ? {} : { draft: pr.draft }),
         headSha: pr.head.sha,
         headRef: pr.head.ref,
+        baseRef: pr.base.ref,
         headRepoFullName: pr.head.repo?.full_name ?? null,
         baseRepoFullName: pr.base.repo?.full_name ?? null,
         mergeable: pr.mergeable ?? null,
@@ -354,6 +379,27 @@ export async function resolveGitHubConnectionTarget(
     owner,
     repo,
   };
+}
+
+export async function resolveGitHubPullRequestTarget(
+  input: { readonly connection: string; readonly repo: string; readonly pr_number: number },
+  ctx: IntegrationContext,
+): Promise<{
+  readonly parsedRepo: ParsedGitHubRepo;
+  readonly target: GitHubApiCallTarget;
+  readonly prNumber: number;
+}> {
+  const parsedRepo = parseGitHubRepo(input.repo);
+  if (parsedRepo === undefined) {
+    throw new Error(`invalid GitHub repository "${input.repo}"`);
+  }
+  const target = await resolveGitHubConnectionTarget(
+    input.connection,
+    parsedRepo.owner,
+    parsedRepo.repo,
+    ctx,
+  );
+  return { parsedRepo, target, prNumber: input.pr_number };
 }
 
 function readHttpStatus(error: unknown): number | undefined {

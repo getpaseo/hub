@@ -105,6 +105,10 @@ function matchesFilter(
     return false;
   }
 
+  if (filter.draft !== undefined && classified.pullRequest?.draft !== filter.draft) {
+    return false;
+  }
+
   return true;
 }
 

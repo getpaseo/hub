@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Ajv } from "ajv";
 import { Octokit } from "octokit";
 import { describe, it } from "vitest";
 import type {
@@ -11,6 +12,7 @@ import type {
 import {
   createGitHubWorkflowIntegration,
   createOctokitGitHubWorkflowApiClient,
+  GitHubPullRequestNotFoundError,
   type GitHubCheckRun,
   type GitHubCombinedStatus,
   type GitHubMergePullRequestResult,
@@ -75,6 +77,7 @@ class FakeGitHubApiClient implements GitHubWorkflowApiClient {
     merged: false,
     headSha: "sha-111",
     headRef: "feat/fix-issue-42",
+    baseRef: "main",
     headRepoFullName: "getpaseo/paseo",
     baseRepoFullName: "getpaseo/paseo",
     mergeable: true,
@@ -88,9 +91,13 @@ class FakeGitHubApiClient implements GitHubWorkflowApiClient {
   calls: string[] = [];
   mergeCalls: Array<{ expectedHeadSha: string; method: string; prNumber: number }> = [];
   deletedBranches: Array<{ owner: string; repo: string; branch: string }> = [];
+  getPullRequestError?: unknown;
 
   async getPullRequest(input: Parameters<GitHubWorkflowApiClient["getPullRequest"]>[0]) {
     this.calls.push(`getPullRequest:${input.owner}/${input.repo}#${String(input.prNumber)}`);
+    if (this.getPullRequestError !== undefined) {
+      throw this.getPullRequestError;
+    }
     return { ...this.pr };
   }
 
@@ -123,7 +130,7 @@ class FakeGitHubApiClient implements GitHubWorkflowApiClient {
   }
 }
 
-describe("GitHub workflow integration (github.wait_ci, github.merge_pr)", () => {
+describe("GitHub workflow integration (github.wait_ci, github.merge_pr, github.get_pr)", () => {
   it("wait_ci returns green immediately on start() when CI already passed (even with empty legacy statuses)", async () => {
     const client = new FakeGitHubApiClient();
     const integration = createGitHubWorkflowIntegration({ client });
@@ -313,6 +320,7 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr)", () => 
 
     // mergeable_state === "blocked" (e.g. awaiting required review) with green CI -> "green".
     client.pr.headSha = "sha-111";
+    client.pr.draft = false;
     client.pr.mergeable = true;
     client.pr.mergeableState = "blocked";
     client.checkRuns = [
@@ -331,6 +339,65 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr)", () => 
     if (blockedGreen.status === "completed") {
       assert.equal(blockedGreen.outcome, "green");
       assert.equal(blockedGreen.output?.["mergeable_state"], "blocked");
+    }
+
+    // Open draft PR on a protected branch reports mergeable_state === "blocked" with green CI
+    // and must stay waiting until draft is false.
+    client.pr.draft = true;
+    client.pr.mergeable = true;
+    client.pr.mergeableState = "blocked";
+    const draftBlocked = await waitCi.execute(
+      {
+        connection: "getpaseo",
+        repo: "getpaseo/paseo",
+        pr_number: 42,
+        head_sha: "sha-111",
+      },
+      createTestContext(),
+    );
+    assert.deepEqual(draftBlocked, {
+      status: "suspended",
+      waitKey: buildWaitCiKey("getpaseo/paseo", 42),
+    });
+
+    // Draft PR with mergeable_state === "clean" and green CI must also stay waiting.
+    client.pr.mergeableState = "clean";
+    const draftClean = await waitCi.execute(
+      {
+        connection: "getpaseo",
+        repo: "getpaseo/paseo",
+        pr_number: 42,
+        head_sha: "sha-111",
+      },
+      createTestContext(),
+    );
+    assert.deepEqual(draftClean, {
+      status: "suspended",
+      waitKey: buildWaitCiKey("getpaseo/paseo", 42),
+    });
+
+    // Once marked ready for review (draft: false), a wake event resolves green.
+    client.pr.draft = false;
+    client.pr.mergeableState = "blocked";
+    const readyGreen = await waitCi.onEvent!(
+      {
+        id: "poll-ready",
+        type: GITHUB_WAIT_CI_POLL_EVENT,
+        payload: { waitKey: buildWaitCiKey("getpaseo/paseo", 42) },
+        occurredAt: new Date("2026-10-01T12:10:00.000Z"),
+      },
+      {
+        connection: "getpaseo",
+        repo: "getpaseo/paseo",
+        pr_number: 42,
+        head_sha: "sha-111",
+      },
+      createTestContext(),
+    );
+    assert.equal(readyGreen.status, "completed");
+    if (readyGreen.status === "completed") {
+      assert.equal(readyGreen.outcome, "green");
+      assert.equal(readyGreen.output?.["mergeable_state"], "blocked");
     }
 
     // Two distinct GitHub Apps sharing the same check name ("build") must not clobber each other.
@@ -607,6 +674,190 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr)", () => 
     }
   });
 
+  it("get_pr returns found with PR metadata, not_found on 404, and propagates transient errors", async () => {
+    const client = new FakeGitHubApiClient();
+    client.pr = {
+      ...client.pr,
+      number: 77,
+      state: "open",
+      draft: true,
+      headSha: "head-sha-77",
+      headRef: "feat/draft-pr",
+      baseRef: "main",
+      mergeable: null,
+      mergeableState: "unknown",
+    };
+    const integration = createGitHubWorkflowIntegration({ client });
+    const getPr = integration.steps!["get_pr"];
+    assert.ok(getPr, "github.get_pr step must be registered");
+
+    const found = await getPr.execute(
+      {
+        connection: "getpaseo",
+        repo: "getpaseo/paseo",
+        pr_number: "77",
+      },
+      createTestContext(),
+    );
+    const ajv = new Ajv({ allErrors: true, strict: true });
+    const validateOutput = ajv.compile(getPr.outputSchema!);
+    assert.deepEqual(found, {
+      status: "completed",
+      outcome: "found",
+      output: {
+        pr_number: 77,
+        head_sha: "head-sha-77",
+        state: "open",
+        draft: true,
+        mergeable: null,
+        mergeable_state: "unknown",
+        base_ref: "main",
+        head_ref: "feat/draft-pr",
+      },
+    });
+    assert.equal(validateOutput(found.output), true, JSON.stringify(validateOutput.errors));
+    assert.equal(validateOutput({ draft: false }), false, "partial PR metadata must be rejected");
+
+    client.getPullRequestError = new GitHubPullRequestNotFoundError("getpaseo", "paseo", 999);
+    const notFound = await getPr.execute(
+      {
+        connection: "getpaseo",
+        repo: "getpaseo/paseo",
+        pr_number: 999,
+      },
+      createTestContext(),
+    );
+    assert.deepEqual(notFound, {
+      status: "completed",
+      outcome: "not_found",
+      output: {},
+    });
+    assert.equal(validateOutput(notFound.output), true, JSON.stringify(validateOutput.errors));
+
+    // A raw HTTP 404 from outside the PR GET (e.g. installation token refresh) must propagate.
+    client.getPullRequestError = Object.assign(new Error("Installation not found"), {
+      status: 404,
+    });
+    await assert.rejects(
+      () =>
+        getPr.execute(
+          {
+            connection: "getpaseo",
+            repo: "getpaseo/paseo",
+            pr_number: 77,
+          },
+          createTestContext(),
+        ),
+      /Installation not found/u,
+    );
+
+    client.getPullRequestError = Object.assign(new Error("Bad Gateway"), { status: 502 });
+    await assert.rejects(
+      () =>
+        getPr.execute(
+          {
+            connection: "getpaseo",
+            repo: "getpaseo/paseo",
+            pr_number: 77,
+          },
+          createTestContext(),
+        ),
+      /Bad Gateway/u,
+    );
+
+    client.getPullRequestError = new TypeError("fetch failed");
+    await assert.rejects(
+      () =>
+        getPr.execute(
+          {
+            connection: "getpaseo",
+            repo: "getpaseo/paseo",
+            pr_number: 77,
+          },
+          createTestContext(),
+        ),
+      /fetch failed/u,
+    );
+  });
+
+  it("get_pr maps real Octokit 404 responses to not_found and extracts base_ref and draft", async () => {
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname === "/repos/getpaseo/paseo/pulls/42" && request.method === "GET") {
+        return Response.json({
+          number: 42,
+          state: "open",
+          merged: false,
+          draft: false,
+          mergeable: true,
+          mergeable_state: "blocked",
+          head: { sha: "abc123", ref: "feat/my-branch", repo: { full_name: "getpaseo/paseo" } },
+          base: { ref: "main", repo: { full_name: "getpaseo/paseo" } },
+        });
+      }
+      return Response.json({ message: "Not Found" }, { status: 404 });
+    };
+
+    const client = createOctokitGitHubWorkflowApiClient({
+      appAuth: {
+        createInstallationOctokit: async () =>
+          new Octokit({ auth: "test-token", request: { fetch: fakeFetch } }),
+      },
+    });
+    const getPr = createGitHubWorkflowIntegration({ client }).steps!["get_pr"]!;
+
+    const found = await getPr.execute(
+      { connection: "getpaseo", repo: "getpaseo/paseo", pr_number: 42 },
+      createTestContext(),
+    );
+    assert.deepEqual(found, {
+      status: "completed",
+      outcome: "found",
+      output: {
+        pr_number: 42,
+        head_sha: "abc123",
+        state: "open",
+        draft: false,
+        mergeable: true,
+        mergeable_state: "blocked",
+        base_ref: "main",
+        head_ref: "feat/my-branch",
+      },
+    });
+
+    const missing = await getPr.execute(
+      { connection: "getpaseo", repo: "getpaseo/paseo", pr_number: 404 },
+      createTestContext(),
+    );
+    assert.deepEqual(missing, {
+      status: "completed",
+      outcome: "not_found",
+      output: {},
+    });
+
+    // When installation token minting itself fails with HTTP 404, propagate the auth failure
+    // instead of routing the workflow down not_found.
+    const removedInstallationClient = createOctokitGitHubWorkflowApiClient({
+      appAuth: {
+        createInstallationOctokit: async () => {
+          throw Object.assign(new Error("Not Found"), { status: 404 });
+        },
+      },
+    });
+    const removedInstallationGetPr = createGitHubWorkflowIntegration({
+      client: removedInstallationClient,
+    }).steps!["get_pr"]!;
+    await assert.rejects(
+      () =>
+        removedInstallationGetPr.execute(
+          { connection: "getpaseo", repo: "getpaseo/paseo", pr_number: 42 },
+          createTestContext(),
+        ),
+      /Not Found/u,
+    );
+  });
+
   it("Octokit API adapter maps HTTP 409/405 responses, paginates check runs, and preserves branch slashes on delete", async () => {
     const requests: Array<{ method: string; path: string; body?: unknown }> = [];
     let mergeStatus = 200;
@@ -632,7 +883,7 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr)", () => 
           mergeable: true,
           mergeable_state: "clean",
           head: { sha: "abc123", ref: "feat/my-branch", repo: { full_name: "getpaseo/paseo" } },
-          base: { repo: { full_name: "getpaseo/paseo" } },
+          base: { ref: "main", repo: { full_name: "getpaseo/paseo" } },
         });
       }
       if (url.pathname === "/repos/getpaseo/paseo/commits/abc123/check-runs") {
@@ -700,6 +951,7 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr)", () => 
     const pr = await client.getPullRequest({ ...target, prNumber: 42 });
     assert.equal(pr.headSha, "abc123");
     assert.equal(pr.headRef, "feat/my-branch");
+    assert.equal(pr.baseRef, "main");
 
     const checks = await client.listCheckRuns({ ...target, ref: "abc123" });
     assert.equal(checks.length, 1);

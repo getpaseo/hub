@@ -42,11 +42,15 @@ export const PrNumberInputSchema = z.union([
     .transform((raw) => Number(raw)),
 ]);
 
+const PullRequestInputFields = {
+  connection: z.string().min(1),
+  repo: z.string().regex(GITHUB_REPO_PATTERN, 'must be formatted as "owner/repo"'),
+  pr_number: PrNumberInputSchema,
+};
+
 export const WaitCiInputSchema = z
   .object({
-    connection: z.string().min(1),
-    repo: z.string().regex(GITHUB_REPO_PATTERN, 'must be formatted as "owner/repo"'),
-    pr_number: PrNumberInputSchema,
+    ...PullRequestInputFields,
     head_sha: z.string().min(1),
   })
   .strict();
@@ -55,9 +59,7 @@ export type WaitCiInput = z.infer<typeof WaitCiInputSchema>;
 
 export const MergePrInputSchema = z
   .object({
-    connection: z.string().min(1),
-    repo: z.string().regex(GITHUB_REPO_PATTERN, 'must be formatted as "owner/repo"'),
-    pr_number: PrNumberInputSchema,
+    ...PullRequestInputFields,
     expected_head_sha: z.string().min(1),
     method: z.enum(GITHUB_MERGE_METHODS),
     delete_branch: z.boolean().optional(),
@@ -66,6 +68,10 @@ export const MergePrInputSchema = z
 
 export type MergePrInput = z.infer<typeof MergePrInputSchema>;
 
+export const GetPrInputSchema = z.object(PullRequestInputFields).strict();
+
+export type GetPrInput = z.infer<typeof GetPrInputSchema>;
+
 const PR_NUMBER_JSON_SCHEMA: JsonSchema = {
   oneOf: [
     { type: "integer", minimum: 1 },
@@ -73,14 +79,20 @@ const PR_NUMBER_JSON_SCHEMA: JsonSchema = {
   ],
 };
 
+const PULL_REQUEST_INPUT_REQUIRED = ["connection", "repo", "pr_number"] as const;
+
+const PULL_REQUEST_INPUT_JSON_PROPERTIES = {
+  connection: { type: "string", minLength: 1 },
+  repo: { type: "string", pattern: GITHUB_REPO_PATTERN.source },
+  pr_number: PR_NUMBER_JSON_SCHEMA,
+};
+
 export const WAIT_CI_INPUT_JSON_SCHEMA: JsonSchema = {
   type: "object",
   additionalProperties: false,
-  required: ["connection", "repo", "pr_number", "head_sha"],
+  required: [...PULL_REQUEST_INPUT_REQUIRED, "head_sha"],
   properties: {
-    connection: { type: "string", minLength: 1 },
-    repo: { type: "string", pattern: GITHUB_REPO_PATTERN.source },
-    pr_number: PR_NUMBER_JSON_SCHEMA,
+    ...PULL_REQUEST_INPUT_JSON_PROPERTIES,
     head_sha: { type: "string", minLength: 1 },
   },
 };
@@ -112,11 +124,9 @@ export const WAIT_CI_OUTPUT_JSON_SCHEMA: JsonSchema = {
 export const MERGE_PR_INPUT_JSON_SCHEMA: JsonSchema = {
   type: "object",
   additionalProperties: false,
-  required: ["connection", "repo", "pr_number", "expected_head_sha", "method"],
+  required: [...PULL_REQUEST_INPUT_REQUIRED, "expected_head_sha", "method"],
   properties: {
-    connection: { type: "string", minLength: 1 },
-    repo: { type: "string", pattern: GITHUB_REPO_PATTERN.source },
-    pr_number: PR_NUMBER_JSON_SCHEMA,
+    ...PULL_REQUEST_INPUT_JSON_PROPERTIES,
     expected_head_sha: { type: "string", minLength: 1 },
     method: { type: "string", enum: [...GITHUB_MERGE_METHODS] },
     delete_branch: { type: "boolean" },
@@ -131,6 +141,47 @@ export const MERGE_PR_OUTPUT_JSON_SCHEMA: JsonSchema = {
     actual_head_sha: { type: "string" },
     reason: { type: "string" },
   },
+};
+
+export const GET_PR_INPUT_JSON_SCHEMA: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: [...PULL_REQUEST_INPUT_REQUIRED],
+  properties: PULL_REQUEST_INPUT_JSON_PROPERTIES,
+};
+
+export const GET_PR_OUTPUT_JSON_SCHEMA: JsonSchema = {
+  oneOf: [
+    {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "pr_number",
+        "head_sha",
+        "state",
+        "draft",
+        "mergeable",
+        "mergeable_state",
+        "base_ref",
+        "head_ref",
+      ],
+      properties: {
+        pr_number: { type: "integer", minimum: 1 },
+        head_sha: { type: "string", minLength: 1 },
+        state: { type: "string", enum: ["open", "closed"] },
+        draft: { type: "boolean" },
+        mergeable: { type: ["boolean", "null"] },
+        mergeable_state: { type: "string", minLength: 1 },
+        base_ref: { type: "string" },
+        head_ref: { type: "string" },
+      },
+    },
+    {
+      type: "object",
+      additionalProperties: false,
+      maxProperties: 0,
+    },
+  ],
 };
 
 export interface FailedCheckSummary extends JsonObject {
@@ -152,6 +203,19 @@ export interface MergePrOutput extends JsonObject {
   readonly reason?: string;
 }
 
+export interface GetPrFoundOutput extends JsonObject {
+  readonly pr_number: number;
+  readonly head_sha: string;
+  readonly state: "open" | "closed";
+  readonly draft: boolean;
+  readonly mergeable: boolean | null;
+  readonly mergeable_state: string;
+  readonly base_ref: string;
+  readonly head_ref: string;
+}
+
+export type GetPrOutput = GetPrFoundOutput | Record<string, never>;
+
 export interface GitHubStepValidationIssue {
   readonly path: readonly (string | number)[];
   readonly message: string;
@@ -165,12 +229,18 @@ export interface ValidatedGitHubStepConnection {
 const STEP_SCHEMAS = {
   wait_ci: WaitCiInputSchema,
   merge_pr: MergePrInputSchema,
+  get_pr: GetPrInputSchema,
 } as const;
 
+type GitHubStepName = keyof typeof STEP_SCHEMAS;
+
+function isGitHubStepName(name: string): name is GitHubStepName {
+  return Object.hasOwn(STEP_SCHEMAS, name);
+}
+
 /**
- * Single owner of deploy-time static validation for `github.wait_ci` and `github.merge_pr`
- * step IR, derived directly from `WaitCiInputSchema` / `MergePrInputSchema` so deploy-time
- * and runtime input contracts cannot drift.
+ * Single owner of deploy-time static validation for GitHub integration step IR, derived
+ * directly from `STEP_SCHEMAS` so deploy-time and runtime input contracts cannot drift.
  */
 export function validateGitHubIntegrationStep(
   stateId: string,
@@ -180,10 +250,13 @@ export function validateGitHubIntegrationStep(
   readonly connection?: ValidatedGitHubStepConnection;
 } {
   const issues: GitHubStepValidationIssue[] = [];
-  if (step.step !== "wait_ci" && step.step !== "merge_pr") {
+  if (!isGitHubStepName(step.step)) {
+    const supported = Object.keys(STEP_SCHEMAS)
+      .map((name) => `github.${name}`)
+      .join(", ");
     issues.push({
       path: ["states", stateId, "kind"],
-      message: `unsupported integration step "${step.integration}.${step.step}" (supported: github.wait_ci, github.merge_pr)`,
+      message: `unsupported integration step "${step.integration}.${step.step}" (supported: ${supported})`,
     });
     return { issues };
   }

@@ -7,14 +7,13 @@ import type {
   NormalizedIntegrationEvent,
 } from "@getpaseo/workflows";
 import {
-  resolveGitHubConnectionTarget,
+  resolveGitHubPullRequestTarget,
   type GitHubCheckRun,
   type GitHubCombinedStatus,
   type GitHubPullRequestState,
   type GitHubWorkflowApiClient,
 } from "./client.js";
 import {
-  parseGitHubRepo,
   WAIT_CI_INPUT_JSON_SCHEMA,
   WAIT_CI_OUTPUT_JSON_SCHEMA,
   WaitCiInputSchema,
@@ -45,17 +44,8 @@ export function createWaitCiStep(client: GitHubWorkflowApiClient): IntegrationSt
     parsedInput: WaitCiInput,
     ctx: IntegrationContext,
   ): Promise<CiEvaluationResult> => {
-    const parsedRepo = parseGitHubRepo(parsedInput.repo);
-    if (parsedRepo === undefined) {
-      throw new Error(`invalid GitHub repository "${parsedInput.repo}"`);
-    }
-    const target = await resolveGitHubConnectionTarget(
-      parsedInput.connection,
-      parsedRepo.owner,
-      parsedRepo.repo,
-      ctx,
-    );
-    const pr = await client.getPullRequest({ ...target, prNumber: parsedInput.pr_number });
+    const { target, prNumber } = await resolveGitHubPullRequestTarget(parsedInput, ctx);
+    const pr = await client.getPullRequest({ ...target, prNumber });
     if (pr.state !== "open") {
       return evaluatePullRequestCi(pr, parsedInput.head_sha, [], {
         state: "pending",
@@ -203,6 +193,12 @@ export function evaluatePullRequestCi(
     return { status: "pending" };
   }
 
+  // GitHub reports mergeable_state: "blocked" for open draft PRs on protected branches.
+  // Check the explicit draft flag so draft PRs remain pending until marked ready for review.
+  if (pr.draft === true) {
+    return { status: "pending" };
+  }
+
   // Judge clean / has_hooks / unstable / blocked by CI checks & statuses on expectedHeadSha
   // (e.g. a PR awaiting required review is "blocked" even when all CI checks are green).
   if (GREEN_ELIGIBLE_MERGEABLE_STATES.has(mergeableState)) {
@@ -217,7 +213,6 @@ export function evaluatePullRequestCi(
     };
   }
 
-  // States like "draft" remain pending until ready.
   return { status: "pending" };
 }
 
