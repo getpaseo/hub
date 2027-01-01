@@ -42,6 +42,8 @@ export const TriggerFilterSchema = z
     exclude_contains: z.string().optional(),
     label: z.string().min(1).optional(),
     labels: z.array(z.string().min(1)).min(1).optional(),
+    /** Optional GitHub pull request draft filter. Omitting matches both draft and ready PRs. */
+    draft: z.boolean().optional(),
     repo: z.string().min(1).optional(),
     guild: z.string().min(1).optional(),
     workspace: z.string().min(1).optional(),

@@ -11,6 +11,7 @@ export interface GitHubPullRequestState {
   readonly draft?: boolean;
   readonly headSha: string;
   readonly headRef: string;
+  readonly baseRef: string;
   readonly headRepoFullName: string | null;
   readonly baseRepoFullName: string | null;
   readonly mergeable: boolean | null;
@@ -99,6 +100,7 @@ const PullRequestApiSchema = z
       .passthrough(),
     base: z
       .object({
+        ref: z.string(),
         repo: z
           .object({
             full_name: z.string(),
@@ -191,6 +193,7 @@ export function createOctokitGitHubWorkflowApiClient(input: {
         ...(pr.draft === undefined ? {} : { draft: pr.draft }),
         headSha: pr.head.sha,
         headRef: pr.head.ref,
+        baseRef: pr.base.ref,
         headRepoFullName: pr.head.repo?.full_name ?? null,
         baseRepoFullName: pr.base.repo?.full_name ?? null,
         mergeable: pr.mergeable ?? null,
@@ -356,7 +359,7 @@ export async function resolveGitHubConnectionTarget(
   };
 }
 
-function readHttpStatus(error: unknown): number | undefined {
+export function readHttpStatus(error: unknown): number | undefined {
   if (error === null || typeof error !== "object") return undefined;
   const status: unknown = Reflect.get(error, "status");
   return typeof status === "number" ? status : undefined;

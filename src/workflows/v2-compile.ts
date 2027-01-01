@@ -38,6 +38,7 @@ export const V2GitHubTriggerFilterSchema = z
     repo: z.string().min(1).optional(),
     label: z.string().min(1).optional(),
     labels: z.array(z.string().min(1)).min(1).optional(),
+    draft: z.boolean().optional(),
     from_users: z.array(z.string().min(1)).min(1).optional(),
     author_associations: z.array(GitHubAuthorAssociationSchema).min(1).optional(),
     pattern: z.string().min(1).optional(),
@@ -480,8 +481,8 @@ function validateV2IntegrationStep(
 
   if (step.integration !== GITHUB_WORKFLOW_INTEGRATION_ID) {
     const supported = enabledIntegrations.has(MOCK_WORKFLOW_INTEGRATION_ID)
-      ? "github.wait_ci, github.merge_pr, mock.step, mock.wait"
-      : "github.wait_ci, github.merge_pr";
+      ? "github.wait_ci, github.merge_pr, github.get_pr, mock.step, mock.wait"
+      : "github.wait_ci, github.merge_pr, github.get_pr";
     issues.push({
       path: ["states", stateId, "kind"],
       message: `unsupported integration step "${step.integration}.${step.step}" (supported: ${supported})`,

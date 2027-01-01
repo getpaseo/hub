@@ -17,10 +17,12 @@ import {
   GitHubAuthGrantSchema,
   type GitHubWorkflowCredentials,
 } from "./internal/auth.js";
+import { createGetPrStep } from "./internal/get-pr.js";
 import { createMergePrStep } from "./internal/merge-pr.js";
 import {
   validateGitHubIntegrationStep,
   type FailedCheckSummary,
+  type GetPrOutput,
   type GitHubMergeMethod,
   type GitHubStepValidationIssue,
   type MergePrOutput,
@@ -46,6 +48,7 @@ export {
 
 export type {
   FailedCheckSummary,
+  GetPrOutput,
   GitHubApiCallTarget,
   GitHubCheckRun,
   GitHubCombinedStatus,
@@ -89,7 +92,7 @@ export function describeGitHubWorkflowIntegration(): HubWorkflowIntegration {
 
 /**
  * First-party GitHub workflow integration implementing `@getpaseo/workflows`'s
- * `WorkflowIntegration` contract (`github.wait_ci` and `github.merge_pr`).
+ * `WorkflowIntegration` contract (`github.wait_ci`, `github.merge_pr`, and `github.get_pr`).
  * Receives only the narrow injected API client and token leases — never a DB handle.
  */
 export function createGitHubWorkflowIntegration(
@@ -119,6 +122,7 @@ export function createGitHubWorkflowIntegration(
     steps: {
       wait_ci: waitCiStep,
       merge_pr: createMergePrStep(options.client),
+      get_pr: createGetPrStep(options.client),
     },
     ...(options.credentials === undefined
       ? {}

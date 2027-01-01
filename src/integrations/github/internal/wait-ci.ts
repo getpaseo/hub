@@ -203,6 +203,12 @@ export function evaluatePullRequestCi(
     return { status: "pending" };
   }
 
+  // GitHub reports mergeable_state: "blocked" for open draft PRs on protected branches.
+  // Check the explicit draft flag so draft PRs remain pending until marked ready for review.
+  if (pr.draft === true) {
+    return { status: "pending" };
+  }
+
   // Judge clean / has_hooks / unstable / blocked by CI checks & statuses on expectedHeadSha
   // (e.g. a PR awaiting required review is "blocked" even when all CI checks are green).
   if (GREEN_ELIGIBLE_MERGEABLE_STATES.has(mergeableState)) {
@@ -217,7 +223,6 @@ export function evaluatePullRequestCi(
     };
   }
 
-  // States like "draft" remain pending until ready.
   return { status: "pending" };
 }
 

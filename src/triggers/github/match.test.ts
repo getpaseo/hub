@@ -9,8 +9,87 @@ describe("GitHub trigger matching", () => {
     ["actions", ["opened"]],
     ["item_types", ["issue"]],
     ["labels", []],
+    ["draft", "false"],
   ])("does not accept the unsupported or empty %s filter", (key, value) => {
     assert.throws(() => configFor({ from_users: ["boudra"], [key]: value }));
+  });
+
+  it.each([
+    {
+      name: "draft: false matches non-draft pull_request",
+      filters: { draft: false },
+      event: eventFor("pull_request", {
+        action: "synchronize",
+        pull_request: pullRequest({ draft: false }),
+      }),
+      expected: 1,
+    },
+    {
+      name: "draft: false rejects draft pull_request",
+      filters: { draft: false },
+      event: eventFor("pull_request", {
+        action: "synchronize",
+        pull_request: pullRequest({ draft: true }),
+      }),
+      expected: 0,
+    },
+    {
+      name: "draft: true matches draft pull_request",
+      filters: { draft: true },
+      event: eventFor("pull_request", {
+        action: "opened",
+        pull_request: pullRequest({ draft: true }),
+      }),
+      expected: 1,
+    },
+    {
+      name: "draft: true rejects non-draft pull_request",
+      filters: { draft: true },
+      event: eventFor("pull_request", {
+        action: "opened",
+        pull_request: pullRequest({ draft: false }),
+      }),
+      expected: 0,
+    },
+    {
+      name: "draft: false rejects pull_request missing draft field",
+      filters: { draft: false },
+      event: eventFor("pull_request", {
+        action: "opened",
+        pull_request: pullRequest(),
+      }),
+      expected: 0,
+    },
+    {
+      name: "draft: false rejects non-pull_request event",
+      filters: { draft: false },
+      event: eventFor("issues", {
+        action: "opened",
+        issue: issue(),
+      }),
+      expected: 0,
+    },
+    {
+      name: "omitted draft matches draft pull_request",
+      filters: {},
+      event: eventFor("pull_request", {
+        action: "opened",
+        pull_request: pullRequest({ draft: true }),
+      }),
+      expected: 1,
+    },
+    {
+      name: "omitted draft matches non-draft pull_request",
+      filters: {},
+      event: eventFor("pull_request", {
+        action: "opened",
+        pull_request: pullRequest({ draft: false }),
+      }),
+      expected: 1,
+    },
+  ])("draft filter: $name", ({ filters, event, expected }) => {
+    const config = configFor({ from_users: ["boudra"], ...filters }, `github.${event.type}`);
+    assert.equal(matchTriggers(config, event).length, expected);
   });
 
   it.each([

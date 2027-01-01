@@ -317,6 +317,34 @@ run:
     );
   });
 
+  it("compiles optional draft boolean filter on GitHub PR triggers and rejects non-booleans", () => {
+    const yaml = `
+name: ready-prs
+on:
+  github.pull_request_synchronized:
+    connection: getpaseo-github
+    filters:
+      from_users: [boudra]
+      draft: false
+run:
+  target:
+    daemon: devbox
+    cwd: /workspace/company
+  agent:
+    provider: codex
+  prompt: Check it
+`;
+    assert.deepEqual(compileTriggerDocument(yaml).events[0]?.filters, {
+      from_users: ["boudra"],
+      draft: false,
+      connection: "getpaseo-github",
+    });
+    assert.throws(
+      () => compileTriggerDocument(yaml.replace("draft: false", 'draft: "false"')),
+      TriggerDocumentError,
+    );
+  });
+
   it("rejects a trigger without events at the document boundary", () => {
     assert.throws(
       () =>
