@@ -113,7 +113,6 @@ async function createMemoryHarness(): Promise<WakeupHarness> {
   const wakeups = new Map<string, WorkflowWakeupRecord>();
   const runId = randomUUID();
   const daemonId = randomUUID();
-  const database = createMemoryDatabase();
 
   return {
     runId,
@@ -145,7 +144,7 @@ async function createMemoryHarness(): Promise<WakeupHarness> {
     reschedule: async (at) => {
       rescheduleMemoryWorkflowRun(wakeups, runId, at);
     },
-    close: () => database.close(),
+    close: async () => {},
   };
 }
 
@@ -280,3 +279,53 @@ for (const [label, createHarness] of [
     });
   });
 }
+
+describe("MemoryDatabase.rescheduleWorkflowRun", () => {
+  it("preserves future wakeAt across leased reschedule through the database adapter", async () => {
+    const organizationId = `org_${randomUUID()}`;
+    const database = createMemoryDatabase({ organizationIds: [organizationId] });
+    try {
+      const project = await database.createProject({
+        organizationId,
+        name: "Wakeup Memory",
+        slug: `wakeup-memory-${randomUUID().slice(0, 8)}`,
+        createdByUserId: null,
+      });
+      const revision = await database.insertProjectConfigurationRevision({
+        projectId: project.id,
+        sourceKind: "manual",
+        sourceEvidence: { kind: "manual" },
+        rawYaml: "version: 2\n",
+        normalizedConfiguration: { environments: [], triggers: [] },
+        contentHash: randomUUID(),
+      });
+      await database.activateProjectConfigurationRevision(project.id, revision.id, []);
+      const accepted = await database
+        .workflowStore({
+          organizationId,
+          projectId: project.id,
+          configurationRevisionId: revision.id,
+        })
+        .acceptRun({
+          workflowId: "wakeup-memory",
+          initialState: "done",
+          subjectData: {},
+          onConflict: "ignore",
+          inputs: {},
+          now: T0,
+        });
+      assert.equal(accepted.action, "started");
+      const runId = accepted.run.id;
+
+      await database.wakeWorkflowRun(runId, T0);
+      const claimed = await database.claimV2WorkflowWakeup(T0, 30_000);
+      assert.equal(claimed?.triggerRunId, runId);
+
+      await database.rescheduleWorkflowRun(runId, T_PLUS_60S);
+      assert.equal(await database.claimV2WorkflowWakeup(T_PLUS_30S, 30_000), undefined);
+      assert.equal((await database.claimV2WorkflowWakeup(T_PLUS_60S, 30_000))?.triggerRunId, runId);
+    } finally {
+      await database.close();
+    }
+  });
+});
