@@ -466,7 +466,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
           )
         : undefined;
       if (refusal !== undefined) {
-        return this.refuseAttempt(tx, step, refusal.reason, refusal.at, visit);
+        return this.refuseAttempt(tx, run, step, refusal.reason, refusal.at, visit);
       }
       const nextVisits = withAttemptVisit(runState.attemptVisits, step.id, visit, dbAttempt);
       const nextData = updateStateData(run.state_data, {
@@ -609,9 +609,9 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
   }
 
   /**
-   * The one way an attempt starts, new or resumed. An explicit `park` holds the attempt without
-   * starting it. With `limits`, one that is over a limit is parked, and one whose run has paused
-   * or ended is refused.
+   * The one way an attempt starts, new or resumed. One whose run has paused or ended is refused,
+   * even without `limits`. An explicit `park` holds the attempt without starting it. With
+   * `limits`, one that is over a limit is parked.
    */
   private async admitAttempt(
     tx: QueryHandle,
@@ -625,6 +625,19 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
   ): Promise<StepAttemptRecord> {
     const { limits, park } = options;
     const visit = attemptVisit(run.state_data, step.id, step.attempt);
+    const runState = readStateData(run.state_data);
+    const at = now ?? new Date();
+    const refusal = refusalForAdmission(
+      {
+        status: fromDbRunStatus(run.status),
+        terminalReason: runState.terminalReason,
+        failureReason: run.failure_reason,
+      },
+      at,
+    );
+    if (refusal !== undefined) {
+      return this.refuseAttempt(tx, run, step, refusal.reason, refusal.at, visit);
+    }
     if (park !== undefined) {
       if (now === undefined) {
         throw new Error("cannot park step attempt without a timestamp");
@@ -637,7 +650,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
         : decideAdmission({
             run: {
               status: fromDbRunStatus(run.status),
-              terminalReason: readStateData(run.state_data).terminalReason,
+              terminalReason: runState.terminalReason,
               failureReason: run.failure_reason,
             },
             limits,
@@ -645,14 +658,16 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
             now,
           });
     if (admission.kind === "refuse") {
-      return this.refuseAttempt(tx, step, admission.reason, admission.at, visit);
+      return this.refuseAttempt(tx, run, step, admission.reason, admission.at, visit);
     }
     if (admission.kind === "park") {
       return this.parkAttempt(tx, run, step, admission.wait, admission.at);
     }
-    await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [step.id]);
-    await tx.query(
-      `update trigger_runs set status = 'running', current_state = $2, state_data = $3 where id = $1`,
+    const updatedRun = await tx.query<TriggerRunRow>(
+      `update trigger_runs
+       set status = 'running', current_state = $2, state_data = $3
+       where id = $1 and status in ('running', 'waiting')
+       returning *`,
       [
         run.id,
         step.step_id,
@@ -661,6 +676,36 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
           : updateStateData(run.state_data, { updatedAt: now.toISOString() }),
       ],
     );
+    if (updatedRun.rows[0] === undefined) {
+      const currentRun = (
+        await tx.query<TriggerRunRow>(`select * from trigger_runs where id = $1`, [run.id])
+      ).rows[0];
+      if (currentRun === undefined) {
+        throw new Error(`run "${run.id}" not found`);
+      }
+      const currentRefusal = refusalForAdmission(
+        {
+          status: fromDbRunStatus(currentRun.status),
+          terminalReason: readStateData(currentRun.state_data).terminalReason,
+          failureReason: currentRun.failure_reason,
+        },
+        at,
+      );
+      if (currentRefusal === undefined) {
+        throw new Error(
+          `cannot admit step attempt "${step.id}" on run "${run.id}" in status "${currentRun.status}"`,
+        );
+      }
+      return this.refuseAttempt(
+        tx,
+        currentRun,
+        step,
+        currentRefusal.reason,
+        currentRefusal.at,
+        visit,
+      );
+    }
+    await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [step.id]);
     const started = await tx.query<WorkflowStepRunRow>(
       `update workflow_step_runs
        set status = 'running', started_at = coalesce($2::timestamptz, started_at, now())
@@ -677,11 +722,20 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
 
   private async refuseAttempt(
     tx: QueryHandle,
+    run: TriggerRunRow,
     step: WorkflowStepRunRow,
     reason: string,
     now: Date,
     visit: number,
   ): Promise<StepAttemptRecord> {
+    if (attemptVisit(run.state_data, step.id, step.attempt) !== visit) {
+      const runState = readStateData(run.state_data);
+      const nextVisits = withAttemptVisit(runState.attemptVisits, step.id, visit, step.attempt);
+      if (nextVisits !== undefined) {
+        const nextData = updateStateData(run.state_data, { attemptVisits: nextVisits });
+        await tx.query(`update trigger_runs set state_data = $2 where id = $1`, [run.id, nextData]);
+      }
+    }
     await tx.query(`delete from workflow_waits where step_attempt_id = $1`, [step.id]);
     const refused = await tx.query<WorkflowStepRunRow>(
       `update workflow_step_runs
