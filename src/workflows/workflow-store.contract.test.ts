@@ -1220,18 +1220,16 @@ describe("WorkflowStore admitAttempt invariant on unlimited steps", () => {
         configurationRevisionId: "rev_mem",
       },
     });
-    const admitAttempt =
-      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- exercises the private admission invariant directly because public callers guard status ahead of it
-      (
-        store as unknown as {
-          admitAttempt(
-            run: TriggerRunRecord,
-            step: WorkflowStepRunRecord,
-            options: { readonly limits?: StepLimitsIR },
-            now: Date | undefined,
-          ): { status: string; error?: string };
-        }
-      ).admitAttempt.bind(store);
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- exercises the private admission invariant directly because public callers guard status ahead of it
+    const memStore = store as unknown as {
+      admitAttempt(
+        run: TriggerRunRecord,
+        step: WorkflowStepRunRecord,
+        options: { readonly limits?: StepLimitsIR },
+        now: Date | undefined,
+      ): { status: string; error?: string };
+    };
+    const admitAttempt = memStore.admitAttempt.bind(store);
 
     for (const testCase of nonLiveCases) {
       for (const now of [t0, undefined]) {
@@ -1324,19 +1322,17 @@ describe("WorkflowStore admitAttempt invariant on unlimited steps", () => {
           configurationRevisionId,
         },
       });
-      const admitAttempt =
-        // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- exercises the private admission invariant and SQL guard directly because public callers guard status ahead of it
-        (
-          store as unknown as {
-            admitAttempt(
-              tx: unknown,
-              run: Record<string, unknown>,
-              step: Record<string, unknown>,
-              options: { readonly limits?: StepLimitsIR },
-              now: Date | undefined,
-            ): Promise<{ status: string; error?: string }>;
-          }
-        ).admitAttempt.bind(store);
+      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- exercises the private admission invariant and SQL guard directly because public callers guard status ahead of it
+      const pgStore = store as unknown as {
+        admitAttempt(
+          tx: unknown,
+          run: Record<string, unknown>,
+          step: Record<string, unknown>,
+          options: { readonly limits?: StepLimitsIR },
+          now: Date | undefined,
+        ): Promise<{ status: string; error?: string }>;
+      };
+      const admitAttempt = pgStore.admitAttempt.bind(store);
 
       const createWaitingAttempt = async (dbStatus: string, reason?: string) => {
         const accepted = await store.acceptRun({

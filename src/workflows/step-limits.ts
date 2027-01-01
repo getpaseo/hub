@@ -39,6 +39,9 @@ export type Admission =
       readonly wake?: { readonly reasons: readonly StepLimitWaitReason[]; readonly at: Date };
     };
 
+/** What a store does with an attempt whose run is already known to be live (`running` or `waiting`). */
+export type LiveAdmission = Exclude<Admission, { readonly kind: "refuse" }>;
+
 export interface AdmissionRunState {
   readonly status: WorkflowRunStatus;
   readonly terminalReason: string | undefined;
@@ -46,7 +49,7 @@ export interface AdmissionRunState {
 }
 
 /** A step with no limits to check starts without reading usage. */
-export const UNLIMITED_ADMISSION: Admission = { kind: "start" };
+export const UNLIMITED_ADMISSION: LiveAdmission = { kind: "start" };
 
 /**
  * Returns a refusal decision when a run cannot start or park a new attempt, or `undefined` when
@@ -60,6 +63,19 @@ export function refusalForAdmission(
   return { kind: "refuse", reason: run.terminalReason ?? run.failureReason ?? run.status, at: now };
 }
 
+/** Decides whether a live run starts immediately or parks behind its step limits. */
+export function decideLiveAdmission(
+  limits: StepLimitsIR,
+  usage: StepUsage,
+  now: Date,
+): LiveAdmission {
+  const wait = stepLimitWait(limits, usage, now);
+  if (wait !== undefined) return { kind: "park", wait, at: now };
+  // Places freed together all wake one waiter, so a start that leaves room wakes the next.
+  if (!hasRoomAfterStart(limits, usage)) return { kind: "start" };
+  return { kind: "start", wake: { reasons: STEP_LIMIT_REASONS, at: now } };
+}
+
 export function decideAdmission(request: {
   readonly run: AdmissionRunState;
   readonly limits: StepLimitsIR;
@@ -69,11 +85,7 @@ export function decideAdmission(request: {
   const { run, limits, usage, now: at } = request;
   const refusal = refusalForAdmission(run, at);
   if (refusal !== undefined) return refusal;
-  const wait = stepLimitWait(limits, usage, at);
-  if (wait !== undefined) return { kind: "park", wait, at };
-  // Places freed together all wake one waiter, so a start that leaves room wakes the next.
-  if (!hasRoomAfterStart(limits, usage)) return { kind: "start" };
-  return { kind: "start", wake: { reasons: STEP_LIMIT_REASONS, at } };
+  return decideLiveAdmission(limits, usage, at);
 }
 
 /**
