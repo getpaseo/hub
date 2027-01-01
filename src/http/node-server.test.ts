@@ -688,14 +688,17 @@ async function observedRequest(
   );
 }
 
+interface ObservedResponse {
+  status: number;
+  contentType: string | undefined;
+  body: string;
+}
+
 async function withOriginServer<T>(
   handler: (request: Request) => Response | Promise<Response>,
   options: FetchRequestOptions,
   run: (
-    send: (
-      path: string,
-      headers: Record<string, string>,
-    ) => Promise<{ status: number; contentType: string | undefined; body: string }>,
+    send: (path: string, headers: Record<string, string>) => Promise<ObservedResponse>,
     port: number,
   ) => Promise<T>,
 ): Promise<T> {
@@ -705,7 +708,7 @@ async function withOriginServer<T>(
   if (address === null || typeof address === "string") throw new Error("server did not bind");
   try {
     const send = (path: string, headers: Record<string, string>) =>
-      new Promise<Awaited<ReturnType<Parameters<typeof run>[0]>>>((resolve, reject) => {
+      new Promise<ObservedResponse>((resolve, reject) => {
         const outgoing = httpRequest(
           { host: "127.0.0.1", port: address.port, path, headers },
           (incoming) => {
