@@ -42,6 +42,8 @@ const SLACK_THREAD_REPLIES_MAX_PAGES = 10;
 const SLACK_THREAD_CONTEXT_LIMIT = 50;
 const SLACK_REACTION_TARGET_GONE = ["message_not_found", "channel_not_found"] as const;
 
+export type SlackAgentSessionStatus = "processing" | "active";
+
 export interface SlackAttachmentMetadata {
   id: string;
   filename: string;
@@ -83,6 +85,17 @@ export interface SlackBotClient {
     channelId: string;
     messageTs: string;
     name: string;
+  }): Promise<void>;
+  /**
+   * Sets the status of the thread's agent session. `processing` shows Slack's working indicator
+   * and its stop button. Slack keeps it until the app sets `active`, even after the app replies.
+   */
+  setAgentSessionStatus?(input: {
+    organizationId: string;
+    teamId: string;
+    channelId: string;
+    threadTs: string;
+    status: SlackAgentSessionStatus;
   }): Promise<void>;
   readThreadMessages?(input: {
     organizationId: string;
@@ -341,6 +354,14 @@ export function createSlackBotClient(options: {
         "reactions.remove",
         { channel: input.channelId, timestamp: input.messageTs, name: input.name },
         ["no_reaction", ...SLACK_REACTION_TARGET_GONE],
+      ),
+    setAgentSessionStatus: (input) =>
+      call(
+        input.organizationId,
+        input.teamId,
+        "agents.sessions.setStatus",
+        { channel_id: input.channelId, thread_ts: input.threadTs, status: input.status },
+        [...SLACK_REACTION_TARGET_GONE],
       ),
     readThreadMessages,
     lookupUserName,
