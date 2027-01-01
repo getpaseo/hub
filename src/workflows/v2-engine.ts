@@ -1215,7 +1215,12 @@ export class WorkflowV2Engine {
       integrations,
       clock: { now: () => this.now() },
       // A queued wakeup runs the next in line on its own revision, not this engine's.
-      scheduleRunWakeup: (runId, at) => database.nudgeWorkflowRun(runId, at),
+      scheduleRunWakeup: (runId, at) => {
+        const now = this.now();
+        return at.getTime() > now.getTime()
+          ? database.rescheduleWorkflowRun(runId, at)
+          : database.nudgeWorkflowRun(runId, at);
+      },
       scopeId: organizationId,
       connections: createOrgIntegrationConnections(database, organizationId),
       workflows,

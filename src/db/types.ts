@@ -1372,6 +1372,11 @@ export interface Database {
   wakeWorkflowRun(triggerRunId: string, availableAt: Date): Promise<void>;
   /** `wakeWorkflowRun` that leaves the run with a worker already holding it. */
   nudgeWorkflowRun(triggerRunId: string, availableAt: Date): Promise<void>;
+  /**
+   * `nudgeWorkflowRun` that advances a leased row's due time to `availableAt`, for parking a run
+   * on a future backoff or wait without delaying an unleased wakeup.
+   */
+  rescheduleWorkflowRun(triggerRunId: string, availableAt: Date): Promise<void>;
   deleteWorkflowWakeup(triggerRunId: string): Promise<void>;
   createWorkflowStepExecution(input: WorkflowStepExecutionInput): Promise<{
     stepRun: WorkflowStepRunRecord;
