@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { onTestFinished } from "vitest";
 import { createDatabase } from "../db/pg.js";
 import { type DatabaseRuntime, embeddedDatabaseRuntime } from "../db/runtime/index.js";
+import type { createDispatcherWithEngine } from "../dispatcher/index.js";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { UNLIMITED_TEMPLATE } from "../entitlements/catalog.js";
 import { EntitlementsService } from "../entitlements/service.js";
@@ -115,6 +116,34 @@ export async function connectGitHub(fx: WorkflowV2Fixture) {
     [fx.organizationId, githubConnectionId, repositoryId],
   );
   return { githubConnectionId, installationId, repositoryId };
+}
+
+/** Submits a manual run, lets the worker take it as far as it goes, and resolves to its run id. */
+export async function runManually(
+  fx: WorkflowV2Fixture,
+  hub: Pick<ReturnType<typeof createDispatcherWithEngine>, "handler" | "v2Engine">,
+  request: {
+    projectId: string;
+    trigger: string;
+    input?: Record<string, number>;
+    receivedAt: Date;
+  },
+): Promise<string> {
+  const accepted = await fx.database.persistManualEvent({
+    organizationId: fx.organizationId,
+    projectId: request.projectId,
+    deliveryId: `manual-${randomUUID()}`,
+    source: "manual.run",
+    payload: { trigger: request.trigger, ...request.input },
+    receivedAt: request.receivedAt,
+  });
+  assert.equal(accepted.status, "accepted");
+  await hub.handler(accepted.event);
+  await hub.v2Engine.processAvailable();
+  const [run] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+    accepted.event.providerEventReceiptId,
+  );
+  return run!.id;
 }
 
 /** Answers each machine launch with the fixture's execution for that step and keeps the intents. */

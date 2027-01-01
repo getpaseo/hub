@@ -1,4 +1,5 @@
 import type { OutcomeIR } from "@getpaseo/workflows";
+import { decodeEntitlementDenialFailureReason } from "../entitlements/denial.js";
 
 /**
  * Why `reported` cannot end a step that declares `outcomes`, or undefined when it can. The agent
@@ -18,4 +19,13 @@ export function reportedOutcome(result: unknown): string | undefined {
   if (typeof result !== "object" || result === null) return undefined;
   const outcome: unknown = Reflect.get(result, "outcome");
   return typeof outcome === "string" ? outcome : undefined;
+}
+
+/**
+ * How a failed step reports `error` to the engine, which retries a failure unless told not to.
+ * An entitlement denial does not clear on a retry.
+ */
+export function stepFailure(error: string): { error: string; retryable?: false } {
+  const denied = decodeEntitlementDenialFailureReason(error) !== undefined;
+  return denied ? { error, retryable: false } : { error };
 }

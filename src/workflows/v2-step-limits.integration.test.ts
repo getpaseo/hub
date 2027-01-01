@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
 import { describe, it } from "vitest";
 import { createDaemonModule } from "../daemons/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import { authorityWithoutCredentials, fakeDaemonConnection } from "../test-utils/fake-daemon.js";
-import { createWorkflowV2Fixture } from "../test-utils/workflow-v2-fixture.js";
+import { createWorkflowV2Fixture, runManually } from "../test-utils/workflow-v2-fixture.js";
 
 const START = new Date("2026-10-01T12:00:00.000Z");
 const MINUTE_MS = 60_000;
@@ -102,21 +101,17 @@ async function createHub(workflow: LimitedWorkflow) {
       });
     },
     async run(pr: number) {
-      const accepted = await fx.database.persistManualEvent({
-        organizationId: fx.organizationId,
-        projectId: saved.trigger.runtimeProjectId,
-        deliveryId: `limit-${randomUUID()}`,
-        source: "manual.run",
-        payload: { trigger: "limited", pr_number: pr },
-        receivedAt: world.now,
-      });
-      assert.equal(accepted.status, "accepted");
-      await handler(accepted.event);
-      await v2Engine.processAvailable();
-      const [run] = await fx.database.findTriggerRunsByProviderEventReceiptId(
-        accepted.event.providerEventReceiptId,
+      const runId = await runManually(
+        fx,
+        { handler, v2Engine },
+        {
+          projectId: saved.trigger.runtimeProjectId,
+          trigger: "limited",
+          input: { pr_number: pr },
+          receivedAt: world.now,
+        },
       );
-      runIds.set(pr, run!.id);
+      runIds.set(pr, runId);
     },
     async finish(pr: number, status: "succeeded" | "failed" = "succeeded") {
       const step = await stepOf(pr);
