@@ -29,6 +29,7 @@ import type { ProviderConnectionRegistration, ProviderRegistration } from "../re
 import {
   createSlackConnectionClient,
   hasRequiredSlackScopes,
+  SLACK_AGENT_SESSION_SCOPE,
   type SlackConnectionClient,
   type SlackInstallation,
   SlackBotVerificationError,
@@ -173,6 +174,10 @@ export function createSlackRegistration(
           ...(attachments === undefined ? {} : { attachments }),
           botUserIdForWorkspace: async (organizationId, teamId) =>
             (await findSlackBindingForOrganization(database, organizationId, teamId))?.botUserId,
+          agentSessionAvailable: async (organizationId, teamId) =>
+            (
+              await findSlackBindingForOrganization(database, organizationId, teamId)
+            )?.scopes.includes(SLACK_AGENT_SESSION_SCOPE) ?? false,
           client: bot,
         }),
     ],

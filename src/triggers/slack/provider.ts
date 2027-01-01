@@ -11,7 +11,7 @@ import {
   type TriggerProviderMatch,
   type TriggerProviderReactionState,
 } from "../index.js";
-import type { SlackBotClient, SlackThreadMessage } from "./client.js";
+import type { SlackAgentSessionStatus, SlackBotClient, SlackThreadMessage } from "./client.js";
 import { NormalizedSlackMentionEventSchema, type NormalizedSlackMentionEvent } from "./events.js";
 import {
   matchSlackTriggers,
@@ -116,7 +116,13 @@ export function createSlackTriggerProvider(options: {
   client: SlackBotClient;
   attachments?: AttachmentCapabilityRegistry;
   billingUrlForOrganization?: (organizationId: string) => Promise<string>;
+  /**
+   * Whether the workspace's install granted `assistant:write`. Without it Slack refuses the
+   * agent session call, so Hub skips it instead of logging a failure on every run.
+   */
+  agentSessionAvailable?: (organizationId: string, teamId: string) => Promise<boolean>;
 }): TriggerProvider<"slack", SlackTriggerContext, SlackOutputContext, SlackMaterializedContext> {
+  const session = createAgentSession(options.client, options.agentSessionAvailable);
   return {
     name: "slack",
     eventNames: ["slack.mention"],
@@ -315,14 +321,17 @@ export function createSlackTriggerProvider(options: {
     async onAgentExecutionStarted(context, _outputContext, reactionState) {
       if (slackReactionPhase(reactionState) === "started") return reactionState;
       await replaceReaction(options.client, context.target, "eyes", "hourglass_flowing_sand");
+      await session.processing(context.target);
       return { phase: "started" };
     },
     async onAgentExecutionCompleted(context, _outputContext, _result, reactionState) {
+      await session.idle(context.target);
       await removeReactionForPhase(options.client, context.target, reactionState, "started");
       await addReaction(options.client, context.target, "white_check_mark");
       return null;
     },
     async onAgentExecutionFailed(context, _output, reason, reactionState) {
+      await session.idle(context.target);
       await failWithNotice(
         options.client,
         context.target,
@@ -337,6 +346,7 @@ export function createSlackTriggerProvider(options: {
     },
     async onMachineTerminated(context, reason, reactionState) {
       if (reason === "launch_failed" || reason === "daemon_disconnected") {
+        await session.idle(context.target);
         await failWithNotice(
           options.client,
           context.target,
@@ -347,6 +357,41 @@ export function createSlackTriggerProvider(options: {
       }
       return reactionState;
     },
+  };
+}
+
+/**
+ * The thread's Slack agent session: `processing` while the agent runs, which shows Slack's
+ * working indicator, and `active` once it ends. It sits on top of the reactions, so every
+ * failure is reported and swallowed. Slack does not end `processing` when the bot replies, so
+ * every terminal hook sets `active`.
+ */
+function createAgentSession(
+  client: SlackBotClient,
+  available: ((organizationId: string, teamId: string) => Promise<boolean>) | undefined,
+) {
+  async function set(target: SlackOutputContext, status: SlackAgentSessionStatus): Promise<void> {
+    if (client.setAgentSessionStatus === undefined || available === undefined) return;
+    try {
+      if (!(await available(target.organizationId, target.teamId))) return;
+      await client.setAgentSessionStatus({
+        organizationId: target.organizationId,
+        teamId: target.teamId,
+        channelId: target.channelId,
+        threadTs: target.threadTs,
+        status,
+      });
+    } catch (error) {
+      reportFailure(
+        error,
+        { operation: "slack.agent_session.status", component: "triggers", provider: "slack" },
+        { diagnostic: { teamId: target.teamId, channelId: target.channelId } },
+      );
+    }
+  }
+  return {
+    processing: (target: SlackOutputContext) => set(target, "processing"),
+    idle: (target: SlackOutputContext) => set(target, "active"),
   };
 }
 
