@@ -5,6 +5,7 @@ import {
   type IntegrationConnections,
   type JsonValue as WorkflowJsonValue,
   type NormalizedIntegrationEvent,
+  type StepAttemptRecord,
   type StepRetryWaitReason,
   type StepWaitSpec,
   type SuspendedWaitRecord,
@@ -57,6 +58,7 @@ import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { isRecord, isRecoverablePreHandoffExecution, readFailureReason } from "./step-context.js";
 import { reportedOutcome } from "./step-outcome.js";
 import { recordRuntime } from "./run-deadline.js";
+import { attemptVisit } from "./step-visits.js";
 import { V2GitHubTriggerFilterSchema } from "./v2-compile.js";
 
 const DEFAULT_LEASE_MS = 30_000;
@@ -962,7 +964,7 @@ export class WorkflowV2Engine {
       runId: run.id,
       workflowId: workflowIr.id,
       stepId: step.stepId,
-      attempt: step.attempt,
+      attempt: attemptVisit(run.stateData, step.id, step.attempt),
       executionId: executionIdForEngine,
       prompt: "",
       env: {},
@@ -1181,12 +1183,15 @@ export class WorkflowV2Engine {
     organizationId: string,
   ): WorkflowEngine {
     let currentStepAttempt: number | undefined;
+    // Only a running attempt executes; a parked or refused one leaves no number behind.
+    const trackAttempt = <T extends StepAttemptRecord | undefined>(attempt: T): T => {
+      currentStepAttempt = attempt?.status === "running" ? attempt.attempt : undefined;
+      return attempt;
+    };
     const attemptAwareStore = delegateWorkflowStore(store, {
-      beginStepAttempt: async (input) => {
-        const attempt = await store.beginStepAttempt(input);
-        currentStepAttempt = attempt.attempt;
-        return attempt;
-      },
+      beginStepAttempt: async (input) => trackAttempt(await store.beginStepAttempt(input)),
+      resumeStepAttempt: async (attemptId, options) =>
+        trackAttempt(await store.resumeStepAttempt(attemptId, options)),
       suspendStepAttempt: async (attemptId, wait, now) => {
         currentStepAttempt = undefined;
         return store.suspendStepAttempt(attemptId, wait, now);

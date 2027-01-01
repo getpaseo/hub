@@ -23,7 +23,10 @@ import {
   type LaunchMachineIntent,
 } from "../dispatcher/launch-machine-intent.js";
 import { EntitlementDenied } from "../entitlements/catalog.js";
-import { encodeEntitlementDenialFailureReason } from "../entitlements/denial.js";
+import {
+  decodeEntitlementDenialFailureReason,
+  encodeEntitlementDenialFailureReason,
+} from "../entitlements/denial.js";
 import type { EntitlementsService } from "../entitlements/service.js";
 import type { ExecutionAuthority } from "../execution-authority/index.js";
 import { CompiledIntegrationToolGrantsSchema } from "../integration-tools/grants.js";
@@ -132,7 +135,9 @@ export class HubAgentRunner implements AgentRunnerContract {
 
     const startedAt = this.now();
     if (run.deadlineAt.getTime() <= startedAt.getTime()) {
-      return { status: "failed", error: "whole_run_timeout", retryable: false };
+      // Not a step failure, which would follow `on_error`. The worker cancels the overdue run,
+      // and this holds the unstarted attempt until it does.
+      return { status: "pending", reason: "whole_run_timeout" };
     }
     const maxRuntimeMs = request.maxRuntimeMs ?? DEFAULT_STEP_MAX_RUNTIME_MS;
     const idleTimeoutMs = request.idleTimeoutMs ?? DEFAULT_STEP_IDLE_TIMEOUT_MS;
@@ -187,18 +192,7 @@ export class HubAgentRunner implements AgentRunnerContract {
     if (execution === undefined) {
       return { status: "failed", error: `agent execution not found: ${executionId}` };
     }
-    if (execution.status === "succeeded") {
-      await this.releaseAuthorityIfOwned(execution.id);
-      return completedResultFromExecution(execution);
-    }
-    if (execution.status === "failed") {
-      await this.releaseAuthorityIfOwned(execution.id);
-      return {
-        status: "failed",
-        error: readFailureReason(execution.result) ?? "agent_execution_failed",
-      };
-    }
-    return { status: "running", executionId: execution.id };
+    return this.resultOfExecution(execution);
   }
 
   async releaseAuthorityIfOwned(executionId: string): Promise<void> {
@@ -223,10 +217,10 @@ export class HubAgentRunner implements AgentRunnerContract {
       }
       return this.dispatchPersistedIntent(existing.launchIntent, existing.id, stepRunId, request);
     }
-    return this.resolveNonPreHandoffExecution(existing);
+    return this.resultOfExecution(existing);
   }
 
-  private async resolveNonPreHandoffExecution(
+  private async resultOfExecution(
     execution: Pick<AgentExecutionRecord, "id" | "status" | "result">,
   ): Promise<AgentStepRes> {
     if (execution.status === "succeeded") {
@@ -235,10 +229,7 @@ export class HubAgentRunner implements AgentRunnerContract {
     }
     if (execution.status === "failed") {
       await this.releaseAuthorityIfOwned(execution.id);
-      return {
-        status: "failed",
-        error: readFailureReason(execution.result) ?? "agent_execution_failed",
-      };
+      return failedResultFromExecution(execution);
     }
     return { status: "running", executionId: execution.id };
   }
@@ -334,7 +325,7 @@ export class HubAgentRunner implements AgentRunnerContract {
           request,
         );
       }
-      return this.resolveNonPreHandoffExecution(created.execution);
+      return this.resultOfExecution(created.execution);
     }
 
     return this.dispatchPersistedIntent(intent, created.execution.id, stepRun.id, request);
@@ -367,18 +358,7 @@ export class HubAgentRunner implements AgentRunnerContract {
     if (execution.id !== expectedExecutionId) {
       throw new Error(`durable dispatch returned a different execution: ${execution.id}`);
     }
-    if (execution.status === "succeeded") {
-      await this.releaseAuthorityIfOwned(execution.id);
-      return completedResultFromExecution(execution);
-    }
-    if (execution.status === "failed") {
-      await this.releaseAuthorityIfOwned(execution.id);
-      return {
-        status: "failed",
-        error: readFailureReason(execution.result) ?? "agent_execution_failed",
-      };
-    }
-    return { status: "running", executionId: execution.id };
+    return this.resultOfExecution(execution);
   }
 
   private async prepareStepIntent(
@@ -785,6 +765,13 @@ function completedResultFromExecution(
     ...(outcome === undefined ? {} : { outcome }),
     ...(output === undefined ? {} : { output }),
   };
+}
+
+function failedResultFromExecution(execution: Pick<AgentExecutionRecord, "result">): AgentStepRes {
+  const error = readFailureReason(execution.result) ?? "agent_execution_failed";
+  // The engine retries a failure unless told not to, and a denial does not clear on a retry.
+  const denied = decodeEntitlementDenialFailureReason(error) !== undefined;
+  return { status: "failed", error, ...(denied ? { retryable: false } : {}) };
 }
 
 function encodeReservationDenial(denied: MeterReservationDenied): string {
