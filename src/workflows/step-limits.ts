@@ -76,18 +76,6 @@ export function decideLiveAdmission(
   return { kind: "start", wake: { reasons: STEP_LIMIT_REASONS, at: now } };
 }
 
-export function decideAdmission(request: {
-  readonly run: AdmissionRunState;
-  readonly limits: StepLimitsIR;
-  readonly usage: StepUsage;
-  readonly now: Date;
-}): Admission {
-  const { run, limits, usage, now: at } = request;
-  const refusal = refusalForAdmission(run, at);
-  if (refusal !== undefined) return refusal;
-  return decideLiveAdmission(limits, usage, at);
-}
-
 /**
  * When a resumed attempt starts. `undefined` for an unlimited resume with no time of its own,
  * which keeps the start the attempt had.
