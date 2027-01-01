@@ -7,6 +7,7 @@ import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js
 import { createExecutionAuthority } from "../execution-authority/index.js";
 import {
   createGitHubWorkflowIntegration,
+  GitHubPullRequestNotFoundError,
   type GitHubCheckRun,
   type GitHubCombinedStatus,
   type GitHubMergePullRequestResult,
@@ -41,6 +42,7 @@ class InjectableGitHubApiClient implements GitHubWorkflowApiClient {
   mergeCalls: Array<{ expectedHeadSha: string; method: string; prNumber: number }> = [];
   deletedBranches: Array<{ owner: string; repo: string; branch: string }> = [];
   onGetPullRequest?: () => void;
+  getPullRequestError?: unknown;
 
   private async track<T>(label: string, fn: () => Promise<T>): Promise<T> {
     this.calls.push(label);
@@ -52,6 +54,9 @@ class InjectableGitHubApiClient implements GitHubWorkflowApiClient {
       `getPullRequest:${input.owner}/${input.repo}#${String(input.prNumber)}`,
       async () => {
         this.onGetPullRequest?.();
+        if (this.getPullRequestError !== undefined) {
+          throw this.getPullRequestError;
+        }
         return { ...this.pr };
       },
     );
@@ -1682,5 +1687,111 @@ states:
     assert.equal((await db.peekV2WorkflowSignals(runId)).length, 1);
     await store.transitionRun({ runId, status: "done", now: currentTime });
     assert.equal((await db.peekV2WorkflowSignals(runId)).length, 0);
+  });
+
+  it("executes github.get_pr inside a deployed v2 workflow, passing metadata to the next state and routing 404 to not_found", async () => {
+    const fx = await createGitHubV2Fixture();
+    try {
+      const yaml = `version: 2
+name: lookup-pr-workflow
+on:
+  - event: manual.run
+    next: lookup
+states:
+  lookup:
+    kind: github.get_pr
+    input:
+      connection: getpaseo
+      repo: getpaseo/paseo
+      pr_number: "\${{ event.pr_number }}"
+    on:
+      found:
+        next: inspect
+      not_found:
+        terminal: failed
+        reason: pr_missing
+  inspect:
+    kind: agent
+    target:
+      daemon: devbox
+      cwd: /workspace/paseo
+    agent:
+      provider: codex
+    prompt: "sha=\${{ steps.lookup.outputs.head_sha }} base=\${{ steps.lookup.outputs.base_ref }} head=\${{ steps.lookup.outputs.head_ref }} draft=\${{ steps.lookup.outputs.draft }}"
+    on:
+      ok:
+        terminal: done
+`;
+      const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
+      const ghClient = new InjectableGitHubApiClient();
+      ghClient.pr = {
+        number: 77,
+        state: "open",
+        merged: false,
+        draft: true,
+        headSha: "sha-lookup-77",
+        headRef: "feat/lookup",
+        baseRef: "release/v2",
+        headRepoFullName: "getpaseo/paseo",
+        baseRepoFullName: "getpaseo/paseo",
+        mergeable: null,
+        mergeableState: "unknown",
+      };
+      const launchedPrompts: string[] = [];
+      const currentTime = new Date("2026-10-01T18:00:00.000Z");
+      const { handler, v2Engine } = createDispatcherWithEngine({
+        database: fx.database,
+        entitlements: fx.entitlements,
+        integrations: [createGitHubWorkflowIntegration({ client: ghClient })],
+        dispatchableDaemonIds: () => [fx.daemonId],
+        now: () => currentTime,
+        dispatchLaunchMachineIntent: async (intent: LaunchMachineIntent) => {
+          launchedPrompts.push(intent.prompt);
+          const execution = await fx.database.findAgentExecutionByWorkflowStepRunId(
+            intent.workflowStepRunId!,
+          );
+          return { execution };
+        },
+      });
+
+      const startManual = async (deliveryId: string, prNumber: number) => {
+        const persisted = await fx.database.persistManualEvent({
+          organizationId: fx.organizationId,
+          projectId: trigger.runtimeProjectId,
+          deliveryId,
+          source: "manual.run",
+          payload: { trigger: "lookup-pr-workflow", pr_number: prNumber },
+          receivedAt: currentTime,
+        });
+        assert.equal(persisted.status, "accepted");
+        await handler(persisted.event);
+        const [run] = await fx.database.findTriggerRunsByProviderEventReceiptId(
+          persisted.event.providerEventReceiptId,
+        );
+        assert.ok(run?.outcome === "accepted");
+        return run.id;
+      };
+
+      const foundRunId = await startManual("lookup-found", 77);
+      await v2Engine.processAvailable();
+      assert.equal(
+        launchedPrompts[0],
+        "sha=sha-lookup-77 base=release/v2 head=feat/lookup draft=true",
+      );
+      const foundSteps = await fx.database.listWorkflowStepRunsForTriggerRun(foundRunId);
+      const foundLookup = foundSteps.find((s) => s.stepId === "lookup");
+      assert.equal(foundLookup?.status, "succeeded");
+      assert.equal(foundLookup?.outcome, "found");
+
+      ghClient.getPullRequestError = new GitHubPullRequestNotFoundError("getpaseo", "paseo", 999);
+      const missingRunId = await startManual("lookup-missing", 999);
+      await v2Engine.processAvailable();
+      const missingRun = await fx.database.findTriggerRunById(missingRunId);
+      assert.equal(missingRun?.outcome, "accepted");
+      assert.equal(missingRun?.status, "failed");
+      assert.equal(missingRun?.failureReason, "pr_missing");
+    } finally {
+      await fx.close();
+    }
   });
 });

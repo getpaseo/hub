@@ -4,6 +4,7 @@ import type {
 } from "../../workflows/integration-contract.js";
 import {
   createOctokitGitHubWorkflowApiClient,
+  GitHubPullRequestNotFoundError,
   type GitHubApiCallTarget,
   type GitHubCheckRun,
   type GitHubCombinedStatus,
@@ -22,6 +23,7 @@ import { createMergePrStep } from "./internal/merge-pr.js";
 import {
   validateGitHubIntegrationStep,
   type FailedCheckSummary,
+  type GetPrFoundOutput,
   type GetPrOutput,
   type GitHubMergeMethod,
   type GitHubStepValidationIssue,
@@ -42,12 +44,14 @@ export const GITHUB_WORKFLOW_INTEGRATION_ID = "github";
 export {
   createOctokitGitHubWorkflowApiClient,
   GitHubAuthGrantSchema,
+  GitHubPullRequestNotFoundError,
   isGitHubWaitSignalSource,
   validateGitHubIntegrationStep,
 };
 
 export type {
   FailedCheckSummary,
+  GetPrFoundOutput,
   GetPrOutput,
   GitHubApiCallTarget,
   GitHubCheckRun,

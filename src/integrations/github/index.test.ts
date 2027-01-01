@@ -12,6 +12,7 @@ import type {
 import {
   createGitHubWorkflowIntegration,
   createOctokitGitHubWorkflowApiClient,
+  GitHubPullRequestNotFoundError,
   type GitHubCheckRun,
   type GitHubCombinedStatus,
   type GitHubMergePullRequestResult,
@@ -375,10 +376,16 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr, github.g
       waitKey: buildWaitCiKey("getpaseo/paseo", 42),
     });
 
-    // Once marked ready for review (draft: false), green checks resolve immediately.
+    // Once marked ready for review (draft: false), a wake event resolves green.
     client.pr.draft = false;
     client.pr.mergeableState = "blocked";
-    const readyGreen = await waitCi.execute(
+    const readyGreen = await waitCi.onEvent!(
+      {
+        id: "poll-ready",
+        type: GITHUB_WAIT_CI_POLL_EVENT,
+        payload: { waitKey: buildWaitCiKey("getpaseo/paseo", 42) },
+        occurredAt: new Date("2026-10-01T12:10:00.000Z"),
+      },
       {
         connection: "getpaseo",
         repo: "getpaseo/paseo",
@@ -709,8 +716,9 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr, github.g
       },
     });
     assert.equal(validateOutput(found.output), true, JSON.stringify(validateOutput.errors));
+    assert.equal(validateOutput({ draft: false }), false, "partial PR metadata must be rejected");
 
-    client.getPullRequestError = Object.assign(new Error("Not Found"), { status: 404 });
+    client.getPullRequestError = new GitHubPullRequestNotFoundError("getpaseo", "paseo", 999);
     const notFound = await getPr.execute(
       {
         connection: "getpaseo",
@@ -725,6 +733,23 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr, github.g
       output: {},
     });
     assert.equal(validateOutput(notFound.output), true, JSON.stringify(validateOutput.errors));
+
+    // A raw HTTP 404 from outside the PR GET (e.g. installation token refresh) must propagate.
+    client.getPullRequestError = Object.assign(new Error("Installation not found"), {
+      status: 404,
+    });
+    await assert.rejects(
+      () =>
+        getPr.execute(
+          {
+            connection: "getpaseo",
+            repo: "getpaseo/paseo",
+            pr_number: 77,
+          },
+          createTestContext(),
+        ),
+      /Installation not found/u,
+    );
 
     client.getPullRequestError = Object.assign(new Error("Bad Gateway"), { status: 502 });
     await assert.rejects(
@@ -810,6 +835,27 @@ describe("GitHub workflow integration (github.wait_ci, github.merge_pr, github.g
       outcome: "not_found",
       output: {},
     });
+
+    // When installation token minting itself fails with HTTP 404, propagate the auth failure
+    // instead of routing the workflow down not_found.
+    const removedInstallationClient = createOctokitGitHubWorkflowApiClient({
+      appAuth: {
+        createInstallationOctokit: async () => {
+          throw Object.assign(new Error("Not Found"), { status: 404 });
+        },
+      },
+    });
+    const removedInstallationGetPr = createGitHubWorkflowIntegration({
+      client: removedInstallationClient,
+    }).steps!["get_pr"]!;
+    await assert.rejects(
+      () =>
+        removedInstallationGetPr.execute(
+          { connection: "getpaseo", repo: "getpaseo/paseo", pr_number: 42 },
+          createTestContext(),
+        ),
+      /Not Found/u,
+    );
   });
 
   it("Octokit API adapter maps HTTP 409/405 responses, paginates check runs, and preserves branch slashes on delete", async () => {

@@ -5,16 +5,15 @@ import type {
   JsonObject,
 } from "@getpaseo/workflows";
 import {
-  readHttpStatus,
-  resolveGitHubConnectionTarget,
+  GitHubPullRequestNotFoundError,
+  resolveGitHubPullRequestTarget,
   type GitHubWorkflowApiClient,
 } from "./client.js";
 import {
   GET_PR_INPUT_JSON_SCHEMA,
   GET_PR_OUTPUT_JSON_SCHEMA,
   GetPrInputSchema,
-  parseGitHubRepo,
-  type GetPrOutput,
+  type GetPrFoundOutput,
 } from "./schemas.js";
 
 export const GET_PR_OUTCOMES = ["found", "not_found"] as const;
@@ -30,28 +29,19 @@ export function createGetPrStep(client: GitHubWorkflowApiClient): IntegrationSte
       ctx: IntegrationContext,
     ): Promise<IntegrationStepExecuteResult> {
       const input = GetPrInputSchema.parse(rawInput);
-      const parsedRepo = parseGitHubRepo(input.repo);
-      if (parsedRepo === undefined) {
-        throw new Error(`invalid GitHub repository "${input.repo}"`);
-      }
-      const target = await resolveGitHubConnectionTarget(
-        input.connection,
-        parsedRepo.owner,
-        parsedRepo.repo,
-        ctx,
-      );
+      const { target, prNumber } = await resolveGitHubPullRequestTarget(input, ctx);
 
       let pr;
       try {
-        pr = await client.getPullRequest({ ...target, prNumber: input.pr_number });
+        pr = await client.getPullRequest({ ...target, prNumber });
       } catch (error) {
-        if (readHttpStatus(error) === 404) {
+        if (error instanceof GitHubPullRequestNotFoundError) {
           return { status: "completed", outcome: "not_found", output: {} };
         }
         throw error;
       }
 
-      const output: GetPrOutput = {
+      const output: GetPrFoundOutput = {
         pr_number: pr.number,
         head_sha: pr.headSha,
         state: pr.state,

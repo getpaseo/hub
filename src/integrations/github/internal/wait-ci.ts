@@ -7,14 +7,13 @@ import type {
   NormalizedIntegrationEvent,
 } from "@getpaseo/workflows";
 import {
-  resolveGitHubConnectionTarget,
+  resolveGitHubPullRequestTarget,
   type GitHubCheckRun,
   type GitHubCombinedStatus,
   type GitHubPullRequestState,
   type GitHubWorkflowApiClient,
 } from "./client.js";
 import {
-  parseGitHubRepo,
   WAIT_CI_INPUT_JSON_SCHEMA,
   WAIT_CI_OUTPUT_JSON_SCHEMA,
   WaitCiInputSchema,
@@ -45,17 +44,8 @@ export function createWaitCiStep(client: GitHubWorkflowApiClient): IntegrationSt
     parsedInput: WaitCiInput,
     ctx: IntegrationContext,
   ): Promise<CiEvaluationResult> => {
-    const parsedRepo = parseGitHubRepo(parsedInput.repo);
-    if (parsedRepo === undefined) {
-      throw new Error(`invalid GitHub repository "${parsedInput.repo}"`);
-    }
-    const target = await resolveGitHubConnectionTarget(
-      parsedInput.connection,
-      parsedRepo.owner,
-      parsedRepo.repo,
-      ctx,
-    );
-    const pr = await client.getPullRequest({ ...target, prNumber: parsedInput.pr_number });
+    const { target, prNumber } = await resolveGitHubPullRequestTarget(parsedInput, ctx);
+    const pr = await client.getPullRequest({ ...target, prNumber });
     if (pr.state !== "open") {
       return evaluatePullRequestCi(pr, parsedInput.head_sha, [], {
         state: "pending",

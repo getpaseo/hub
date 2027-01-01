@@ -480,9 +480,17 @@ function validateV2IntegrationStep(
   }
 
   if (step.integration !== GITHUB_WORKFLOW_INTEGRATION_ID) {
-    const supported = enabledIntegrations.has(MOCK_WORKFLOW_INTEGRATION_ID)
-      ? "github.wait_ci, github.merge_pr, github.get_pr, mock.step, mock.wait"
-      : "github.wait_ci, github.merge_pr, github.get_pr";
+    const enabledDescriptors = [
+      describeGitHubWorkflowIntegration(),
+      ...(enabledIntegrations.has(MOCK_WORKFLOW_INTEGRATION_ID)
+        ? [createMockWorkflowIntegration()]
+        : []),
+    ];
+    const supported = enabledDescriptors
+      .flatMap((integration) =>
+        Object.keys(integration.steps ?? {}).map((name) => `${integration.id}.${name}`),
+      )
+      .join(", ");
     issues.push({
       path: ["states", stateId, "kind"],
       message: `unsupported integration step "${step.integration}.${step.step}" (supported: ${supported})`,

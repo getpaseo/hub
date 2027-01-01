@@ -5,7 +5,7 @@ import type {
   JsonObject,
 } from "@getpaseo/workflows";
 import {
-  resolveGitHubConnectionTarget,
+  resolveGitHubPullRequestTarget,
   type GitHubPullRequestState,
   type GitHubWorkflowApiClient,
 } from "./client.js";
@@ -13,7 +13,6 @@ import {
   MERGE_PR_INPUT_JSON_SCHEMA,
   MERGE_PR_OUTPUT_JSON_SCHEMA,
   MergePrInputSchema,
-  parseGitHubRepo,
   type MergePrOutput,
 } from "./schemas.js";
 
@@ -30,18 +29,9 @@ export function createMergePrStep(client: GitHubWorkflowApiClient): IntegrationS
       ctx: IntegrationContext,
     ): Promise<IntegrationStepExecuteResult> {
       const input = MergePrInputSchema.parse(rawInput);
-      const parsedRepo = parseGitHubRepo(input.repo);
-      if (parsedRepo === undefined) {
-        throw new Error(`invalid GitHub repository "${input.repo}"`);
-      }
-      const target = await resolveGitHubConnectionTarget(
-        input.connection,
-        parsedRepo.owner,
-        parsedRepo.repo,
-        ctx,
-      );
+      const { parsedRepo, target, prNumber } = await resolveGitHubPullRequestTarget(input, ctx);
 
-      const pr = await client.getPullRequest({ ...target, prNumber: input.pr_number });
+      const pr = await client.getPullRequest({ ...target, prNumber });
       if (pr.headSha !== input.expected_head_sha) {
         const output: MergePrOutput = {
           actual_head_sha: pr.headSha,
