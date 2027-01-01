@@ -26,6 +26,7 @@ import {
   GitHubAuthorAssociationSchema,
   reportsAuthorAssociation,
 } from "../triggers/github/author-association.js";
+import type { HubWorkflowIntegration } from "./integration-contract.js";
 import { toHubJsonRecord } from "./json-bridge.js";
 import { isRecord } from "./step-context.js";
 
@@ -99,7 +100,8 @@ export function compileWorkflowV2Document(
   validateV2Envelope(raw);
   const { version: _version, ...stripped } = raw;
   const enabledIntegrations = options.enabledIntegrations ?? DEFAULT_ENABLED_INTEGRATIONS;
-  const workflowIr = compileWorkflowIr(stripped, enabledIntegrations);
+  const integrationDescriptors = resolveEnabledIntegrations(enabledIntegrations);
+  const workflowIr = compileWorkflowIr(stripped, integrationDescriptors);
   const { environments, agentTargets, issues } = collectV2AgentTargets(
     workflowIr,
     options.enforceAbsoluteCwd !== false,
@@ -109,7 +111,7 @@ export function compileWorkflowV2Document(
   }
   collectV2EventBindingIssues(workflowIr.on, issues);
   const githubConnections = [
-    ...collectV2IntegrationStepConnectionsAndIssues(workflowIr, issues, enabledIntegrations),
+    ...collectV2IntegrationStepConnectionsAndIssues(workflowIr, issues, integrationDescriptors),
     ...collectV2AuthConnectionsAndIssues(workflowIr, issues),
   ];
   if (issues.length > 0) {
@@ -199,19 +201,25 @@ function validateV2Envelope(raw: Record<string, unknown>): void {
   }
 }
 
+function resolveEnabledIntegrations(
+  enabledIntegrations: ReadonlySet<string>,
+): readonly HubWorkflowIntegration[] {
+  return [
+    describeGitHubWorkflowIntegration(),
+    ...(enabledIntegrations.has(MOCK_WORKFLOW_INTEGRATION_ID)
+      ? [createMockWorkflowIntegration()]
+      : []),
+  ];
+}
+
 function compileWorkflowIr(
   stripped: Record<string, unknown>,
-  enabledIntegrations: ReadonlySet<string>,
+  integrationDescriptors: readonly HubWorkflowIntegration[],
 ): WorkflowIR {
   try {
     // Compiling alone does not check `on:` against what an integration step can report.
     return validateWorkflowIR(compileWorkflowObject(stripped), {
-      integrations: [
-        describeGitHubWorkflowIntegration(),
-        ...(enabledIntegrations.has(MOCK_WORKFLOW_INTEGRATION_ID)
-          ? [createMockWorkflowIntegration()]
-          : []),
-      ],
+      integrations: integrationDescriptors,
     });
   } catch (error) {
     if (error instanceof WorkflowYamlError) {
@@ -418,13 +426,13 @@ function parseErrorPath(path: string): readonly (string | number)[] {
 function collectV2IntegrationStepConnectionsAndIssues(
   workflowIr: WorkflowIR,
   issues: TriggerDocumentIssue[],
-  enabledIntegrations: ReadonlySet<string>,
+  integrationDescriptors: readonly HubWorkflowIntegration[],
 ): CompiledWorkflowV2ConnectionRequirement[] {
   const connections: CompiledWorkflowV2ConnectionRequirement[] = [];
 
   for (const [stateId, step] of Object.entries(workflowIr.states)) {
     if (step.kind !== "integration") continue;
-    const required = validateV2IntegrationStep(stateId, step, issues, enabledIntegrations);
+    const required = validateV2IntegrationStep(stateId, step, issues, integrationDescriptors);
     if (required !== undefined) {
       connections.push(required);
     }
@@ -466,11 +474,11 @@ function validateV2IntegrationStep(
   stateId: string,
   step: IntegrationStepIR,
   issues: TriggerDocumentIssue[],
-  enabledIntegrations: ReadonlySet<string>,
+  integrationDescriptors: readonly HubWorkflowIntegration[],
 ): CompiledWorkflowV2ConnectionRequirement | undefined {
   if (
     step.integration === MOCK_WORKFLOW_INTEGRATION_ID &&
-    enabledIntegrations.has(MOCK_WORKFLOW_INTEGRATION_ID)
+    integrationDescriptors.some((item) => item.id === MOCK_WORKFLOW_INTEGRATION_ID)
   ) {
     const mockIssues = validateMockIntegrationStep(stateId, step);
     for (const issue of mockIssues) {
@@ -480,13 +488,7 @@ function validateV2IntegrationStep(
   }
 
   if (step.integration !== GITHUB_WORKFLOW_INTEGRATION_ID) {
-    const enabledDescriptors = [
-      describeGitHubWorkflowIntegration(),
-      ...(enabledIntegrations.has(MOCK_WORKFLOW_INTEGRATION_ID)
-        ? [createMockWorkflowIntegration()]
-        : []),
-    ];
-    const supported = enabledDescriptors
+    const supported = integrationDescriptors
       .flatMap((integration) =>
         Object.keys(integration.steps ?? {}).map((name) => `${integration.id}.${name}`),
       )
