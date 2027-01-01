@@ -246,7 +246,8 @@ function toRequest(
  * (`/\evil.example/...`), credentialed, or foreign absolute-form targets cannot replace the
  * request authority. Matching credential-free HTTP(S) absolute-form proxy targets still pass.
  */
-function requestUrl(origin: string, rawTarget: string | undefined): URL | undefined {
+function requestUrl(origin: string | undefined, rawTarget: string | undefined): URL | undefined {
+  if (origin === undefined) return undefined;
   const target = rawTarget ?? "/";
   try {
     const url = target.startsWith("/") ? new URL(`${origin}${target}`) : new URL(target);
@@ -317,7 +318,11 @@ function requestHeaders(incoming: IncomingMessage): Headers {
   return headers;
 }
 
-function requestOrigin(incoming: IncomingMessage, options: FetchRequestOptions): string {
+/** Returns undefined when the caller's headers do not name a usable origin. */
+function requestOrigin(
+  incoming: IncomingMessage,
+  options: FetchRequestOptions,
+): string | undefined {
   if (options.canonicalRequestOrigin !== undefined) return options.canonicalRequestOrigin;
   const directProtocol = Reflect.get(incoming.socket, "encrypted") === true ? "https" : "http";
   const directHost = incoming.headers.host;
@@ -345,12 +350,13 @@ function firstForwardedValue(value: string | string[] | undefined): string | und
   return normalized === undefined || normalized.length === 0 ? undefined : normalized;
 }
 
-function validatedOrigin(protocol: string, host: string | undefined): string {
-  if (protocol !== "http" && protocol !== "https") throw new Error("invalid request protocol");
-  if (host === undefined || /[\\/@\s]/u.test(host)) throw new Error("invalid request authority");
-  const url = new URL(`${protocol}://${host}`);
-  if (url.pathname !== "/" || url.search !== "" || url.hash !== "") {
-    throw new Error("invalid request authority");
+function validatedOrigin(protocol: string, host: string | undefined): string | undefined {
+  if (protocol !== "http" && protocol !== "https") return undefined;
+  if (host === undefined || /[\\/@\s]/u.test(host)) return undefined;
+  try {
+    const url = new URL(`${protocol}://${host}`);
+    return url.pathname === "/" && url.search === "" && url.hash === "" ? url.origin : undefined;
+  } catch {
+    return undefined;
   }
-  return url.origin;
 }
