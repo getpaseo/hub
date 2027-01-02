@@ -64,6 +64,34 @@ export function createFetchRequestListener(
   };
 }
 
+/** HTTP methods forbidden by the Fetch Standard that throw TypeError in `new Request()`. */
+const UNSUPPORTED_FETCH_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
+
+function rejectBeforeFetch(
+  incoming: IncomingMessage,
+  outgoing: ServerResponse,
+  options: FetchRequestOptions,
+): URL | undefined {
+  const method = incoming.method ?? "GET";
+  if (UNSUPPORTED_FETCH_METHODS.has(method.toUpperCase())) {
+    sendPlainText(outgoing, 501, "Not Implemented");
+    return undefined;
+  }
+  const origin = requestOrigin(incoming, options);
+  const url = requestUrl(origin, incoming.url);
+  if (url === undefined) {
+    sendPlainText(outgoing, 400, "Bad Request");
+    return undefined;
+  }
+  return url;
+}
+
+function sendPlainText(outgoing: ServerResponse, status: number, body: string): void {
+  outgoing.statusCode = status;
+  outgoing.setHeader("content-type", "text/plain; charset=utf-8");
+  outgoing.end(body);
+}
+
 async function forwardRequest(
   fetchHandler: FetchHandler,
   incoming: IncomingMessage,
@@ -71,15 +99,9 @@ async function forwardRequest(
   options: FetchRequestOptions,
 ): Promise<void> {
   try {
+    const url = rejectBeforeFetch(incoming, outgoing, options);
+    if (url === undefined) return;
     const clientAddress = resolveClientAddress(incoming, options.trustedClientIpHeader);
-    const origin = requestOrigin(incoming, options);
-    const url = requestUrl(origin, incoming.url);
-    if (url === undefined) {
-      outgoing.statusCode = 400;
-      outgoing.setHeader("content-type", "text/plain; charset=utf-8");
-      outgoing.end("Bad Request");
-      return;
-    }
     const request = toRequest(incoming, clientAddress, url, () => {
       // Let the client read the response before closing a connection with an unread body.
       outgoing.shouldKeepAlive = false;

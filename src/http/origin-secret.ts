@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Logger } from "pino";
-import { createOriginRejectionLog } from "./origin-rejection-log.js";
+import { createOriginRejectionLog, type OriginSecretState } from "./origin-rejection-log.js";
 
 /** The header a CDN or proxy in front of Hub adds to every request it forwards. */
 export const ORIGIN_SECRET_HEADER = "x-paseo-origin-secret";
@@ -23,11 +23,25 @@ export function createOriginGate(
   const expected = digest(secret);
   const logRejection = createOriginRejectionLog(logger);
   return (request, { upgrade }) => {
+    const method = request.method ?? "GET";
     const path = requestPath(request);
-    if (path === HEALTH_PATH) return true;
+    if (path === HEALTH_PATH && (method === "GET" || method === "HEAD")) return true;
     const presented = request.headers[ORIGIN_SECRET_HEADER];
     const admitted = typeof presented === "string" && timingSafeEqual(digest(presented), expected);
-    if (!admitted) logRejection({ method: request.method ?? "GET", path, upgrade });
+    if (!admitted) {
+      const secretState: OriginSecretState = presented === undefined ? "missing" : "mismatch";
+      const host = firstHeaderValue(request.headers.host);
+      const flyClientIp = firstHeaderValue(request.headers["fly-client-ip"]);
+      logRejection({
+        method,
+        path,
+        upgrade,
+        secretState,
+        ...(host === undefined ? {} : { host }),
+        hasCfRay: hasHeaderValue(request.headers["cf-ray"]),
+        ...(flyClientIp === undefined ? {} : { flyClientIp }),
+      });
+    }
     return admitted;
   };
 }
@@ -39,4 +53,13 @@ function digest(value: string): Buffer {
 
 function requestPath(request: IncomingMessage): string {
   return (request.url ?? "").split("?", 1)[0] ?? "";
+}
+
+function firstHeaderValue(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function hasHeaderValue(value: string | string[] | undefined): boolean {
+  if (typeof value === "string") return value.trim().length > 0;
+  return Array.isArray(value) && value.some((item) => item.trim().length > 0);
 }

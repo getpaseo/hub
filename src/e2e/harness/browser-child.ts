@@ -306,6 +306,7 @@ async function main(): Promise<void> {
     entitlements: entitlements.service,
     billing,
     ...providers,
+    testTriggerRoutes: billingEnabled(),
     publicBaseUrl,
     completionTokenSecret: requiredEnvironment("PASEO_HUB_AUTH_SECRET"),
     async close() {
