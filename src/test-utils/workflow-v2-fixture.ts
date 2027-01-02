@@ -34,6 +34,7 @@ export async function createWorkflowV2Fixture({
 
   return {
     runtime,
+    locks,
     database,
     entitlements,
     ...seeded,

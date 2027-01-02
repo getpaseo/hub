@@ -453,10 +453,12 @@ export const triggerRuns = pgTable(
         | "succeeded"
         | "failed"
         | "timed_out"
+        | "skipped"
         | "cancelled"
         | "rejected"
       >()
       .notNull(),
+    finishOutcome: text("finish_outcome"),
     prompt: text().notNull(),
     inputs: jsonb().notNull().default({}),
     values: jsonb().notNull().default({}),
@@ -509,12 +511,17 @@ export const triggerRuns = pgTable(
       table.terminalNotificationDeliveredAt,
       table.terminalNotificationLeaseExpiresAt,
     ),
-    index("trigger_runs_project_trigger_subject_idx")
-      .on(table.projectId, table.configuredTriggerName, table.subjectKey)
-      .where(sql`${table.subjectKey} is not null`),
+    uniqueIndex("trigger_runs_v2_active_key_unique")
+      .on(table.projectId, table.subjectKey)
+      .where(
+        sql`${table.workflowVersion} = 2 and ${table.subjectKey} is not null and ${table.status} in ('running', 'waiting', 'paused')`,
+      ),
+    index("trigger_runs_v2_project_key_completed_idx")
+      .on(table.projectId, table.subjectKey, table.completedAt.desc(), table.id.desc())
+      .where(sql`${table.workflowVersion} = 2 and ${table.subjectKey} is not null`),
     check(
       "trigger_runs_status_check",
-      sql`${table.status} in ('queued', 'running', 'waiting', 'paused', 'succeeded', 'failed', 'timed_out', 'cancelled', 'rejected')`,
+      sql`${table.status} in ('queued', 'running', 'waiting', 'paused', 'succeeded', 'failed', 'timed_out', 'skipped', 'cancelled', 'rejected')`,
     ),
     check(
       "trigger_runs_outcome_check",
@@ -627,11 +634,12 @@ export const workflowWaits = pgTable(
     triggerRunId: uuid("trigger_run_id").notNull(),
     stepAttemptId: uuid("step_attempt_id").notNull(),
     stepId: text("step_id").notNull(),
-    kind: text().$type<"integration" | "wait_workflow" | "gate" | "sleep" | "pending">().notNull(),
+    kind: text().$type<"integration" | "workflow" | "gate" | "sleep" | "pending">().notNull(),
     integrationId: text("integration_id"),
     stepName: text("step_name"),
     waitKey: text("wait_key"),
     targetWorkflowId: text("target_workflow_id"),
+    targetRunId: uuid("target_run_id"),
     gateId: uuid("gate_id"),
     waitInput: jsonb("wait_input").$type<import("@getpaseo/workflows").JsonObject>(),
     wakeAt: timestamp("wake_at", { withTimezone: true }),
@@ -644,18 +652,23 @@ export const workflowWaits = pgTable(
     index("workflow_waits_wake_idx")
       .on(table.wakeAt)
       .where(sql`${table.wakeAt} is not null`),
-    index("workflow_waits_workflow_output_idx")
-      .on(table.targetWorkflowId, table.waitKey)
-      .where(sql`${table.kind} = 'wait_workflow'`),
+    index("workflow_waits_target_run_idx")
+      .on(table.targetRunId)
+      .where(sql`${table.kind} = 'workflow' and ${table.targetRunId} is not null`),
     check(
       "workflow_waits_kind_check",
-      sql`${table.kind} in ('integration', 'wait_workflow', 'gate', 'sleep', 'pending')`,
+      sql`${table.kind} in ('integration', 'workflow', 'gate', 'sleep', 'pending')`,
     ),
     foreignKey({
       columns: [table.triggerRunId],
       foreignColumns: [triggerRuns.id],
       name: "workflow_waits_trigger_run_fk",
     }).onDelete("cascade"),
+    foreignKey({
+      columns: [table.targetRunId],
+      foreignColumns: [triggerRuns.id],
+      name: "workflow_waits_target_run_fk",
+    }).onDelete("set null"),
     foreignKey({
       columns: [table.stepAttemptId],
       foreignColumns: [workflowStepRuns.id],
@@ -710,20 +723,6 @@ export const workflowGates = pgTable(
       name: "workflow_gates_step_attempt_fk",
     }).onDelete("cascade"),
   ],
-);
-
-export const workflowOutputs = pgTable(
-  "workflow_outputs",
-  {
-    scopeId: text("scope_id")
-      .notNull()
-      .references(() => organizations.id, { onDelete: "cascade" }),
-    workflowId: text("workflow_id").notNull(),
-    outputKey: text("output_key").notNull(),
-    payload: jsonb().$type<import("@getpaseo/workflows").JsonObject>().notNull(),
-    publishedAt: timestamp("published_at", { withTimezone: true }).notNull(),
-  },
-  (table) => [primaryKey({ columns: [table.scopeId, table.workflowId, table.outputKey] })],
 );
 
 export const workflowWakeups = pgTable(

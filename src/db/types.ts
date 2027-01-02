@@ -755,7 +755,9 @@ export interface AcceptedTriggerRunRecord extends TriggerRunEvidence {
     | "succeeded"
     | "failed"
     | "timed_out"
+    | "skipped"
     | "cancelled";
+  finishOutcome: string | null;
   subjectKey: string | null;
   currentState: string | null;
   loopCounts: Readonly<Record<string, number>>;
@@ -1290,6 +1292,7 @@ export function isTerminalTriggerRunStatus(status: TriggerRunRecord["status"]): 
     status === "succeeded" ||
     status === "failed" ||
     status === "timed_out" ||
+    status === "skipped" ||
     status === "cancelled" ||
     status === "rejected"
   );
@@ -1297,6 +1300,19 @@ export function isTerminalTriggerRunStatus(status: TriggerRunRecord["status"]): 
 
 export interface TerminateMachineFields {
   reason: string;
+}
+
+export interface OrganizationTriggerSnapshot {
+  readonly id: string;
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly format: OrganizationTriggerRecord["format"];
+  readonly workflowIr: import("@getpaseo/workflows").WorkflowIR | null;
+}
+
+export interface OrganizationTriggerTransaction {
+  listWorkflowSnapshots(): Promise<OrganizationTriggerSnapshot[]>;
+  saveTrigger(input: SaveOrganizationTriggerInput): Promise<SavedOrganizationTrigger>;
 }
 
 export interface Database {
@@ -1473,6 +1489,14 @@ export interface Database {
   acceptLinearEvent(input: AcceptLinearEventInput): Promise<ProviderEventAcceptance>;
   persistManualEvent(input: PersistManualEventInput): Promise<ManualEventPersistence>;
   synchronizeGitHubInstallation<T>(installationId: number, operation: () => Promise<T>): Promise<T>;
+  /**
+   * Serializes organization trigger validation and saving on one transaction connection (advisory
+   * transaction lock in Postgres) so concurrent saves never exhaust the connection pool.
+   */
+  withOrganizationTriggerLock<T>(
+    organizationId: string,
+    operation: (tx: OrganizationTriggerTransaction) => Promise<T>,
+  ): Promise<T>;
   pendingGitHubInstallationSyncs(
     owner: GitHubInstallationSyncOwner,
   ): Promise<

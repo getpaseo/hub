@@ -24,7 +24,8 @@ export type InvocationRejection =
   | { code: "duplicate_input"; inputName: string }
   | { code: "missing_required"; inputName: string }
   | { code: "invalid_default_type"; inputName: string; expectedType: InvocationInputType }
-  | { code: "invalid_default_choice"; inputName: string };
+  | { code: "invalid_default_choice"; inputName: string }
+  | { code: "invalid_start"; message: string };
 
 const JsonPrimitiveSchema = z.union([z.string(), z.number().finite(), z.boolean(), z.null()]);
 
@@ -54,6 +55,7 @@ export const InvocationRejectionSchema = z.discriminatedUnion("code", [
     })
     .strict(),
   z.object({ code: z.literal("invalid_default_choice"), inputName: z.string() }).strict(),
+  z.object({ code: z.literal("invalid_start"), message: z.string() }).strict(),
 ]);
 
 export function parseInvocationRejection(value: unknown): InvocationRejection {
@@ -79,6 +81,8 @@ export function formatInvocationRejection(rejection: InvocationRejection): strin
       return `input ${rejection.inputName} default does not match type ${rejection.expectedType}`;
     case "invalid_default_choice":
       return `input ${rejection.inputName} default is not one of the declared choices`;
+    case "invalid_start":
+      return rejection.message;
   }
   throw new Error("unknown invocation rejection");
 }

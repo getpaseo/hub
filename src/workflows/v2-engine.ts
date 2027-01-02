@@ -5,6 +5,7 @@ import {
   type IntegrationConnections,
   type JsonValue as WorkflowJsonValue,
   type NormalizedIntegrationEvent,
+  resolveWorkflowStart,
   type StepAttemptRecord,
   type StepRetryWaitReason,
   type StepWaitSpec,
@@ -12,6 +13,7 @@ import {
   type WorkflowEngine,
   type WorkflowIR,
   type WorkflowRunSnapshot,
+  WorkflowStartError,
   type WorkflowStore,
   WorkflowValidationError,
 } from "@getpaseo/workflows";
@@ -40,18 +42,23 @@ import { GITHUB_WORKFLOW_INTEGRATION_ID } from "../integrations/github/index.js"
 import type { HubIntegrationStepSpec, HubWorkflowIntegration } from "./integration-contract.js";
 import { logger as defaultLogger } from "../logger.js";
 import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
-import { parseInvocation, type InvocationParseResult } from "../triggers/invocation.js";
+import {
+  parseInvocation,
+  type InvocationInputDefinitions,
+  type InvocationInputs,
+  type InvocationParseResult,
+} from "../triggers/invocation.js";
 import { classifyGitHubEvent } from "../triggers/github/classification.js";
 import { matchTriggers } from "../triggers/github/match.js";
 import { buildGitHubTriggerContext } from "../triggers/github/provider.js";
 import type { TriggerDispatchOutcome } from "../triggers/index.js";
-import {
-  evaluateWorkflowIRString,
-  HubAgentRunner,
-  type HubAgentRunnerScope,
-} from "./hub-agent-runner.js";
+import { HubAgentRunner, type HubAgentRunnerScope } from "./hub-agent-runner.js";
 import { HubGateSink } from "./hub-gate-sink.js";
-import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
+import type {
+  HubWorkflowStoreContract,
+  HubWorkflowStoreScope,
+  PinnedWorkflowTarget,
+} from "./hub-store.js";
 import { isStepLimitWait } from "./step-limits.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { isRecord, isRecoverablePreHandoffExecution, readFailureReason } from "./step-context.js";
@@ -214,9 +221,9 @@ export class WorkflowV2Engine {
         },
       },
       workflowIr,
-      matchedTrigger.next,
+      matchedTrigger,
       normalized,
-      resolveInputsWithDefaults(workflowIr, {}),
+      {},
       event.providerEventReceiptId,
     );
     return { providerEventReceiptId: event.providerEventReceiptId };
@@ -343,7 +350,7 @@ export class WorkflowV2Engine {
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
-    const invocation = resolveManualInvocation(workflowIr, payload["input"]);
+    const invocation = resolveManualInvocation(workflowIr, trigger, payload["input"]);
     const triggerContext = {
       provider: "manual" as const,
       deliveryId: event.deliveryId,
@@ -365,7 +372,7 @@ export class WorkflowV2Engine {
       });
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
-    const ignored = await this.acceptAndEnqueueRun(
+    const accepted = await this.acceptAndEnqueueRun(
       database,
       {
         organizationId: event.organizationId,
@@ -376,65 +383,89 @@ export class WorkflowV2Engine {
         outputContext: { provider: "manual" },
       },
       workflowIr,
-      trigger.next,
+      trigger,
       invocation.prompt === undefined ? normalized : { ...normalized, prompt: invocation.prompt },
       invocation.inputs,
       event.providerEventReceiptId,
+      {
+        onStartError: async (error) => {
+          await database.createRejectedTriggerRun({
+            organizationId: event.organizationId,
+            projectId: event.projectId,
+            configurationRevisionId: event.configurationRevisionId,
+            providerEventReceiptId: event.providerEventReceiptId,
+            configuredTriggerName: workflowIr.id,
+            prompt: invocation.prompt ?? "",
+            inputs: toPrimitiveInputs(invocation.inputs),
+            triggerContext,
+            outputContext: { provider: "manual" },
+            rejection: { code: "invalid_start", message: error.message },
+            createdAt: this.now(),
+          });
+        },
+      },
     );
     return {
       providerEventReceiptId: event.providerEventReceiptId,
-      ...(ignored ? { ignored: true as const } : {}),
+      ...(accepted.ignored ? { ignored: true as const } : {}),
     };
   }
 
-  /** Accepts a run of `workflowIr` under `scope`, which this method bounds by the workflow's `max_runtime`. */
+  /** Accepts a run of `workflowIr` under `scope`, bounded by the workflow's `max_runtime`. */
   private async acceptAndEnqueueRun(
     database: Database,
     scope: HubWorkflowStoreScope,
     workflowIr: WorkflowIR,
-    initialState: string,
+    trigger: TriggerIR,
     event: NormalizedIntegrationEvent,
     inputs: Readonly<Record<string, WorkflowJsonValue>>,
     providerEventReceiptId: string,
-  ): Promise<boolean> {
+    options: { readonly onStartError?: (error: WorkflowStartError) => Promise<void> } = {},
+  ): Promise<{ readonly ignored: boolean }> {
+    let start: ReturnType<typeof resolveWorkflowStart>;
+    try {
+      start = resolveWorkflowStart(workflowIr, { trigger, event, inputs });
+    } catch (error) {
+      if (!(error instanceof WorkflowStartError)) throw error;
+      if (options.onStartError !== undefined) {
+        await options.onStartError(error);
+      } else {
+        this.logger.warn(
+          {
+            component: "workflows",
+            workflowId: workflowIr.id,
+            providerEventReceiptId,
+            reason: error.message,
+          },
+          "workflow_v2 start refused",
+        );
+        await database.markProviderEventDropped(providerEventReceiptId, "trigger_filters_rejected");
+      }
+      return { ignored: false };
+    }
+
     const scopedStore = database.workflowStore({
       ...scope,
       runtime: recordRuntime(workflowIr.maxRuntimeMs),
     });
-    const subjectData = event.subject?.data ?? {};
-    const subjectKey = resolveSubjectKey(workflowIr, event, inputs, subjectData);
     const now = this.now();
     const accepted = await scopedStore.acceptRun({
-      workflowId: workflowIr.id,
-      initialState,
-      ...(subjectKey === undefined ? {} : { subjectKey }),
-      subjectData,
-      ...(workflowIr.subject?.onConflict === undefined
-        ? {}
-        : { onConflict: workflowIr.subject.onConflict }),
-      inputs,
+      ...start,
       event,
       now,
     });
 
-    if (accepted.action === "ignored") {
-      return true;
+    if (accepted.action === "kept") {
+      return { ignored: true };
     }
     if (accepted.action === "queued") {
-      return false;
-    }
-    if (accepted.action === "signal") {
-      const enqueued = await database.enqueueV2WorkflowSignal(accepted.existingRun.id, event, now);
-      if (enqueued) {
-        await database.markProviderEventWaitSignal(providerEventReceiptId);
-      }
-      return false;
+      return { ignored: false };
     }
     if (accepted.action === "replaced") {
       await this.releaseSupersededRun(database, scopedStore, accepted.cancelledRun);
     }
     await database.wakeWorkflowRun(accepted.run.id, now);
-    return false;
+    return { ignored: false };
   }
 
   /** Hub accepts runs without advancing them, so it releases what a superseded run still holds. */
@@ -446,12 +477,6 @@ export class WorkflowV2Engine {
     const scope = await database.findTriggerRunById(cancelledRun.id);
     if (scope?.outcome !== "accepted") return;
     const runner = this.createAgentRunner(database, new Map(), scope);
-    // Acceptance already recorded these attempts as cancelled, so the engine would not stop them.
-    for (const attempt of cancelledRun.attempts) {
-      if (attempt.status === "running") {
-        await runner.cancel(attempt.executionId, "superseded_by_new_run");
-      }
-    }
     const engine = this.createScopedEngine(database, scopedStore, [], runner, scope.organizationId);
     await engine.cancel(cancelledRun.id, "superseded_by_new_run");
   }
@@ -553,17 +578,25 @@ export class WorkflowV2Engine {
     const workflowIr = await this.loadRunWorkflow(database, run);
     if (workflowIr === undefined) return;
 
+    const dispatchErrors: DispatchErrors = new Map();
+    const runner = this.createAgentRunner(database, dispatchErrors, run);
+    const org = await this.loadOrgWorkflows(database, run.organizationId, [
+      {
+        workflow: workflowIr,
+        projectId: run.projectId,
+        configurationRevisionId: run.configurationRevisionId,
+      },
+    ]);
     const scopedStore = database.workflowStore({
       organizationId: run.organizationId,
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
+      targetWorkflows: org.targets,
     });
-    const dispatchErrors: DispatchErrors = new Map();
-    const runner = this.createAgentRunner(database, dispatchErrors, run);
     const scopedEngine = this.createScopedEngine(
       database,
       scopedStore,
-      [workflowIr],
+      org.workflows,
       runner,
       run.organizationId,
     );
@@ -634,7 +667,7 @@ export class WorkflowV2Engine {
     return workflowIr;
   }
 
-  /** Fails a run without the engine, which will not load the workflow the run belongs to. */
+  /** Fails a run atomically without the engine when its stored workflow can no longer be loaded. */
   private async failRun(
     database: Database,
     run: AcceptedTriggerRunRecord,
@@ -645,27 +678,29 @@ export class WorkflowV2Engine {
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
     });
-    const snapshot = await store.loadRun(run.id);
-    if (snapshot === undefined) return;
-    const runner = this.createAgentRunner(database, new Map(), run);
     const now = this.now();
-    for (const attempt of snapshot.attempts) {
-      if (attempt.status !== "running" && attempt.status !== "waiting") continue;
-      if (attempt.status === "running") await runner.cancel(attempt.executionId, reason);
-      await this.revokeAuthLeases(run, attempt.activeLeases);
-      await store.completeStepAttempt({
-        runId: run.id,
-        attemptId: attempt.id,
-        status: "failed",
-        error: reason,
-        now,
-      });
+    const moved = await store.transitionState({
+      runId: run.id,
+      expectedStatus: ["running", "waiting", "paused"],
+      next: { kind: "end", end: { status: "failed", terminalReason: reason } },
+      now,
+    });
+    if (moved === undefined) return;
+    const runner = this.createAgentRunner(database, new Map(), run);
+    for (const executionId of moved.cancelledExecutions) {
+      await runner.cancel(executionId, reason);
     }
-    await store.cancelRunGates(run.id);
-    await store.transitionRun({ runId: run.id, status: "failed", terminalReason: reason, now });
-    if (snapshot.subjectKey === undefined) return;
-    const next = await store.dequeueNextRun(snapshot.workflowId, snapshot.subjectKey, now);
-    if (next !== undefined) await database.wakeWorkflowRun(next.id, now);
+    for (const attempt of moved.run.attempts) {
+      await this.revokeAuthLeases(run, attempt.activeLeases);
+    }
+    if (moved.ended !== undefined) {
+      for (const caller of moved.ended.waitingCallers) {
+        await database.nudgeWorkflowRun(caller.runId, now);
+      }
+      if (moved.ended.promotedRun !== undefined) {
+        await database.nudgeWorkflowRun(moved.ended.promotedRun.id, now);
+      }
+    }
   }
 
   /**
@@ -703,19 +738,28 @@ export class WorkflowV2Engine {
       return;
     }
 
+    const dispatchErrors: DispatchErrors = new Map();
+    const runner = this.createAgentRunner(database, dispatchErrors, run);
+    const org = await this.loadOrgWorkflows(database, run.organizationId, [
+      {
+        workflow: workflowIr,
+        projectId: run.projectId,
+        configurationRevisionId: run.configurationRevisionId,
+      },
+    ]);
+    const orgWorkflows = org.workflows;
     const scopedStore = database.workflowStore({
       organizationId: run.organizationId,
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
+      targetWorkflows: org.targets,
     });
-    const dispatchErrors: DispatchErrors = new Map();
-    const runner = this.createAgentRunner(database, dispatchErrors, run);
 
     if (run.deadlineAt.getTime() <= this.now().getTime()) {
       const scopedEngine = this.createScopedEngine(
         database,
         scopedStore,
-        [workflowIr],
+        orgWorkflows,
         runner,
         run.organizationId,
       );
@@ -725,11 +769,11 @@ export class WorkflowV2Engine {
       return;
     }
 
-    if (run.status === "waiting" && (await isParkedOnRunner(scopedStore, run.id))) {
+    if (run.status === "waiting" && (await isAdvanceableWaitingRun(scopedStore, run.id))) {
       const scopedEngine = this.createScopedEngine(
         database,
         scopedStore,
-        [workflowIr],
+        orgWorkflows,
         runner,
         run.organizationId,
       );
@@ -743,8 +787,7 @@ export class WorkflowV2Engine {
       await this.processPendingSignalsForRun(
         database,
         run,
-        workflowIr,
-        wakeup,
+        orgWorkflows,
         scopedStore,
         runner,
         dispatchErrors,
@@ -758,6 +801,7 @@ export class WorkflowV2Engine {
       run,
       steps,
       workflowIr,
+      orgWorkflows,
       scopedStore,
       runner,
       dispatchErrors,
@@ -775,7 +819,7 @@ export class WorkflowV2Engine {
     const scopedEngine = this.createScopedEngine(
       database,
       scopedStore,
-      [workflowIr],
+      orgWorkflows,
       runner,
       run.organizationId,
     );
@@ -789,8 +833,7 @@ export class WorkflowV2Engine {
   private async processPendingSignalsForRun(
     database: Database,
     run: AcceptedTriggerRunRecord,
-    workflowIr: WorkflowIR,
-    wakeup: WorkflowWakeupRecord,
+    orgWorkflows: readonly WorkflowIR[],
     scopedStore: HubWorkflowStoreContract,
     runner: HubAgentRunner,
     dispatchErrors: DispatchErrors,
@@ -802,11 +845,12 @@ export class WorkflowV2Engine {
     }
 
     const runOnlyStore = createSingleRunWaitStore(scopedStore, run.id);
-    // Disable trigger-start matching on signal delivery so `ingest` only delivers to waiting runs.
+    // `deliverEvent` only resumes suspended waits (never starts triggers), so all enabled org
+    // workflows stay registered for `kind: workflow` calls made after the wait settles.
     const scopedEngine = this.createScopedEngine(
       database,
       runOnlyStore,
-      [{ ...workflowIr, enabled: false }],
+      orgWorkflows,
       runner,
       run.organizationId,
     );
@@ -833,7 +877,7 @@ export class WorkflowV2Engine {
       const batch = coalesceSignalBatchForWaits(remainingSignals, activeWaits, this.integrations);
       remainingSignals = batch.remaining;
 
-      await scopedEngine.ingest(batch.representative);
+      await scopedEngine.deliverEvent(batch.representative);
       for (const id of batch.consumedIds) {
         processedIds.push(id);
       }
@@ -854,6 +898,7 @@ export class WorkflowV2Engine {
     run: AcceptedTriggerRunRecord,
     steps: readonly WorkflowStepRunRecord[],
     workflowIr: WorkflowIR,
+    orgWorkflows: readonly WorkflowIR[],
     scopedStore: HubWorkflowStoreContract,
     runner: HubAgentRunner,
     dispatchErrors: DispatchErrors,
@@ -862,8 +907,18 @@ export class WorkflowV2Engine {
     for (const step of steps) {
       if (step.status !== "running") continue;
       if (step.agentExecutionId === null) {
+        const stepDef = workflowIr.states[step.stepId];
+        // Atomic local steps (`workflow`, `gate`, `sleep`, `branch`) recover natively on `advance()`.
+        if (
+          stepDef?.kind === "workflow" ||
+          stepDef?.kind === "gate" ||
+          stepDef?.kind === "sleep" ||
+          stepDef?.kind === "branch"
+        ) {
+          return false;
+        }
         // Recover an unstarted step attempt left behind by a worker crash before execution creation.
-        if (workflowIr.states[step.stepId]?.kind === "agent") {
+        if (stepDef?.kind === "agent") {
           // Retrying it parked, the engine revokes the leases it still holds before minting again.
           await scopedStore.suspendStepAttempt(
             step.id,
@@ -873,14 +928,14 @@ export class WorkflowV2Engine {
           const engine = this.createScopedEngine(
             database,
             scopedStore,
-            [workflowIr],
+            orgWorkflows,
             runner,
             run.organizationId,
           );
           await engine.advance(run.id);
           return true;
         }
-        const incrementLoop = workflowIr.states[step.stepId] !== undefined;
+        const incrementLoop = stepDef !== undefined;
         await scopedStore.revertUnstartedAttempt(
           run.id,
           step.id,
@@ -894,6 +949,7 @@ export class WorkflowV2Engine {
         step,
         step.agentExecutionId,
         workflowIr,
+        orgWorkflows,
         scopedStore,
         runner,
         dispatchErrors,
@@ -910,6 +966,7 @@ export class WorkflowV2Engine {
     step: WorkflowStepRunRecord,
     agentExecutionId: string,
     workflowIr: WorkflowIR,
+    orgWorkflows: readonly WorkflowIR[],
     scopedStore: HubWorkflowStoreContract,
     runner: HubAgentRunner,
     dispatchErrors: DispatchErrors,
@@ -926,7 +983,7 @@ export class WorkflowV2Engine {
         step,
         execution,
         executionIdForEngine,
-        workflowIr,
+        orgWorkflows,
         scopedStore,
         runner,
       );
@@ -939,6 +996,7 @@ export class WorkflowV2Engine {
         step,
         executionIdForEngine,
         workflowIr,
+        orgWorkflows,
         scopedStore,
         runner,
         dispatchErrors,
@@ -955,6 +1013,7 @@ export class WorkflowV2Engine {
     step: WorkflowStepRunRecord,
     executionIdForEngine: string,
     workflowIr: WorkflowIR,
+    orgWorkflows: readonly WorkflowIR[],
     scopedStore: HubWorkflowStoreContract,
     runner: HubAgentRunner,
     dispatchErrors: DispatchErrors,
@@ -976,7 +1035,7 @@ export class WorkflowV2Engine {
     const scopedEngine = this.createScopedEngine(
       database,
       scopedStore,
-      [workflowIr],
+      orgWorkflows,
       runner,
       run.organizationId,
     );
@@ -1003,7 +1062,7 @@ export class WorkflowV2Engine {
     step: WorkflowStepRunRecord,
     execution: AgentExecutionRecord,
     executionIdForEngine: string,
-    workflowIr: WorkflowIR,
+    orgWorkflows: readonly WorkflowIR[],
     scopedStore: HubWorkflowStoreContract,
     runner: HubAgentRunner,
   ): Promise<void> {
@@ -1016,7 +1075,7 @@ export class WorkflowV2Engine {
     const scopedEngine = this.createScopedEngine(
       database,
       scopedStore,
-      [workflowIr],
+      orgWorkflows,
       runner,
       run.organizationId,
     );
@@ -1048,29 +1107,102 @@ export class WorkflowV2Engine {
   private async tickExpiredWaits(database: Database): Promise<number> {
     const now = this.now();
     const due = await database.workflows.findExpiredWaits(now);
-    // A run held by a step limit or retry backoff is retried from the wakeup queue, where one worker holds it.
-    const retries = due.filter((entry) => isQueuedPendingWait(entry.wait));
-    for (const { runId } of retries) await database.nudgeWorkflowRun(runId, now);
+    // A run held by a step limit, retry backoff, or workflow-call wait is driven from the wakeup
+    // queue where one worker holds it exclusively.
+    const queued = due.filter((entry) => isWakeupDrivenWait(entry.wait));
+    for (const { runId } of queued) await database.nudgeWorkflowRun(runId, now);
 
     const grouped = await this.groupRunsByScope(
       database,
-      due.filter((entry) => !isQueuedPendingWait(entry.wait)).map((entry) => entry.runId),
+      due.filter((entry) => !isWakeupDrivenWait(entry.wait)).map((entry) => entry.runId),
     );
     for (const group of grouped.values()) {
       const dispatchErrors: DispatchErrors = new Map();
       const runner = this.createAgentRunner(database, dispatchErrors, group.scope);
-      const scopedStore = createTimedWaitStore(database.workflowStore(group.scope));
+      const org = await this.loadOrgWorkflows(
+        database,
+        group.scope.organizationId,
+        Array.from(group.workflows.values()).map((workflow) => ({
+          workflow,
+          projectId: group.scope.projectId,
+          configurationRevisionId: group.scope.configurationRevisionId,
+        })),
+      );
+      const scopedStore = createTimedWaitStore(
+        database.workflowStore({ ...group.scope, targetWorkflows: org.targets }),
+      );
       const scopedEngine = this.createScopedEngine(
         database,
         scopedStore,
-        Array.from(group.workflows.values()),
+        org.workflows,
         runner,
         group.scope.organizationId,
       );
       await scopedEngine.tick();
       await this.settleDispatchErrors(database, dispatchErrors);
     }
-    return retries.length;
+    return queued.length;
+  }
+
+  /**
+   * Loads all `workflow_v2` workflows in `organizationId` together with their exact runtime
+   * project and immutable configuration revision IDs so `callWorkflow` always binds new runs to
+   * the same revision that supplied their inputs, key, and entry state. Overlays `pinnedWorkflows`
+   * so the active run always keeps its own pinned revision.
+   */
+  private async loadOrgWorkflows(
+    database: Database,
+    organizationId: string,
+    pinnedWorkflows: readonly {
+      readonly workflow: WorkflowIR;
+      readonly projectId: string;
+      readonly configurationRevisionId: string;
+    }[],
+  ): Promise<{
+    readonly workflows: readonly WorkflowIR[];
+    readonly targets: ReadonlyMap<string, PinnedWorkflowTarget>;
+  }> {
+    const byId = new Map<string, WorkflowIR>();
+    const targets = new Map<string, PinnedWorkflowTarget>();
+    const triggers = await database.listOrganizationTriggers(organizationId);
+    for (const trigger of triggers) {
+      if (trigger.format !== "workflow_v2") continue;
+      const project = await database.findProjectForOrganization(
+        organizationId,
+        trigger.runtimeProjectId,
+      );
+      const runtimeRevisionId = project?.activeConfigurationRevisionId ?? null;
+      if (runtimeRevisionId === null) continue;
+      const revision = await database.findProjectConfigurationRevision(
+        trigger.runtimeProjectId,
+        runtimeRevisionId,
+      );
+      const ir = revision?.workflowIr;
+      if (revision === undefined || ir === undefined || ir === null) continue;
+      const synced: WorkflowIR = { ...ir, enabled: trigger.enabled };
+      try {
+        validateWorkflowIR(synced, { integrations: this.integrations });
+        byId.set(synced.id, synced);
+        targets.set(synced.id, {
+          projectId: trigger.runtimeProjectId,
+          configurationRevisionId: revision.id,
+          ...(synced.maxRuntimeMs === undefined ? {} : { maxRuntimeMs: synced.maxRuntimeMs }),
+        });
+      } catch {
+        // Ignore unrelated stale workflows in the org so they never break another run.
+      }
+    }
+    for (const pinned of pinnedWorkflows) {
+      byId.set(pinned.workflow.id, pinned.workflow);
+      targets.set(pinned.workflow.id, {
+        projectId: pinned.projectId,
+        configurationRevisionId: pinned.configurationRevisionId,
+        ...(pinned.workflow.maxRuntimeMs === undefined
+          ? {}
+          : { maxRuntimeMs: pinned.workflow.maxRuntimeMs }),
+      });
+    }
+    return { workflows: Array.from(byId.values()), targets };
   }
 
   /** Re-wakes every run whose dispatch failed. Returns whether `primaryRunId` was one of them. */
@@ -1194,13 +1326,29 @@ export class WorkflowV2Engine {
         currentStepAttempt = undefined;
         return store.suspendStepAttempt(attemptId, wait, now);
       },
-      completeStepAttempt: async (input) => {
+      callWorkflow: async (input) => {
         currentStepAttempt = undefined;
-        return store.completeStepAttempt(input);
+        return store.callWorkflow(input);
       },
-      transitionRun: async (input) => {
+      settleStepAttempt: async (input) => {
         currentStepAttempt = undefined;
-        return store.transitionRun(input);
+        return store.settleStepAttempt(input);
+      },
+      transitionState: async (input) => {
+        currentStepAttempt = undefined;
+        return store.transitionState(input);
+      },
+      openGate: async (input) => {
+        currentStepAttempt = undefined;
+        return store.openGate(input);
+      },
+      pauseRun: async (runId, now) => {
+        currentStepAttempt = undefined;
+        return store.pauseRun(runId, now);
+      },
+      cancelRun: async (input) => {
+        currentStepAttempt = undefined;
+        return store.cancelRun(input);
       },
     });
     const integrations = this.integrations.map((integration) =>
@@ -1276,53 +1424,52 @@ type ManualInvocation =
   | Extract<InvocationParseResult, { status: "rejected" }>;
 
 /**
- * Reads a manual run's `input`: an object from a direct API caller, or the invocation string
- * `paseo hub run` sends (`name=value` flags followed by free text), parsed against the workflow's
- * declared inputs the way Hub parses a chat invocation.
+ * Reads a manual run's `input`: direct API objects pass straight through to
+ * `@getpaseo/workflows`'s `resolveWorkflowStart`, which owns `trigger.inputs` mappings, defaults,
+ * and input validation. CLI invocation strings (`name=value` flags followed by free text) are
+ * parsed with Hub's shared `parseInvocation`, deferring `required` checks for inputs mapped by
+ * `trigger.inputs` so `resolveWorkflowStart` remains the single owner of trigger mappings.
  */
-function resolveManualInvocation(workflow: WorkflowIR, input: unknown): ManualInvocation {
+function resolveManualInvocation(
+  workflow: WorkflowIR,
+  trigger: TriggerIR,
+  input: unknown,
+): ManualInvocation {
   if (isRecord(input)) {
     return {
       status: "accepted",
-      inputs: resolveInputsWithDefaults(workflow, toWorkflowJsonObject(input)),
+      inputs: toWorkflowJsonObject(input),
     };
   }
-  const parsed = parseInvocation(typeof input === "string" ? input : "", workflow.inputs ?? {});
+  const triggerInputs = trigger.inputs;
+  const parseDefs: Record<string, InvocationInputDefinitions[string]> = {};
+  for (const [name, spec] of Object.entries(workflow.inputs ?? {})) {
+    const mappedByTrigger = triggerInputs !== undefined && Object.hasOwn(triggerInputs, name);
+    if (mappedByTrigger) {
+      const { default: _default, ...withoutDefault } = spec;
+      parseDefs[name] = { ...withoutDefault, required: false };
+    } else {
+      parseDefs[name] = spec;
+    }
+  }
+  const parsed = parseInvocation(typeof input === "string" ? input : "", parseDefs);
   if (parsed.status === "rejected") return parsed;
   return { status: "accepted", inputs: parsed.inputs, prompt: parsed.prompt };
 }
 
-function resolveInputsWithDefaults(
-  workflow: WorkflowIR,
-  provided: Readonly<Record<string, WorkflowJsonValue>>,
-): Record<string, WorkflowJsonValue> {
-  const resolved: Record<string, WorkflowJsonValue> = { ...provided };
-  if (workflow.inputs !== undefined) {
-    for (const [name, spec] of Object.entries(workflow.inputs)) {
-      if (resolved[name] === undefined && spec.default !== undefined) {
-        resolved[name] = spec.default;
-      }
+function toPrimitiveInputs(inputs: Readonly<Record<string, WorkflowJsonValue>>): InvocationInputs {
+  const out: Record<string, string | number | boolean | null> = {};
+  for (const [name, value] of Object.entries(inputs)) {
+    if (
+      typeof value === "string" ||
+      typeof value === "number" ||
+      typeof value === "boolean" ||
+      value === null
+    ) {
+      out[name] = value;
     }
   }
-  return resolved;
-}
-
-function resolveSubjectKey(
-  workflow: WorkflowIR,
-  event: NormalizedIntegrationEvent,
-  inputs: Readonly<Record<string, WorkflowJsonValue>>,
-  subjectData: Readonly<Record<string, WorkflowJsonValue>>,
-): string | undefined {
-  if (event.subject?.key !== undefined) return event.subject.key;
-  if (workflow.subject === undefined) return undefined;
-  return evaluateWorkflowIRString(workflow.subject.key, {
-    event: event.payload,
-    prompt: event.prompt ?? "",
-    inputs,
-    subjectKey: null,
-    subjectData,
-    workflowValues: workflow.values,
-  });
+  return out;
 }
 
 function readExecutionOutput(result: unknown): Record<string, JsonValue> | undefined {
@@ -1514,25 +1661,22 @@ function delegateWorkflowStore(
     acceptRun: (input) => store.acceptRun(input),
     loadRun: (id) => store.loadRun(id),
     listRuns: (filter) => store.listRuns(filter),
-    dequeueNextRun: (wfId, subj, at) => store.dequeueNextRun(wfId, subj, at),
+    pauseRun: (id, now) => store.pauseRun(id, now),
+    resumeRun: (id, now) => store.resumeRun(id, now),
+    cancelRun: (input) => store.cancelRun(input),
+    transitionState: (input) => store.transitionState(input),
     beginStepAttempt: (input) => store.beginStepAttempt(input),
     setAttemptLeases: (id, leases) => store.setAttemptLeases(id, leases),
     setAttemptExecutionId: (id, execId) => store.setAttemptExecutionId(id, execId),
     suspendStepAttempt: (id, wait, now) => store.suspendStepAttempt(id, wait, now),
     resumeStepAttempt: (id, options) => store.resumeStepAttempt(id, options),
-    completeStepAttempt: (input) => store.completeStepAttempt(input),
-    transitionRun: (input) => store.transitionRun(input),
+    callWorkflow: (input) => store.callWorkflow(input),
+    settleStepAttempt: (input) => store.settleStepAttempt(input),
     listSuspendedWaits: (kind, opts) => store.listSuspendedWaits(kind, opts),
     findExpiredWaits: (at) => store.findExpiredWaits(at),
-    publishWorkflowOutput: (input) => store.publishWorkflowOutput(input),
-    findWorkflowOutput: (wfId, key) => store.findWorkflowOutput(wfId, key),
     openGate: (input) => store.openGate(input),
     getGate: (gateId) => store.getGate(gateId),
     listOpenGates: (filter) => store.listOpenGates(filter),
-    resolveGate: (gateId, resolution) => store.resolveGate(gateId, resolution),
-    expireGate: (gateId) => store.expireGate(gateId),
-    cancelRunGates: (id) => store.cancelRunGates(id),
-    cancelGate: (gateId) => store.cancelGate(gateId),
     // The engine refuses a limited workflow unless its store says it enforces the limits.
     ...(store.enforcesStepLimits === true ? { enforcesStepLimits: true as const } : {}),
     ...(store.findNextStepLimitWait === undefined
@@ -1547,12 +1691,14 @@ function delegateWorkflowStore(
   };
 }
 
-/** Whether the run is waiting for its agent runner to accept a step, not for an outside signal. */
-async function isParkedOnRunner(store: WorkflowStore, runId: string): Promise<boolean> {
+/** Whether a `waiting` run advances via `engine.advance()` rather than waiting on a push signal. */
+async function isAdvanceableWaitingRun(store: WorkflowStore, runId: string): Promise<boolean> {
   const run = await store.loadRun(runId);
   return (
     run?.attempts.some(
-      (attempt) => attempt.status === "waiting" && attempt.wait?.kind === "pending",
+      (attempt) =>
+        attempt.status === "waiting" &&
+        (attempt.wait?.kind === "pending" || attempt.wait?.kind === "workflow"),
     ) ?? false
   );
 }
@@ -1571,18 +1717,20 @@ function createSingleRunWaitStore(
 
 const STEP_RETRY_BACKOFF_REASON: StepRetryWaitReason = "step_retry_backoff";
 
-function isQueuedPendingWait(wait: StepWaitSpec): boolean {
+function isWakeupDrivenWait(wait: StepWaitSpec): boolean {
   return (
-    isStepLimitWait(wait) || (wait.kind === "pending" && wait.reason === STEP_RETRY_BACKOFF_REASON)
+    wait.kind === "workflow" ||
+    isStepLimitWait(wait) ||
+    (wait.kind === "pending" && wait.reason === STEP_RETRY_BACKOFF_REASON)
   );
 }
 
-/** `scopedStore` for `tick()`, which leaves runs held by a step limit or retry backoff to the wakeup queue. */
+/** `scopedStore` for `tick()`, which leaves step-limit, retry-backoff, and workflow-call waits to the wakeup queue. */
 function createTimedWaitStore(scopedStore: HubWorkflowStoreContract): WorkflowStore {
   return delegateWorkflowStore(scopedStore, {
     findExpiredWaits: async (at) => {
       const waits = await scopedStore.findExpiredWaits(at);
-      return waits.filter((entry) => !isQueuedPendingWait(entry.wait));
+      return waits.filter((entry) => !isWakeupDrivenWait(entry.wait));
     },
   });
 }

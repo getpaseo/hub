@@ -29,7 +29,7 @@ function retryWorkflowYaml(options: {
       : [
           `    max_loops: ${String(options.maxLoops)}`,
           "    on_max_loops_exceeded:",
-          "      terminal: failed",
+          "      finish: failed",
         ]),
     ...(options.retry === undefined ? [] : [options.retry]),
     "    target:",
@@ -41,7 +41,7 @@ function retryWorkflowYaml(options: {
     '    prompt: "PR ${{ event.pr_number }}"',
     "    on:",
     "      ok:",
-    "        terminal: done",
+    "        finish: success",
     ...(options.onError === undefined ? [] : [`    ${options.onError}`]),
   ];
   return `version: 2
@@ -59,7 +59,7 @@ ${stepLines.join("\n")}
         label: OK
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 }
 
@@ -358,6 +358,37 @@ describe("v2 workflow step retry", () => {
       const pr1Wait = await hub.parkedWait(1);
       assert.equal(pr1Wait?.kind === "pending" ? pr1Wait.reason : undefined, "target_unavailable");
 
+      // PR 5: lease_revocation_failed (simulated directly on a parked attempt before concurrency
+      // waiters exist, so suspending this attempt does not side-effect wake another waiter).
+      const store = hub.fx.database.workflowStore({
+        organizationId: hub.fx.organizationId,
+        projectId: (await hub.fx.database.findTriggerRunById(hub.runId(1)))!.projectId,
+        configurationRevisionId: (await hub.fx.database.findTriggerRunById(hub.runId(1)))!
+          .configurationRevisionId,
+      });
+      const leaseWaitRun = await store.acceptRun({
+        workflowId: "retryable",
+        initialState: "work",
+        onConflict: { active: "keep", success: "replace" },
+        inputs: {},
+        now: hub.world.now,
+      });
+      assert.equal(leaseWaitRun.action, "started");
+      const leaseAttempt = await store.beginStepAttempt({
+        runId: leaseWaitRun.run.id,
+        stepId: "work",
+        now: hub.world.now,
+      });
+      await store.suspendStepAttempt(
+        leaseAttempt.id,
+        {
+          kind: "pending",
+          reason: "lease_revocation_failed",
+          wakeAt: new Date(START.getTime() + 5 * MINUTE_MS),
+        },
+        hub.world.now,
+      );
+
       // PR 2: step_retry_backoff (failed transiently).
       hub.world.daemonOnline = true;
       await hub.run(2);
@@ -373,34 +404,6 @@ describe("v2 workflow step retry", () => {
         pr4Wait?.kind === "pending" ? pr4Wait.reason : undefined,
         "step_concurrency_limit",
       );
-
-      // PR 5: lease_revocation_failed (simulated directly on a parked attempt).
-      const store = hub.fx.database.workflowStore({
-        organizationId: hub.fx.organizationId,
-        projectId: (await hub.fx.database.findTriggerRunById(hub.runId(1)))!.projectId,
-        configurationRevisionId: (await hub.fx.database.findTriggerRunById(hub.runId(1)))!
-          .configurationRevisionId,
-      });
-      const leaseWaitRun = await store.acceptRun({
-        workflowId: "retryable",
-        initialState: "work",
-        subjectData: {},
-        onConflict: "ignore",
-        inputs: {},
-        now: hub.world.now,
-      });
-      assert.equal(leaseWaitRun.action, "started");
-      await store.beginStepAttempt({
-        runId: leaseWaitRun.run.id,
-        stepId: "work",
-        incrementLoop: true,
-        park: {
-          kind: "pending",
-          reason: "lease_revocation_failed",
-          wakeAt: new Date(START.getTime() + 5 * MINUTE_MS),
-        },
-        now: hub.world.now,
-      });
 
       await hub.v2Engine.daemonConnected();
 
@@ -691,7 +694,7 @@ states:
     prompt: "release-\${{ steps.build.attempts }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
     const saved = await fx.triggerStore.save({ yaml, userId: fx.userId });
     const launchedIntents: LaunchMachineIntent[] = [];

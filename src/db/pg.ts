@@ -41,7 +41,8 @@ import {
   toProviderEventReceiptRecord,
 } from "./mappers.js";
 import type { AgentExecutionStatus, MachineSource, MachineStatus } from "./schema.js";
-import type { DatabaseRuntime, QueryHandle, QueryRow } from "./runtime/index.js";
+import type { WorkflowIR } from "@getpaseo/workflows";
+import type { DatabaseRuntime, QueryHandle, QueryRow, TransactionHandle } from "./runtime/index.js";
 import type { Locks } from "./runtime/locks/index.js";
 import type {
   AgentExecutionOutputAttempt,
@@ -103,6 +104,8 @@ import type {
   OrganizationTriggerRecord,
   SavedOrganizationTrigger,
   OrganizationTriggerRevisionRecord,
+  OrganizationTriggerSnapshot,
+  OrganizationTriggerTransaction,
   PendingProjectTriggerMigration,
   SaveOrganizationTriggerInput,
   CreateAcceptedTriggerRunInput,
@@ -222,6 +225,23 @@ class PgDatabase implements Database {
       JSON.stringify(["github-installation-sync", installationId]),
       operation,
     );
+  }
+
+  withOrganizationTriggerLock<T>(
+    organizationId: string,
+    operation: (tx: OrganizationTriggerTransaction) => Promise<T>,
+  ): Promise<T> {
+    return this.pool.transaction(async (client) => {
+      await this.locks.withTxLock(
+        client,
+        JSON.stringify(["organization-triggers", organizationId]),
+      );
+      return operation({
+        listWorkflowSnapshots: () =>
+          this.listOrganizationWorkflowSnapshotsOnClient(client, organizationId),
+        saveTrigger: (input) => this.saveOrganizationTriggerOnClient(client, input),
+      });
+    });
   }
 
   pendingGitHubInstallationSyncs(owner: GitHubInstallationSyncOwner) {
@@ -1487,15 +1507,35 @@ class PgDatabase implements Database {
        from trigger_runs runs
        left join workflow_wakeups wakeups on wakeups.trigger_run_id = runs.id
        where runs.workflow_version = 2
-         and runs.status = 'running'
          and runs.deadline_at > $1
-         and not exists (
-           select 1 from agent_executions executions
-           join workflow_step_runs live_steps on live_steps.id = executions.workflow_step_run_id
-           where live_steps.trigger_run_id = runs.id
-             and executions.status in ('spawning', 'running')
-         )
          and wakeups.trigger_run_id is null
+         and (
+           (
+             runs.status = 'running'
+             and not exists (
+               select 1 from agent_executions executions
+               join workflow_step_runs live_steps on live_steps.id = executions.workflow_step_run_id
+               where live_steps.trigger_run_id = runs.id
+                 and executions.status in ('spawning', 'running')
+             )
+           )
+           or (
+             runs.status = 'waiting'
+             and exists (
+               select 1 from workflow_waits waits
+               join workflow_step_runs steps on steps.id = waits.step_attempt_id
+               left join trigger_runs target on target.id = waits.target_run_id
+               where waits.trigger_run_id = runs.id
+                 and waits.kind = 'workflow'
+                 and steps.status = 'waiting'
+                 and (
+                   waits.target_run_id is null
+                   or target.id is null
+                   or target.status in ('succeeded', 'failed', 'timed_out', 'skipped', 'cancelled', 'rejected')
+                 )
+             )
+           )
+         )
        on conflict (trigger_run_id) do nothing`,
       [now],
     );
@@ -3624,10 +3664,50 @@ class PgDatabase implements Database {
       : toOrganizationTriggerRevisionRecord(rows.rows[0]);
   }
 
+  private async listOrganizationWorkflowSnapshotsOnClient(
+    client: TransactionHandle,
+    organizationId: string,
+  ): Promise<OrganizationTriggerSnapshot[]> {
+    const rows = await client.query<{
+      id: string;
+      name: string;
+      enabled: boolean;
+      format: OrganizationTriggerRecord["format"];
+      workflow_ir: WorkflowIR | null;
+    }>(
+      `select
+         triggers.id,
+         triggers.name,
+         triggers.enabled,
+         triggers.format,
+         revisions.workflow_ir
+       from organization_triggers triggers
+       left join organization_trigger_revisions revisions
+         on revisions.id = triggers.active_revision_id
+       where triggers.organization_id = $1
+       order by triggers.name asc`,
+      [organizationId],
+    );
+    return rows.rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      enabled: row.enabled,
+      format: row.format,
+      workflowIr: row.workflow_ir,
+    }));
+  }
+
   async saveOrganizationTrigger(
     input: SaveOrganizationTriggerInput,
   ): Promise<SavedOrganizationTrigger> {
-    return this.pool.transaction(async (client) => {
+    return this.pool.transaction((client) => this.saveOrganizationTriggerOnClient(client, input));
+  }
+
+  private async saveOrganizationTriggerOnClient(
+    client: TransactionHandle,
+    input: SaveOrganizationTriggerInput,
+  ): Promise<SavedOrganizationTrigger> {
+    {
       let trigger: OrganizationTriggerRow;
       if (input.triggerId === undefined) {
         const runtimeProjectRows = await client.query<ProjectRow>(
@@ -3790,7 +3870,7 @@ class PgDatabase implements Database {
         trigger: toOrganizationTriggerRecord(activated.rows[0]!),
         ...(initialWebhookSecret === undefined ? {} : { initialWebhookSecret }),
       };
-    });
+    }
   }
 
   async findProjectForOrganization(organizationId: string, projectId: string) {
@@ -4958,6 +5038,7 @@ interface TriggerRunRow extends QueryRow {
   state_data: Record<string, unknown> | null;
   outcome: TriggerRunRecord["outcome"];
   status: TriggerRunRecord["status"];
+  finish_outcome: string | null;
   prompt: string;
   inputs: unknown;
   values: unknown;
@@ -5072,6 +5153,7 @@ function toTriggerRunRecord(row: TriggerRunRow): TriggerRunRecord {
     outcome: "accepted",
     workflowVersion: row.workflow_version ?? 1,
     status: row.status,
+    finishOutcome: row.finish_outcome ?? null,
     subjectKey: row.subject_key ?? null,
     currentState: row.current_state ?? null,
     loopCounts: row.loop_counts ?? {},

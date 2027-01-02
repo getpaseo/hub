@@ -106,9 +106,9 @@ on:
       label: factory-v2
       from_users: [boudra]
     next: fix
-subject:
-  key: "issue-\${{ event.issue.number }}"
-  on_conflict: ignore
+key: "issue-\${{ event.issue.number }}"
+on_conflict:
+  active: keep
 states:
   fix:
     kind: agent
@@ -123,7 +123,7 @@ states:
       ok:
         next: wait_ci
     on_max_loops_exceeded:
-      terminal: failed
+      finish: failed
       reason: max_loops_exceeded
   wait_ci:
     kind: github.wait_ci
@@ -142,10 +142,10 @@ states:
       dirty_or_behind:
         next: fix
     on_timeout:
-      terminal: failed
+      finish: failed
       reason: ci_timeout
     on_max_loops_exceeded:
-      terminal: failed
+      finish: failed
       reason: ci_loops_exceeded
   merge:
     kind: github.merge_pr
@@ -158,7 +158,7 @@ states:
       delete_branch: true
     on:
       merged:
-        terminal: done
+        finish: success
       head_moved:
         next: wait_ci
       conflict:
@@ -474,13 +474,13 @@ states:
       green:
         next: merge
       red:
-        terminal: failed
+        finish: failed
         reason: ci_red
       dirty_or_behind:
-        terminal: failed
+        finish: failed
         reason: pr_dirty_or_behind
     on_timeout:
-      terminal: failed
+      finish: failed
       reason: ci_timeout
   merge:
     kind: github.merge_pr
@@ -493,12 +493,12 @@ states:
       delete_branch: true
     on:
       merged:
-        terminal: done
+        finish: success
       head_moved:
-        terminal: failed
+        finish: failed
         reason: merge_head_moved
       conflict:
-        terminal: failed
+        finish: failed
         reason: merge_conflict
 `;
       const { trigger } = await fx.triggerStore.save({
@@ -706,13 +706,13 @@ states:
       green:
         next: merge
       red:
-        terminal: failed
+        finish: failed
         reason: ci_red
       dirty_or_behind:
-        terminal: failed
+        finish: failed
         reason: dirty
     on_timeout:
-      terminal: failed
+      finish: failed
       reason: timeout
   merge:
     kind: github.merge_pr
@@ -724,11 +724,11 @@ states:
       method: squash
     on:
       merged:
-        terminal: done
+        finish: success
       head_moved:
-        terminal: failed
+        finish: failed
       conflict:
-        terminal: failed
+        finish: failed
 `;
       const { trigger: v2Trigger } = await fx.triggerStore.save({
         yaml: manualV2Yaml,
@@ -1029,13 +1029,13 @@ states:
       head_sha: sha-71
     on:
       green:
-        terminal: done
+        finish: success
       red:
-        terminal: failed
+        finish: failed
       dirty_or_behind:
-        terminal: failed
+        finish: failed
     on_timeout:
-      terminal: failed
+      finish: failed
 `;
       const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
 
@@ -1180,7 +1180,7 @@ states:
       repo: getpaseo/paseo
     on:
       ok:
-        terminal: done
+        finish: success
 `);
       assert.ok(
         err1.issues.some((i) =>
@@ -1204,9 +1204,9 @@ states:
       head_sha: abc123
     on:
       green:
-        terminal: done
+        finish: success
       "*":
-        terminal: failed
+        finish: failed
 `);
       assert.ok(
         err2.issues.some((i) =>
@@ -1233,9 +1233,9 @@ states:
       method: squash
     on:
       merged:
-        terminal: done
+        finish: success
       "*":
-        terminal: failed
+        finish: failed
 `);
       assert.ok(
         err3.issues.some(
@@ -1269,9 +1269,9 @@ states:
       method: fast_forward
     on:
       merged:
-        terminal: done
+        finish: success
       "*":
-        terminal: failed
+        finish: failed
 `);
       assert.ok(err4.issues.some((i) => i.path.join(".") === "states.s1.input.repo"));
       assert.ok(err4.issues.some((i) => i.path.join(".") === "states.s1.input.method"));
@@ -1298,9 +1298,9 @@ states:
       method: squash
     on:
       merged:
-        terminal: done
+        finish: success
       "*":
-        terminal: failed
+        finish: failed
 `);
       assert.ok(
         err5.issues.some(
@@ -1337,13 +1337,13 @@ states:
       head_sha: sha-99
     on:
       green:
-        terminal: done
+        finish: success
       red:
-        terminal: failed
+        finish: failed
       dirty_or_behind:
-        terminal: failed
+        finish: failed
     on_timeout:
-      terminal: failed
+      finish: failed
 `;
       const deployed = await fx.triggerStore.save({
         yaml: v1LabelYaml,
@@ -1425,13 +1425,13 @@ states:
       head_sha: sha-99
     on:
       green:
-        terminal: done
+        finish: success
       red:
-        terminal: failed
+        finish: failed
       dirty_or_behind:
-        terminal: failed
+        finish: failed
     on_timeout:
-      terminal: failed
+      finish: failed
 `,
         userId: fx.userId,
       });
@@ -1618,7 +1618,7 @@ states:
     const accepted = await store.acceptRun({
       workflowId: "mem-wf",
       initialState: "wait_ci",
-      subjectData: {},
+      onConflict: { active: "keep", success: "replace" },
       inputs: {},
       now: currentTime,
     });
@@ -1627,7 +1627,6 @@ states:
     const attempt = await store.beginStepAttempt({
       runId,
       stepId: "wait_ci",
-      incrementLoop: false,
       now: currentTime,
     });
     const wakeAt = new Date(currentTime.getTime() + 90 * 60_000);
@@ -1643,7 +1642,6 @@ states:
       },
       currentTime,
     );
-    await store.transitionRun({ runId, status: "waiting", now: currentTime });
 
     // 1. Wait route emitted only for GitHub wait signal sources with signalOnly: true.
     const nonSignal = await db.acceptGitHubEvent({
@@ -1685,7 +1683,12 @@ states:
       currentTime,
     );
     assert.equal((await db.peekV2WorkflowSignals(runId)).length, 1);
-    await store.transitionRun({ runId, status: "done", now: currentTime });
+    await store.transitionState({
+      runId,
+      expectedStatus: ["running", "waiting"],
+      next: { kind: "end", end: { status: "succeeded", finishOutcome: "success" } },
+      now: currentTime,
+    });
     assert.equal((await db.peekV2WorkflowSignals(runId)).length, 0);
   });
 
@@ -1708,7 +1711,7 @@ states:
       found:
         next: inspect
       not_found:
-        terminal: failed
+        finish: failed
         reason: pr_missing
   inspect:
     kind: agent
@@ -1720,7 +1723,7 @@ states:
     prompt: "sha=\${{ steps.lookup.outputs.head_sha }} base=\${{ steps.lookup.outputs.base_ref }} head=\${{ steps.lookup.outputs.head_ref }} draft=\${{ steps.lookup.outputs.draft }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
       const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
       const ghClient = new InjectableGitHubApiClient();

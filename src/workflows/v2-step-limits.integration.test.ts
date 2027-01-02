@@ -22,9 +22,9 @@ name: limited
 on:
   - event: manual.run
     next: work
-${maxRuntime === undefined ? "" : `max_runtime: ${maxRuntime}\n`}subject:
-  key: "pr-\${{ event.pr_number }}"
-  on_conflict: cancel_previous
+${maxRuntime === undefined ? "" : `max_runtime: ${maxRuntime}\n`}key: "pr-\${{ event.pr_number }}"
+on_conflict:
+  active: replace
 states:
   work:
     kind: agent
@@ -38,7 +38,7 @@ states:
     prompt: "PR \${{ event.pr_number }} revision ${revision}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 }
 
@@ -252,12 +252,7 @@ describe("v2 workflow step concurrency", () => {
     const hub = await createHub({ limits: "concurrency: 1" });
     try {
       for (const pr of [1, 2, 3]) await hub.run(pr);
-      await hub.fx.database.workflows.transitionRun({
-        runId: hub.runId(2),
-        status: "paused",
-        pausedFromStatus: "waiting",
-        now: hub.world.now,
-      });
+      await hub.fx.database.workflows.pauseRun(hub.runId(2), hub.world.now);
 
       await hub.finish(1);
 

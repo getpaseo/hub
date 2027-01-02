@@ -171,7 +171,7 @@ ${AGENT_TARGET}
       triaged_bug:
         next: fix
       needs_maintainer:
-        terminal: failed
+        finish: failed
         reason: needs_maintainer
   fix:
     kind: agent
@@ -183,7 +183,7 @@ ${AGENT_TARGET}
         outcome: { type: string }
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 
 describe("version 2 step outcomes", () => {
@@ -244,7 +244,7 @@ ${AGENT_TARGET}
     outcomes: [approved]
     on:
       approved:
-        terminal: done
+        finish: success
 `);
 
     await verdict.finish({ outcome: "approved" });
@@ -270,7 +270,7 @@ ${AGENT_TARGET}
       type: [object, "null"]
     on:
       ok:
-        terminal: done
+        finish: success
 `);
 
     await lookup.finish({ output: null });
@@ -312,12 +312,12 @@ ${routes.merge}
 const ROUTED = {
   waitCi: `    on:
       green: { next: merge }
-      "*": { terminal: failed }
-    on_timeout: { terminal: failed, reason: ci_timed_out }`,
+      "*": { finish: failed }
+    on_timeout: { finish: failed, reason: ci_timed_out }`,
   merge: `    on:
-      merged: { terminal: done }
-      head_moved: { terminal: failed }
-      conflict: { terminal: failed }`,
+      merged: { finish: success }
+      head_moved: { finish: failed }
+      conflict: { finish: failed }`,
 };
 
 async function refusals(yaml: string): Promise<string[]> {
@@ -341,9 +341,9 @@ describe("deploying a version 2 workflow", () => {
   it("refuses a route for an outcome the integration cannot report", async () => {
     const waitCi = `    on:
       green: { next: merge }
-      "*": { terminal: failed }
-      timeout: { terminal: failed }
-    on_timeout: { terminal: failed }`;
+      "*": { finish: failed }
+      timeout: { finish: failed }
+    on_timeout: { finish: failed }`;
 
     assert.deepEqual(await refusals(githubWorkflow({ ...ROUTED, waitCi })), [
       'step "wait": "timeout" is not a declared outcome; route a timeout with on_timeout',
@@ -352,8 +352,8 @@ describe("deploying a version 2 workflow", () => {
 
   it("refuses an integration outcome with no route", async () => {
     const merge = `    on:
-      merged: { terminal: done }
-      head_moved: { terminal: failed }`;
+      merged: { finish: success }
+      head_moved: { finish: failed }`;
 
     assert.deepEqual(await refusals(githubWorkflow({ ...ROUTED, merge })), [
       'step "merge": outcome "conflict" has no route',
@@ -375,8 +375,8 @@ states:
       - { id: approve, label: Approve }
     timeout: 1m
     on:
-      approve: { terminal: done }
-    on_timeout: { terminal: failed, reason: nobody_answered }
+      approve: { finish: success }
+    on_timeout: { finish: failed, reason: nobody_answered }
 `;
 
 /** Rewrites a stored gate the way `@getpaseo/workflows` 0.2.1 compiled it: `timeout` inside `on`. */
@@ -486,9 +486,9 @@ ${AGENT_TARGET}
     max_loops: 2
     on:
       ok:
-        terminal: done
+        finish: success
     on_max_loops_exceeded:
-      terminal: failed
+      finish: failed
 `);
     await review.fx.runtime.query(
       `update project_configuration_revisions
@@ -506,7 +506,7 @@ ${AGENT_TARGET}
     assert.match(run.failureReason ?? "", /^stored workflow can no longer be read/u);
     assert.deepEqual(
       (await review.steps()).map((step) => step.status),
-      ["failed"],
+      ["cancelled"],
     );
   });
 });

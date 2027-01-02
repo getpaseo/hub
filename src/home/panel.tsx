@@ -11,6 +11,7 @@ import {
   activityLink,
   activityProviderLabel,
   FAILED_RUN_STATUSES,
+  RUN_STATUSES,
 } from "../activity/query-contract.js";
 import { useActiveAccount } from "../auth/active-account.js";
 import { Card, CardSkeleton, type SurfaceFooter } from "../components/app/card.js";
@@ -149,20 +150,27 @@ function connectionFault({ provider, label, status }: HomeSnapshot["connections"
     : `${label} needs reauthorizing on ${where}`;
 }
 
+export function homeRunSummary(runs: HomeSnapshot["runs"]): {
+  total: number;
+  failed: number;
+  failureRate: string | null;
+} {
+  let total = 0;
+  for (const status of RUN_STATUSES) {
+    total += runs[status];
+  }
+  const failed = runs.failed + runs.timed_out + runs.rejected;
+  return {
+    total,
+    failed,
+    failureRate: total === 0 ? null : failureRate(failed, total),
+  };
+}
+
 function Figures({ snapshot }: { snapshot: HomeSnapshot }) {
   const slug = snapshot.organization.slug;
   const { runs, range, daemons } = snapshot;
-  const total =
-    runs.queued +
-    runs.running +
-    runs.waiting +
-    runs.paused +
-    runs.succeeded +
-    runs.failed +
-    runs.timed_out +
-    runs.cancelled +
-    runs.rejected;
-  const failed = runs.failed + runs.timed_out + runs.rejected;
+  const { total, failed, failureRate: rate } = homeRunSummary(runs);
   const online = daemons.filter(({ presence }) => presence === "connected").length;
   return (
     <Section>
@@ -179,9 +187,7 @@ function Figures({ snapshot }: { snapshot: HomeSnapshot }) {
           icon={TriangleAlert}
           value={count(failed)}
           detail={
-            total === 0
-              ? "No runs"
-              : `${failureRate(failed, total)} failure rate · ${count(runs.timed_out)} timed out`
+            rate === null ? "No runs" : `${rate} failure rate · ${count(runs.timed_out)} timed out`
           }
           link={activityLink(slug, { range, status: FAILED_RUN_STATUSES.join(",") })}
         />

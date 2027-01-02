@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   resourceLabel,
   runSession,
+  runStatusTone,
   sessionLink,
   sessionVisibility,
   stepSecondary,
@@ -67,6 +68,14 @@ describe("sessionVisibility", () => {
       expect(note).toContain("Hub skips archiving if another run is using the agent");
     },
   );
+});
+
+describe("runStatusTone", () => {
+  it("renders skipped with neutral tone, never danger", () => {
+    expect(runStatusTone("skipped")).toBe("neutral");
+    expect(runStatusTone("succeeded")).toBe("success");
+    expect(runStatusTone("failed")).toBe("danger");
+  });
 });
 
 describe("stepSecondary", () => {

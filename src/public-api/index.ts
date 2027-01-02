@@ -402,7 +402,11 @@ function triggersResponse(requestId: string, result: ListTriggersResult): Respon
 function triggerValidationResponse(requestId: string, result: ValidateTriggerResult): Response {
   switch (result.status) {
     case "valid":
-      return success(requestId, 200, ValidatedTriggerSchema, { name: result.name, valid: true });
+      return success(requestId, 200, ValidatedTriggerSchema, {
+        name: result.name,
+        valid: true,
+        ...(result.warnings === undefined ? {} : { warnings: [...result.warnings] }),
+      });
     case "invalid_trigger":
       return problem(
         requestId,
@@ -427,6 +431,7 @@ function triggerInstallationResponse(requestId: string, result: InstallTriggerRe
         revisionId: result.revisionId,
         version: result.version,
         active: true,
+        ...(result.warnings === undefined ? {} : { warnings: [...result.warnings] }),
       });
     case "invalid_trigger":
       return problem(

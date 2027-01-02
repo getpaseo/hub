@@ -432,12 +432,17 @@ function createAppPublicOperations(
           },
           async validate(yaml) {
             const prepared = await store.validate(yaml);
-            return { name: prepared.name };
+            return {
+              name: prepared.name,
+              ...("warnings" in prepared && prepared.warnings !== undefined
+                ? { warnings: prepared.warnings }
+                : {}),
+            };
           },
           async install(input) {
             const prepared = await store.validate(input.yaml);
             const existing = (await store.list()).find(({ name }) => name === prepared.name);
-            const { trigger } = await store.save({
+            const saved = await store.save({
               ...(existing === undefined ? {} : { triggerId: existing.id }),
               yaml: input.yaml,
               userId: null,
@@ -448,12 +453,13 @@ function createAppPublicOperations(
                   prepared.format === "workflow_v2" ? "workflow_v2" : "self_contained_trigger_v1",
               },
             });
-            const revision = await store.activeRevision(trigger);
+            const revision = await store.activeRevision(saved.trigger);
             return {
-              triggerId: trigger.id,
-              name: trigger.name,
+              triggerId: saved.trigger.id,
+              name: saved.trigger.name,
               revisionId: revision.id,
               version: revision.version,
+              ...(saved.warnings === undefined ? {} : { warnings: saved.warnings }),
             };
           },
         };

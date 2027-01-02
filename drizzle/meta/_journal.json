@@ -407,6 +407,13 @@
       "when": 1797853765382,
       "tag": "0057_workflows_v2_pending_wait",
       "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "7",
+      "when": 1798886617507,
+      "tag": "0058_workflows_v2_composition",
+      "breakpoints": true
     }
   ]
 }

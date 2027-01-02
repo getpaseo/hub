@@ -1,8 +1,12 @@
-import type { ExprNode, ExprPath, WorkflowIR, WorktreeTargetIR } from "@getpaseo/workflows/ir";
-import type {
-  AgentRunner as AgentRunnerContract,
-  AgentStepRequest as AgentStepReq,
-  AgentStepStartResult as AgentStepRes,
+import type { WorkflowIR, WorktreeTargetIR } from "@getpaseo/workflows/ir";
+import {
+  buildExpressionContext,
+  evaluateExpression,
+  evaluateStringExpression,
+  type AgentRunner as AgentRunnerContract,
+  type AgentStepRequest as AgentStepReq,
+  type AgentStepStartResult as AgentStepRes,
+  type ExpressionContext,
 } from "@getpaseo/workflows";
 import type { Logger } from "pino";
 import { parseCompiledHubConfig, type CompiledHubConfig } from "../config/compiler.js";
@@ -30,14 +34,8 @@ import { CompiledIntegrationToolGrantsSchema } from "../integration-tools/grants
 import { logger as defaultLogger } from "../logger.js";
 import { renderExecutionTemplate } from "./expression.js";
 import { toHubJsonRecord, toHubJsonValue, toWorkflowJsonObject } from "./json-bridge.js";
-import {
-  inputContext,
-  isRecord,
-  isRecoverablePreHandoffExecution,
-  readFailureReason,
-} from "./step-context.js";
+import { isRecord, isRecoverablePreHandoffExecution, readFailureReason } from "./step-context.js";
 import { reportedOutcome, stepFailure } from "./step-outcome.js";
-import { attemptVisit } from "./step-visits.js";
 
 const DEFAULT_STEP_MAX_RUNTIME_MS = 60 * 60_000;
 const DEFAULT_STEP_IDLE_TIMEOUT_MS = 10 * 60_000;
@@ -166,15 +164,23 @@ export class HubAgentRunner implements AgentRunnerContract {
 
   async cancel(executionId: string, reason: string): Promise<void> {
     const execution = await this.options.database.findAgentExecutionById(executionId);
-    if (
-      execution !== undefined &&
-      (execution.status === "spawning" || execution.status === "running")
-    ) {
-      await this.options.database.transitionAgentExecution(execution.id, "failed", {
-        result: { status: "failed", reason },
-        hubAction: hubActionForFailedExecution(execution),
-      });
-      if (this.options.onCancelExecution !== undefined) {
+    if (execution !== undefined) {
+      if (execution.status === "spawning" || execution.status === "running") {
+        await this.options.database.transitionAgentExecution(execution.id, "failed", {
+          result: { status: "failed", reason },
+          hubAction: hubActionForFailedExecution(execution),
+        });
+        if (this.options.onCancelExecution !== undefined) {
+          await this.options.onCancelExecution(execution, reason);
+          return;
+        }
+      } else if (
+        execution.status === "failed" &&
+        this.options.onCancelExecution !== undefined &&
+        (execution.hubAction !== null
+          ? execution.hubActionCompletedAt === null
+          : readFailureReason(execution.result) === reason)
+      ) {
         await this.options.onCancelExecution(execution, reason);
         return;
       }
@@ -380,8 +386,8 @@ export class HubAgentRunner implements AgentRunnerContract {
 
     const resolvedTarget = await this.resolveTarget(
       run,
-      steps,
-      revision?.workflowIr?.values,
+      stepRun,
+      revision?.workflowIr ?? undefined,
       request,
       configuration,
       executionId,
@@ -414,8 +420,8 @@ export class HubAgentRunner implements AgentRunnerContract {
 
   private async resolveTarget(
     run: AcceptedTriggerRunRecord,
-    steps: readonly WorkflowStepRunRecord[],
-    workflowValues: WorkflowIR["values"],
+    stepRun: WorkflowStepRunRecord,
+    workflowIr: WorkflowIR | undefined,
     request: AgentStepReq,
     configuration: CompiledHubConfig | undefined,
     executionId: string,
@@ -439,12 +445,16 @@ export class HubAgentRunner implements AgentRunnerContract {
       return { error: "workflow environment is unavailable" };
     }
 
-    const worktreeResult = resolveWorktree(request.target?.worktree, envMatch, {
+    const exprContext =
+      request.target?.worktree === undefined
+        ? undefined
+        : await this.buildWorktreeExpressionContext(run, stepRun, workflowIr, executionId);
+    const worktreeResult = resolveWorktree(
+      request.target?.worktree,
+      envMatch,
       executionId,
-      run,
-      stepMap: buildStepContextMap(steps, run.stateData),
-      workflowValues,
-    });
+      exprContext,
+    );
     if ("error" in worktreeResult) {
       return worktreeResult;
     }
@@ -458,6 +468,32 @@ export class HubAgentRunner implements AgentRunnerContract {
         cwd,
         ...(worktree === undefined ? {} : { worktree }),
       },
+    };
+  }
+
+  private async buildWorktreeExpressionContext(
+    run: AcceptedTriggerRunRecord,
+    stepRun: WorkflowStepRunRecord,
+    workflowIr: WorkflowIR | undefined,
+    executionId: string,
+  ): Promise<ExpressionContext> {
+    const snapshot = await this.options.database
+      .workflowStore({ organizationId: run.organizationId })
+      .loadRun(run.id);
+    if (snapshot !== undefined && workflowIr !== undefined) {
+      const attempt = snapshot.attempts.find((candidate) => candidate.id === stepRun.id);
+      const ctx = buildExpressionContext(workflowIr, snapshot, attempt);
+      return { ...ctx, executionId };
+    }
+    return {
+      event: isRecord(run.triggerContext) ? toWorkflowJsonObject(run.triggerContext) : null,
+      prompt: run.prompt,
+      inputs: isRecord(run.inputs) ? toWorkflowJsonObject(run.inputs) : {},
+      run: { key: run.subjectKey ?? run.id },
+      steps: {},
+      gate: { choice: null, note: null, actor: null },
+      values: workflowIr?.values ?? {},
+      executionId,
     };
   }
 
@@ -653,65 +689,20 @@ function findMatchingStepRun(
   );
 }
 
-interface StepExpressionState {
-  readonly outcome: string | null;
-  readonly outputs: Readonly<Record<string, unknown>> | null;
-  readonly attempts: number;
-}
-
-interface IRRenderContext {
-  readonly executionId: string | null;
-  readonly run: Pick<
-    AcceptedTriggerRunRecord,
-    "subjectKey" | "stateData" | "triggerContext" | "prompt" | "inputs" | "values" | "loopCounts"
-  >;
-  readonly stepMap: Readonly<Record<string, StepExpressionState>>;
-  readonly workflowValues: WorkflowIR["values"] | undefined;
-}
-
-function buildStepContextMap(
-  steps: readonly WorkflowStepRunRecord[],
-  stateData: unknown,
-): Readonly<Record<string, StepExpressionState>> {
-  const ordered = [...steps].sort(
-    (left, right) => left.ordinal - right.ordinal || left.attempt - right.attempt,
-  );
-  const map: Record<string, StepExpressionState> = {};
-  for (const step of ordered) {
-    const prev = map[step.stepId];
-    const attempts = Math.max(prev?.attempts ?? 0, attemptVisit(stateData, step.id, step.attempt));
-    if (step.status === "succeeded") {
-      map[step.stepId] = {
-        outcome: step.outcome ?? null,
-        outputs: isRecord(step.output) ? step.output : null,
-        attempts,
-      };
-    } else if (prev === undefined) {
-      map[step.stepId] = {
-        outcome: null,
-        outputs: null,
-        attempts,
-      };
-    } else {
-      map[step.stepId] = {
-        ...prev,
-        attempts,
-      };
-    }
-  }
-  return map;
-}
-
 function resolveWorktree(
   targetWorktree: WorktreeTargetIR | undefined,
   envMatch: CompiledHubConfig["environments"][number] | undefined,
-  ctx: IRRenderContext,
+  executionId: string,
+  exprContext: ExpressionContext | undefined,
 ): { worktree: WorktreeTarget | undefined } | { error: string } {
   if (targetWorktree !== undefined) {
-    return materializeIRWorktree(targetWorktree, ctx);
+    if (exprContext === undefined) {
+      return { error: "worktree expression context is unavailable" };
+    }
+    return materializeIRWorktree(targetWorktree, exprContext);
   }
   if (envMatch?.kind === "daemon" && envMatch.worktree !== undefined) {
-    return { worktree: materializeExecutionWorktree(envMatch.worktree, ctx.executionId ?? "") };
+    return { worktree: materializeExecutionWorktree(envMatch.worktree, executionId) };
   }
   return { worktree: undefined };
 }
@@ -790,211 +781,48 @@ function parsePositiveIntegerPrNumber(raw: unknown): number | undefined {
 
 function materializeIRWorktree(
   worktree: WorktreeTargetIR,
-  ctx: IRRenderContext,
+  ctx: ExpressionContext,
 ): { worktree: WorktreeTarget } | { error: string } {
-  switch (worktree.mode) {
-    case "branch-off":
-      return {
-        worktree: {
-          mode: "branch-off",
-          newBranch: renderIRString(worktree.newBranch, ctx),
-          ...(worktree.base === undefined ? {} : { base: worktree.base }),
-        },
-      };
-    case "checkout-branch":
-      return {
-        worktree: {
-          mode: "checkout-branch",
-          branch: renderIRString(worktree.branch, ctx),
-        },
-      };
-    case "checkout-pr": {
-      const prRaw = evaluateIRNode(worktree.prNumber, ctx, new Set());
-      const prNumber = parsePositiveIntegerPrNumber(prRaw);
-      if (prNumber === undefined) {
+  try {
+    switch (worktree.mode) {
+      case "branch-off":
         return {
-          error: `worktree checkout-pr requires a positive integer prNumber (resolved: ${JSON.stringify(prRaw ?? null)})`,
+          worktree: {
+            mode: "branch-off",
+            newBranch: evaluateStringExpression(worktree.newBranch, ctx),
+            ...(worktree.base === undefined ? {} : { base: worktree.base }),
+          },
+        };
+      case "checkout-branch":
+        return {
+          worktree: {
+            mode: "checkout-branch",
+            branch: evaluateStringExpression(worktree.branch, ctx),
+          },
+        };
+      case "checkout-pr": {
+        const prRaw = evaluateExpression(worktree.prNumber, ctx);
+        const prNumber = parsePositiveIntegerPrNumber(prRaw);
+        if (prNumber === undefined) {
+          return {
+            error: `worktree checkout-pr requires a positive integer prNumber (resolved: ${JSON.stringify(prRaw ?? null)})`,
+          };
+        }
+        return {
+          worktree: {
+            mode: "checkout-pr",
+            prNumber,
+          },
         };
       }
-      return {
-        worktree: {
-          mode: "checkout-pr",
-          prNumber,
-        },
-      };
+      default:
+        return { error: "unsupported worktree mode" };
     }
-    default:
-      return { error: "unsupported worktree mode" };
+  } catch (error) {
+    return {
+      error: error instanceof Error ? error.message : "worktree expression evaluation failed",
+    };
   }
-}
-
-/** Evaluates a workflow IR string expression (e.g., `subject.key`) with `@getpaseo/workflows` semantics. */
-export function evaluateWorkflowIRString(
-  node: ExprNode,
-  context: {
-    readonly event?: Readonly<Record<string, unknown>> | null;
-    readonly prompt?: string;
-    readonly inputs?: Readonly<Record<string, unknown>>;
-    readonly subjectKey?: string | null;
-    readonly subjectData?: Readonly<Record<string, unknown>>;
-    readonly workflowValues?: WorkflowIR["values"];
-  },
-): string {
-  const ctx: IRRenderContext = {
-    executionId: null,
-    run: {
-      subjectKey: context.subjectKey ?? null,
-      stateData: {
-        subjectData: context.subjectData ?? {},
-        ...(context.event === undefined || context.event === null
-          ? {}
-          : { event: { payload: context.event } }),
-      },
-      triggerContext: context.event ?? {},
-      prompt: context.prompt ?? "",
-      inputs: (context.inputs ?? {}) as AcceptedTriggerRunRecord["inputs"],
-      values: {},
-      loopCounts: {},
-    },
-    stepMap: {},
-    workflowValues: context.workflowValues,
-  };
-  return renderIRString(node, ctx);
-}
-
-function readNestedPath(root: unknown, segments: readonly string[]): unknown {
-  let cursor: unknown = root;
-  for (const segment of segments) {
-    if (!isRecord(cursor) || !Object.hasOwn(cursor, segment)) return null;
-    cursor = cursor[segment];
-  }
-  return cursor === undefined ? null : cursor;
-}
-
-function resolveSubjectOrEventPath(
-  path: Extract<ExprPath, { namespace: "subject" | "event" | "gate" }>,
-  ctx: IRRenderContext,
-  stateData: Record<string, unknown> | undefined,
-): unknown {
-  if (path.namespace === "subject") {
-    return path.field === "key"
-      ? (ctx.run.subjectKey ?? null)
-      : readNestedPath(stateData?.["subjectData"], path.path);
-  }
-  if (path.namespace === "gate") {
-    return isRecord(stateData?.["lastGate"]) ? (stateData["lastGate"][path.field] ?? null) : null;
-  }
-  const eventRecord = isRecord(stateData?.["event"]) ? stateData["event"] : undefined;
-  const payload = eventRecord?.["payload"] ?? ctx.run.triggerContext;
-  return readNestedPath(payload, path.path);
-}
-
-function resolveStepsPath(
-  path: Extract<ExprPath, { namespace: "steps" }>,
-  ctx: IRRenderContext,
-): unknown {
-  const step = ctx.stepMap[path.stepId];
-  if (step === undefined) {
-    return path.field === "attempts" ? (ctx.run.loopCounts[path.stepId] ?? 0) : null;
-  }
-  if (path.field === "outputs") {
-    return step.outputs === null ? null : readNestedPath(step.outputs, path.path);
-  }
-  if (path.field === "outcome") {
-    return step.outcome;
-  }
-  return step.attempts;
-}
-
-function resolveValuesPath(name: string, ctx: IRRenderContext, seenValues: Set<string>): unknown {
-  const valueExpr = ctx.workflowValues?.[name];
-  if (valueExpr !== undefined) {
-    if (seenValues.has(name)) {
-      throw new Error(`cyclic value reference: ${name}`);
-    }
-    seenValues.add(name);
-    try {
-      return evaluateIRNode(valueExpr, ctx, seenValues);
-    } finally {
-      seenValues.delete(name);
-    }
-  }
-  return isRecord(ctx.run.values) ? (ctx.run.values[name] ?? null) : null;
-}
-
-function resolveIRPath(path: ExprPath, ctx: IRRenderContext, seenValues: Set<string>): unknown {
-  const stateData = isRecord(ctx.run.stateData) ? ctx.run.stateData : undefined;
-  switch (path.namespace) {
-    case "execution":
-      return ctx.executionId;
-    case "paseo":
-      return ctx.run.prompt;
-    case "inputs":
-      return inputContext(ctx.run.inputs)[path.name] ?? null;
-    case "subject":
-    case "event":
-    case "gate":
-      return resolveSubjectOrEventPath(path, ctx, stateData);
-    case "steps":
-      return resolveStepsPath(path, ctx);
-    case "values":
-      return resolveValuesPath(path.name, ctx, seenValues);
-    default:
-      return null;
-  }
-}
-
-function isTruthyExprValue(value: unknown): boolean {
-  return value !== false && value !== null && value !== undefined && value !== 0 && value !== "";
-}
-
-function sameExprJsonValue(left: unknown, right: unknown): boolean {
-  if (typeof left !== typeof right) return false;
-  return JSON.stringify(left) === JSON.stringify(right);
-}
-
-function evaluateIRNode(node: ExprNode, ctx: IRRenderContext, seenValues: Set<string>): unknown {
-  if (node.kind === "literal") return node.value;
-  if (node.kind === "path") return resolveIRPath(node.path, ctx, seenValues);
-  if (node.kind === "not") return !isTruthyExprValue(evaluateIRNode(node.value, ctx, seenValues));
-  if (node.kind === "binary") {
-    const left = evaluateIRNode(node.left, ctx, seenValues);
-    if (node.operator === "&&") {
-      return isTruthyExprValue(left) ? evaluateIRNode(node.right, ctx, seenValues) : left;
-    }
-    if (node.operator === "||") {
-      return isTruthyExprValue(left) ? left : evaluateIRNode(node.right, ctx, seenValues);
-    }
-    if (node.operator === "??") {
-      return left === null || left === undefined
-        ? evaluateIRNode(node.right, ctx, seenValues)
-        : left;
-    }
-    const right = evaluateIRNode(node.right, ctx, seenValues);
-    return node.operator === "=="
-      ? sameExprJsonValue(left, right)
-      : !sameExprJsonValue(left, right);
-  }
-  return node.parts
-    .map((part) => (typeof part === "string" ? part : renderIRString(part, ctx, seenValues)))
-    .join("");
-}
-
-function renderIRString(
-  node: ExprNode,
-  ctx: IRRenderContext,
-  seenValues: Set<string> = new Set(),
-): string {
-  const evaluated = evaluateIRNode(node, ctx, seenValues);
-  if (evaluated === null || evaluated === undefined) return "";
-  if (
-    typeof evaluated === "string" ||
-    typeof evaluated === "number" ||
-    typeof evaluated === "boolean"
-  ) {
-    return String(evaluated);
-  }
-  return JSON.stringify(evaluated);
 }
 
 function readExecutionCandidate(

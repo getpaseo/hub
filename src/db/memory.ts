@@ -1,9 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type {
-  PublishedWorkflowOutput,
-  SuspendedWaitRecord,
-  WorkflowGateRecord,
-} from "@getpaseo/workflows";
+import type { SuspendedWaitRecord, WorkflowGateRecord } from "@getpaseo/workflows";
 import type { AgentExecutionStatus, MachineStatus } from "./schema.js";
 import { parseCompiledHubConfig, type JsonValue } from "../config/compiler.js";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
@@ -85,6 +81,8 @@ import type {
   OrganizationTriggerRecord,
   SavedOrganizationTrigger,
   OrganizationTriggerRevisionRecord,
+  OrganizationTriggerSnapshot,
+  OrganizationTriggerTransaction,
   PendingProjectTriggerMigration,
   SaveOrganizationTriggerInput,
   OrganizationTriggerRoute,
@@ -210,6 +208,7 @@ class MemoryDatabase implements Database {
           waiting: 0,
           paused: 0,
           succeeded: 0,
+          skipped: 0,
           failed: 0,
           timed_out: 0,
           cancelled: 0,
@@ -272,7 +271,6 @@ class MemoryDatabase implements Database {
   private readonly lastV2WaitPolls = new Map<string, Date>();
   private readonly workflowWaits = new Map<string, SuspendedWaitRecord>();
   private readonly workflowGates = new Map<string, WorkflowGateRecord>();
-  private readonly workflowOutputs = new Map<string, PublishedWorkflowOutput>();
   readonly workflows: HubWorkflowStoreContract;
   private readonly attachments = new Map<string, AttachmentRecord>();
   private readonly attachmentIdsBySource = new Map<string, string>();
@@ -336,7 +334,10 @@ class MemoryDatabase implements Database {
       workflowWakeups: this.workflowWakeups,
       workflowWaits: this.workflowWaits,
       workflowGates: this.workflowGates,
-      workflowOutputs: this.workflowOutputs,
+      agentExecutions: this.agentExecutions,
+      organizationTriggers: this.organizationTriggers,
+      projects: this.projects,
+      configurationRevisions: this.configurationRevisions,
       pendingV2Signals: this.pendingV2Signals,
       lastV2WaitPolls: this.lastV2WaitPolls,
       scope,
@@ -386,6 +387,7 @@ class MemoryDatabase implements Database {
       workflowVersion: 1,
       outcome: "accepted",
       status: "running",
+      finishOutcome: null,
       subjectKey: null,
       currentState: null,
       loopCounts: {},
@@ -1393,6 +1395,37 @@ class MemoryDatabase implements Database {
 
   async recoverV2WorkflowWakeups(now: Date) {
     await this.recoverVersionedWorkflowWakeups(2, now);
+    for (const wait of this.workflowWaits.values()) {
+      if (wait.wait.kind !== "workflow") continue;
+      const run = this.triggerRuns.get(wait.runId);
+      if (
+        run === undefined ||
+        run.outcome !== "accepted" ||
+        run.workflowVersion !== 2 ||
+        run.status !== "waiting" ||
+        run.deadlineAt <= now
+      ) {
+        continue;
+      }
+      if (this.workflowWakeups.has(run.id)) continue;
+      const step = this.workflowStepRuns.get(wait.attemptId);
+      if (step?.status !== "waiting") continue;
+      const target =
+        wait.wait.targetRunId === null ? undefined : this.triggerRuns.get(wait.wait.targetRunId);
+      if (
+        wait.wait.targetRunId === null ||
+        target === undefined ||
+        isTerminalTriggerRunStatus(target.status)
+      ) {
+        this.workflowWakeups.set(run.id, {
+          triggerRunId: run.id,
+          availableAt: now,
+          leaseExpiresAt: null,
+          leasedBeforeClaim: false,
+          waitingForDaemonId: null,
+        });
+      }
+    }
   }
 
   private async recoverVersionedWorkflowWakeups(workflowVersion: 1 | 2, now: Date) {
@@ -1700,6 +1733,34 @@ class MemoryDatabase implements Database {
     } finally {
       if (this.githubSyncs.get(installationId) === next) this.githubSyncs.delete(installationId);
     }
+  }
+
+  withOrganizationTriggerLock<T>(
+    organizationId: string,
+    operation: (tx: OrganizationTriggerTransaction) => Promise<T>,
+  ): Promise<T> {
+    return this.withAdvisoryLock(JSON.stringify(["organization-triggers", organizationId]), () =>
+      operation({
+        listWorkflowSnapshots: async () => this.listOrganizationWorkflowSnapshots(organizationId),
+        saveTrigger: (input) => this.saveOrganizationTrigger(input),
+      }),
+    );
+  }
+
+  private listOrganizationWorkflowSnapshots(organizationId: string): OrganizationTriggerSnapshot[] {
+    return [...this.organizationTriggers.values()]
+      .filter((trigger) => trigger.organizationId === organizationId)
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((trigger) => {
+        const revision = this.organizationTriggerRevisions.get(trigger.activeRevisionId);
+        return {
+          id: trigger.id,
+          name: trigger.name,
+          enabled: trigger.enabled,
+          format: trigger.format,
+          workflowIr: revision?.workflowIr ?? null,
+        };
+      });
   }
 
   pendingGitHubInstallationSyncs(owner: GitHubInstallationSyncOwner) {
