@@ -11,7 +11,11 @@ import { createDatabase } from "../db/pg.js";
 import { postgresDatabaseRuntime } from "../db/runtime/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import { createMockWorkflowIntegration } from "../integrations/mock/index.js";
-import { InstalledTriggerSchema, ValidatedTriggerSchema } from "../public-api/contracts.js";
+import {
+  InstalledTriggerSchema,
+  ProblemSchema,
+  ValidatedTriggerSchema,
+} from "../public-api/contracts.js";
 import { authorityWithoutCredentials, fakeDaemonConnection } from "../test-utils/fake-daemon.js";
 import { createWorkflowV2Fixture } from "../test-utils/workflow-v2-fixture.js";
 import { TriggerDocumentError } from "../triggers/configuration/index.js";
@@ -805,6 +809,7 @@ states:
     const key = await apiKeys.create(hub.fx.organizationId, hub.fx.userId, "comp-key", [
       "configuration:validate",
       "configuration:install",
+      "runs:dispatch",
     ]);
     const app = createHubApplication({
       database: hub.fx.database,
@@ -812,6 +817,8 @@ states:
       enableTestWorkflowIntegration: true,
       publicApi: { status: "enabled", authenticator },
     });
+    await app.hub.start();
+    onTestFinished(() => app.hub.stop());
     const postPublic = (path: string, body: unknown) =>
       app.publicApi.handle(
         new Request(`https://hub.test${path}`, {
@@ -841,19 +848,22 @@ states:
       `expected caller warning from /api/v1/triggers/install, got: ${JSON.stringify(installedBody)}`,
     );
 
-    // 9. Manual run trigger.inputs mapping is owned solely by resolveWorkflowStart: valid mapped
-    // choice starts cleanly with the mapped input, while invalid mapped choice refuses start.
+    // 9. Manual run trigger.inputs mapping is owned solely by resolveWorkflowStart:
+    // - CLI omitted flag lets trigger.inputs mapping win over declared default
+    // - explicit CLI override wins over trigger.inputs mapping
+    // - missing mapping value falls back to declared default
+    // - invalid object or mapped inputs return HTTP 400 invalid_input (never retryable 409)
     const mappedChoiceYaml = `version: 2
 name: mapped_choice_wf
 on:
   - event: manual.run
     next: done_step
     inputs:
-      tier: "\${{ event.tier }}"
+      tier: "\${{ event.actor }}"
 inputs:
   tier:
     type: string
-    required: true
+    default: silver
     choices: [gold, silver]
 states:
   done_step:
@@ -868,38 +878,97 @@ states:
       yaml: mappedChoiceYaml,
       userId: hub.fx.userId,
     });
-    const goodManual = await hub.fx.database.persistManualEvent({
-      organizationId: hub.fx.organizationId,
-      projectId: mappedTrigger.runtimeProjectId,
-      deliveryId: "manual-mapped-good-choice",
-      source: "manual.run",
-      payload: { trigger: "mapped_choice_wf", tier: "gold" },
-      receivedAt: hub.world.now,
-    });
-    assert.equal(goodManual.status, "accepted");
-    await hub.handler(goodManual.event);
-    await hub.v2Engine.processAvailable();
-    const [acceptedMapped] = await hub.fx.database.findTriggerRunsByProviderEventReceiptId(
-      goodManual.event.providerEventReceiptId,
-    );
-    assert.equal(acceptedMapped?.outcome, "accepted");
-    assert.equal(acceptedMapped.status, "succeeded");
-    assert.deepEqual(acceptedMapped.inputs, { tier: "gold" });
 
-    const badManual = await hub.fx.database.persistManualEvent({
+    // 9a. CLI omitted flag -> uses trigger.inputs mapping ("gold"), NOT declared default ("silver").
+    const cliMapped = await hub.fx.database.persistManualEvent({
       organizationId: hub.fx.organizationId,
       projectId: mappedTrigger.runtimeProjectId,
-      deliveryId: "manual-mapped-bad-choice",
+      deliveryId: "manual-cli-mapped",
       source: "manual.run",
-      payload: { trigger: "mapped_choice_wf", tier: "bronze" },
+      payload: { trigger: "mapped_choice_wf", actor: "gold", input: "" },
       receivedAt: hub.world.now,
     });
-    assert.equal(badManual.status, "accepted");
-    await hub.handler(badManual.event);
-    const badRuns = await hub.fx.database.findTriggerRunsByProviderEventReceiptId(
-      badManual.event.providerEventReceiptId,
+    assert.equal(cliMapped.status, "accepted");
+    await hub.handler(cliMapped.event);
+    await hub.v2Engine.processAvailable();
+    const [cliMappedRun] = await hub.fx.database.findTriggerRunsByProviderEventReceiptId(
+      cliMapped.event.providerEventReceiptId,
     );
-    assert.equal(badRuns.length, 0);
+    assert.equal(cliMappedRun?.outcome, "accepted");
+    assert.equal(cliMappedRun.status, "succeeded");
+    assert.deepEqual(cliMappedRun.inputs, { tier: "gold" });
+
+    // 9b. Explicit CLI flag ("tier=silver") overrides trigger.inputs mapping ("gold").
+    const cliOverride = await hub.fx.database.persistManualEvent({
+      organizationId: hub.fx.organizationId,
+      projectId: mappedTrigger.runtimeProjectId,
+      deliveryId: "manual-cli-override",
+      source: "manual.run",
+      payload: { trigger: "mapped_choice_wf", actor: "gold", input: "tier=silver" },
+      receivedAt: hub.world.now,
+    });
+    assert.equal(cliOverride.status, "accepted");
+    await hub.handler(cliOverride.event);
+    await hub.v2Engine.processAvailable();
+    const [cliOverrideRun] = await hub.fx.database.findTriggerRunsByProviderEventReceiptId(
+      cliOverride.event.providerEventReceiptId,
+    );
+    assert.equal(cliOverrideRun?.outcome, "accepted");
+    assert.equal(cliOverrideRun.status, "skipped");
+    assert.deepEqual(cliOverrideRun.inputs, { tier: "silver" });
+
+    // 9c. Missing mapping value (event.actor omitted -> null) falls back to declared default ("silver").
+    const cliFallback = await hub.fx.database.persistManualEvent({
+      organizationId: hub.fx.organizationId,
+      projectId: mappedTrigger.runtimeProjectId,
+      deliveryId: "manual-cli-default-fallback",
+      source: "manual.run",
+      payload: { trigger: "mapped_choice_wf", input: "" },
+      receivedAt: hub.world.now,
+    });
+    assert.equal(cliFallback.status, "accepted");
+    await hub.handler(cliFallback.event);
+    await hub.v2Engine.processAvailable();
+    const [cliFallbackRun] = await hub.fx.database.findTriggerRunsByProviderEventReceiptId(
+      cliFallback.event.providerEventReceiptId,
+    );
+    assert.equal(cliFallbackRun?.outcome, "accepted");
+    assert.equal(cliFallbackRun.status, "skipped");
+    assert.deepEqual(cliFallbackRun.inputs, { tier: "silver" });
+
+    // 9d. HTTP POST /api/v1/manual-runs returns 400 invalid_input for both invalid object input
+    // and invalid mapped input (never a retryable 409 dispatch_conflict), and replays stay 400.
+    const badObjectRes = await postPublic("/api/v1/manual-runs", {
+      projectSlug: "ignored",
+      trigger: "mapped_choice_wf",
+      actor: "gold",
+      deliveryKey: "http-bad-object-input",
+      input: { tier: "bronze" },
+    });
+    assert.equal(badObjectRes.status, 400, await badObjectRes.clone().text());
+    const badObjectProblem = ProblemSchema.parse(await badObjectRes.json());
+    assert.equal(badObjectProblem.code, "invalid_input");
+
+    const badMappedRes = await postPublic("/api/v1/manual-runs", {
+      projectSlug: "ignored",
+      trigger: "mapped_choice_wf",
+      actor: "bronze",
+      deliveryKey: "http-bad-mapped-input",
+      input: {},
+    });
+    assert.equal(badMappedRes.status, 400, await badMappedRes.clone().text());
+    const badMappedProblem = ProblemSchema.parse(await badMappedRes.json());
+    assert.equal(badMappedProblem.code, "invalid_input");
+
+    const badMappedReplay = await postPublic("/api/v1/manual-runs", {
+      projectSlug: "ignored",
+      trigger: "mapped_choice_wf",
+      actor: "bronze",
+      deliveryKey: "http-bad-mapped-input",
+      input: {},
+    });
+    assert.equal(badMappedReplay.status, 400, await badMappedReplay.clone().text());
+    assert.equal(ProblemSchema.parse(await badMappedReplay.json()).code, "invalid_input");
 
     // Trigger a skipped run and verify Activity repository lists & counts it as `skipped` (not failed).
     await hub.triggerStore.save({

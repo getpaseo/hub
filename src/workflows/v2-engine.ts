@@ -45,6 +45,7 @@ import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import {
   parseInvocation,
   type InvocationInputDefinitions,
+  type InvocationInputs,
   type InvocationParseResult,
 } from "../triggers/invocation.js";
 import { classifyGitHubEvent } from "../triggers/github/classification.js";
@@ -386,6 +387,23 @@ export class WorkflowV2Engine {
       invocation.prompt === undefined ? normalized : { ...normalized, prompt: invocation.prompt },
       invocation.inputs,
       event.providerEventReceiptId,
+      {
+        onStartError: async (error) => {
+          await database.createRejectedTriggerRun({
+            organizationId: event.organizationId,
+            projectId: event.projectId,
+            configurationRevisionId: event.configurationRevisionId,
+            providerEventReceiptId: event.providerEventReceiptId,
+            configuredTriggerName: workflowIr.id,
+            prompt: invocation.prompt ?? "",
+            inputs: toPrimitiveInputs(invocation.inputs),
+            triggerContext,
+            outputContext: { provider: "manual" },
+            rejection: { code: "invalid_start", message: error.message },
+            createdAt: this.now(),
+          });
+        },
+      },
     );
     return {
       providerEventReceiptId: event.providerEventReceiptId,
@@ -402,22 +420,27 @@ export class WorkflowV2Engine {
     event: NormalizedIntegrationEvent,
     inputs: Readonly<Record<string, WorkflowJsonValue>>,
     providerEventReceiptId: string,
+    options: { readonly onStartError?: (error: WorkflowStartError) => Promise<void> } = {},
   ): Promise<{ readonly ignored: boolean }> {
     let start: ReturnType<typeof resolveWorkflowStart>;
     try {
       start = resolveWorkflowStart(workflowIr, { trigger, event, inputs });
     } catch (error) {
       if (!(error instanceof WorkflowStartError)) throw error;
-      this.logger.warn(
-        {
-          component: "workflows",
-          workflowId: workflowIr.id,
-          providerEventReceiptId,
-          reason: error.message,
-        },
-        "workflow_v2 start refused",
-      );
-      await database.markProviderEventDropped(providerEventReceiptId, "trigger_filters_rejected");
+      if (options.onStartError !== undefined) {
+        await options.onStartError(error);
+      } else {
+        this.logger.warn(
+          {
+            component: "workflows",
+            workflowId: workflowIr.id,
+            providerEventReceiptId,
+            reason: error.message,
+          },
+          "workflow_v2 start refused",
+        );
+        await database.markProviderEventDropped(providerEventReceiptId, "trigger_filters_rejected");
+      }
       return { ignored: false };
     }
 
@@ -1422,11 +1445,31 @@ function resolveManualInvocation(
   const parseDefs: Record<string, InvocationInputDefinitions[string]> = {};
   for (const [name, spec] of Object.entries(workflow.inputs ?? {})) {
     const mappedByTrigger = triggerInputs !== undefined && Object.hasOwn(triggerInputs, name);
-    parseDefs[name] = mappedByTrigger ? { ...spec, required: false } : spec;
+    if (mappedByTrigger) {
+      const { default: _default, ...withoutDefault } = spec;
+      parseDefs[name] = { ...withoutDefault, required: false };
+    } else {
+      parseDefs[name] = spec;
+    }
   }
   const parsed = parseInvocation(typeof input === "string" ? input : "", parseDefs);
   if (parsed.status === "rejected") return parsed;
   return { status: "accepted", inputs: parsed.inputs, prompt: parsed.prompt };
+}
+
+function toPrimitiveInputs(inputs: Readonly<Record<string, WorkflowJsonValue>>): InvocationInputs {
+  const out: Record<string, string | number | boolean | null> = {};
+  for (const [name, value] of Object.entries(inputs)) {
+    if (
+      typeof value === "string" ||
+      typeof value === "number" ||
+      typeof value === "boolean" ||
+      value === null
+    ) {
+      out[name] = value;
+    }
+  }
+  return out;
 }
 
 function readExecutionOutput(result: unknown): Record<string, JsonValue> | undefined {
