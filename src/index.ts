@@ -21,6 +21,7 @@ import { createHubServer } from "./http/hub-server.js";
 import { loadBuiltStartServer } from "./server/build.js";
 import { createAuthServer } from "./auth/server.js";
 import { startApplication, stopApplication, type ApplicationRuntime } from "./server/runtime.js";
+import { kaneoRegistrations } from "./providers/kaneo/index.js";
 import { createApplicationRuntime } from "./application-runtime.js";
 import {
   composeBilling,
@@ -167,7 +168,10 @@ async function createProductionRuntime(): Promise<ApplicationRuntime> {
       auth,
       entitlements: entitlements.service,
       billing,
-      registrations: providerRuntime.registrations(),
+      registrations: [
+        ...providerRuntime.registrations(),
+        ...kaneoRegistrations(process.env, database.webhooks, entitlements.service),
+      ],
       providerApplications,
       publicBaseUrl: identity.appUrl,
       completionTokenSecret: identity.authSecret,
