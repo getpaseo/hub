@@ -1,4 +1,5 @@
-import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import { IncomingMessage, request as httpRequest, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import assert from "node:assert/strict";
 import { Writable } from "node:stream";
 import { isCsrfRequestAllowed } from "@tanstack/react-start";
@@ -13,7 +14,11 @@ import { FailureLogStream } from "../test-utils/failure-logs.js";
 import { createSlackWebhookSource } from "../triggers/slack/webhook.js";
 import { INTERNAL_CLIENT_ADDRESS_HEADER } from "./client-address.js";
 import { readBoundedRequestBody } from "./request-body.js";
-import { createFetchServer, type FetchRequestOptions } from "./node-server.js";
+import {
+  createFetchRequestListener,
+  createFetchServer,
+  type FetchRequestOptions,
+} from "./node-server.js";
 import { registerResponseFinishCleanup } from "./response-lifecycle.js";
 import { TRUSTED_REQUEST_ORIGIN_HEADER } from "./request-origin.js";
 
@@ -556,6 +561,61 @@ describe("HTTP failure ownership", () => {
     assert.equal(records[0]?.["status"], 503);
   });
 
+  it.each(["TRACE", "trace"])(
+    "answers 501 over HTTP for Fetch-unsupported method %s without reporting a failure",
+    async (method) => {
+      const stream = new CaptureStream();
+      let handled = 0;
+      const server = createFetchServer(
+        () => {
+          handled += 1;
+          return new Response("ok");
+        },
+        { logger: createLogger(stream) },
+      );
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      assert.ok(address !== null && typeof address !== "string");
+      try {
+        const response = await sendHttpMethod(address.port, method, "/health");
+        assert.deepEqual(response, {
+          status: 501,
+          contentType: "text/plain; charset=utf-8",
+          body: "Not Implemented",
+        });
+      } finally {
+        await closeServer(server);
+      }
+      assert.equal(handled, 0);
+      assert.deepEqual(stream.records(), []);
+    },
+  );
+
+  // Node's HTTP/1.1 parser routes CONNECT to the 'connect' event and rejects TRACK with 400
+  // before reaching the request listener, so exercise both directly through the listener.
+  it.each(["CONNECT", "TRACK"])(
+    "answers 501 in the request listener for %s without reporting a failure",
+    async (method) => {
+      const stream = new CaptureStream();
+      let handled = 0;
+      const listener = createFetchRequestListener(
+        () => {
+          handled += 1;
+          return new Response("ok");
+        },
+        { logger: createLogger(stream) },
+      );
+      const response = await invokeListener(listener, method, "/health");
+      assert.deepEqual(response, {
+        status: 501,
+        contentType: "text/plain; charset=utf-8",
+        body: "Not Implemented",
+      });
+      assert.equal(handled, 0);
+      assert.deepEqual(stream.records(), []);
+    },
+  );
+
   it("does not duplicate a public API owner record with the HTTP fallback", async () => {
     const stream = new CaptureStream();
     const failure = new Error("storage exploded with formatless-secret-f09e");
@@ -664,6 +724,66 @@ function closeServer(server: ReturnType<typeof createFetchServer>): Promise<void
       else reject(error);
     });
   });
+}
+
+function sendHttpMethod(port: number, method: string, path: string): Promise<ObservedResponse> {
+  return new Promise<ObservedResponse>((resolve, reject) => {
+    const outgoing = httpRequest({ host: "127.0.0.1", port, path, method }, (incoming) => {
+      const chunks: Buffer[] = [];
+      incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
+      incoming.once("end", () =>
+        resolve({
+          status: incoming.statusCode ?? 0,
+          contentType: incoming.headers["content-type"],
+          body: Buffer.concat(chunks).toString("utf8"),
+        }),
+      );
+    });
+    outgoing.once("error", reject);
+    outgoing.end();
+  });
+}
+
+async function invokeListener(
+  listener: ReturnType<typeof createFetchRequestListener>,
+  method: string,
+  path: string,
+): Promise<ObservedResponse> {
+  const socket = new Socket();
+  const incoming = new IncomingMessage(socket);
+  incoming.method = method;
+  incoming.url = path;
+  incoming.headers = { host: "hub.example.test" };
+  const outgoing = new ServerResponse(incoming);
+  const chunks: Buffer[] = [];
+  let finished!: () => void;
+  const done = new Promise<void>((resolve) => {
+    finished = resolve;
+  });
+  const originalWrite = outgoing.write.bind(outgoing);
+  const originalEnd = outgoing.end.bind(outgoing);
+  outgoing.write = (chunk: string | Uint8Array) => {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    return true;
+  };
+  outgoing.end = (chunk?: unknown) => {
+    if (typeof chunk === "string" || Buffer.isBuffer(chunk)) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    outgoing.write = originalWrite;
+    outgoing.end = originalEnd;
+    socket.destroy();
+    finished();
+    return outgoing;
+  };
+  listener(incoming, outgoing);
+  await done;
+  const contentType = outgoing.getHeader("content-type");
+  return {
+    status: outgoing.statusCode,
+    contentType: typeof contentType === "string" ? contentType : undefined,
+    body: Buffer.concat(chunks).toString("utf8"),
+  };
 }
 
 function observedOrigin(

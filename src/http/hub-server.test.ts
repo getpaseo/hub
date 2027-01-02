@@ -327,12 +327,21 @@ describe("origin secret", () => {
     assert.deepEqual(reached, ["/api/projects", "/"]);
   });
 
-  it("keeps the health check reachable without the secret", async () => {
-    const { origin, reached } = await start(secret);
+  it("keeps the health check reachable without the secret for GET and HEAD only", async () => {
+    const { origin, reached, lines } = await start(secret);
     assert.equal((await status(origin, "/health")).status, 200);
+    assert.equal((await fetch(`${origin}/health`, { method: "HEAD" })).status, 200);
     assert.equal((await status(origin, "/health/")).status, 403);
     assert.equal((await status(origin, "/healthz")).status, 403);
-    assert.deepEqual(reached, ["/health"]);
+    const traceStatus = await rawMethodStatus(origin, "TRACE", "/health");
+    const postStatus = await rawMethodStatus(origin, "POST", "/health");
+    assert.equal(traceStatus, 403);
+    assert.equal(postStatus, 403);
+    assert.deepEqual(reached, ["/health", "/health"]);
+    assert.equal(
+      lines.some((line) => line.includes('"operation":"http.request"')),
+      false,
+    );
   });
 
   it("applies the same rule to daemon WebSocket upgrades", async () => {
@@ -342,13 +351,18 @@ describe("origin secret", () => {
     assert.equal(await upgradeStatus(origin, { [header]: secret }), 101);
   });
 
-  it("logs each refusal without the query string or any presented value", async () => {
+  it("logs each refusal with secret-safe provenance and without secrets or query strings", async () => {
     const { origin, lines } = await start(secret);
-    await status(origin, "/api/projects?key=query-value", { [header]: "presented-value" });
+    await status(origin, "/api/projects?key=query-value", {
+      [header]: "presented-value",
+      "cf-ray": "ray-secret-value",
+      "fly-client-ip": "203.0.113.42",
+    });
     await upgradeStatus(origin, { authorization: "Bearer other-value" });
     await status(origin, "/api/admitted", { [header]: secret });
     await status(origin, "/health");
 
+    const host = new URL(origin).host;
     const entry = z.object({
       level: z.number(),
       operation: z.string(),
@@ -357,16 +371,49 @@ describe("origin secret", () => {
       method: z.string(),
       path: z.string(),
       upgrade: z.boolean(),
+      secretState: z.enum(["missing", "mismatch"]),
+      host: z.string(),
+      hasCfRay: z.boolean(),
+      flyClientIp: z.string().optional(),
     });
     const logged = lines.map((line) => entry.parse(JSON.parse(line)));
     const refusal = { level: 40, operation: "http.origin_gate", component: "http", status: 403 };
     assert.deepEqual(logged, [
-      { ...refusal, method: "GET", path: "/api/projects", upgrade: false },
-      { ...refusal, method: "GET", path: "/api/daemons/socket", upgrade: true },
+      {
+        ...refusal,
+        method: "GET",
+        path: "/api/projects",
+        upgrade: false,
+        secretState: "mismatch",
+        host,
+        hasCfRay: true,
+        flyClientIp: "203.0.113.42",
+      },
+      {
+        ...refusal,
+        method: "GET",
+        path: "/api/daemons/socket",
+        upgrade: true,
+        secretState: "missing",
+        host,
+        hasCfRay: false,
+      },
     ]);
     assert.doesNotMatch(lines.join(""), /-value|\?/u);
+    assert.doesNotMatch(lines.join(""), new RegExp(secret, "u"));
   });
 });
+
+function rawMethodStatus(origin: string, method: string, path: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(`${origin}${path}`, { method }, (response) => {
+      response.resume();
+      response.once("end", () => resolve(response.statusCode ?? 0));
+    });
+    request.once("error", reject);
+    request.end();
+  });
+}
 
 function deferred(): { promise: Promise<void>; resolve(): void } {
   let resolve!: () => void;
