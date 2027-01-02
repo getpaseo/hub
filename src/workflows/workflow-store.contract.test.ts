@@ -1166,6 +1166,45 @@ function registerWorkflowStoreContractSuite(
         await fx.close();
       }
     });
+
+    it("preserves nested object and array JSON inputs on callWorkflow runs", async () => {
+      const fx = await createFixture();
+      try {
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const {
+          store,
+          runId: callerRunId,
+          attempt: callerAttempt,
+        } = await startAttempt(fx, "caller-nested-inputs", t0);
+        const nestedInputs = {
+          title: "review",
+          count: 3,
+          draft: false,
+          empty: null,
+          tags: ["v2", "composition"],
+          meta: { pr: 308, labels: [{ name: "ready" }] },
+        };
+
+        const called = await store.callWorkflow({
+          runId: callerRunId,
+          attemptId: callerAttempt.id,
+          target: {
+            workflowId: "wf-nested-callee",
+            initialState: "step_a",
+            inputs: nestedInputs,
+            onConflict: DEFAULT_CONFLICT,
+            now: t0,
+          },
+        });
+        assert.equal(called?.action, "started");
+        assert.deepEqual(called.run.inputs, nestedInputs);
+
+        const reloaded = await store.loadRun(called.run.id);
+        assert.deepEqual(reloaded?.inputs, nestedInputs);
+      } finally {
+        await fx.close();
+      }
+    });
   });
 }
 

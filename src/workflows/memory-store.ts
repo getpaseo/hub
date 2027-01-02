@@ -49,7 +49,6 @@ import { nudgeMemoryWorkflowRun } from "../db/workflow-wakeups.js";
 import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { recordRuntime, runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
-import { inputContext } from "./step-context.js";
 import {
   decideLiveAdmission,
   paceWindowStart,
@@ -1634,8 +1633,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
       workflowId: state.workflowId ?? run.configuredTriggerName,
       status,
       ...(run.subjectKey === null ? {} : { key: run.subjectKey }),
-      inputs:
-        state.event === undefined ? inputContext(run.inputs) : toWorkflowJsonObject(run.inputs),
+      inputs: toWorkflowJsonObject(run.inputs),
       ...(event === undefined ? {} : { event }),
       currentState: run.currentState ?? "",
       loopCounts: structuredClone(run.loopCounts ?? {}),

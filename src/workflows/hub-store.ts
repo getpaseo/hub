@@ -49,7 +49,6 @@ import { isTerminalTriggerRunStatus } from "../db/types.js";
 import { nudgeWorkflowRun } from "../db/workflow-wakeups.js";
 import type { Conversation } from "../triggers/continuation.js";
 import { recordRuntime, runDeadlineAt, type RecordedRuntime } from "./run-deadline.js";
-import { inputContext } from "./step-context.js";
 import {
   decideLiveAdmission,
   paceWindowStart,
@@ -2214,7 +2213,7 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
       workflowId: data.workflowId ?? row.configured_trigger_name,
       status,
       ...(row.subject_key === null ? {} : { key: row.subject_key }),
-      inputs: data.event === undefined ? inputContext(row.inputs) : (row.inputs ?? {}),
+      inputs: row.inputs ?? {},
       ...(event === undefined ? {} : { event }),
       currentState: row.current_state ?? "",
       loopCounts: row.loop_counts ?? {},
