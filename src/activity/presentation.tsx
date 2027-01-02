@@ -4,11 +4,18 @@ import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import type { ActivityProvider, ActivityRange, RunStatus } from "./query-contract.js";
 import { PAYLOAD_PREVIEW_CHARACTERS } from "./store.js";
 
-/** How a run's state reads wherever a run is shown: green done, red ended badly, amber waiting, grey active/cancelled. */
+/** How a run's state reads wherever a run is shown: green done, red ended badly, amber waiting, grey active/skipped/cancelled. */
 export function runStatusTone(status: RunStatus): StatusTone {
   if (status === "succeeded") return "success";
   if (status === "waiting" || status === "paused") return "warning";
-  if (status === "running" || status === "queued" || status === "cancelled") return "neutral";
+  if (
+    status === "running" ||
+    status === "queued" ||
+    status === "skipped" ||
+    status === "cancelled"
+  ) {
+    return "neutral";
+  }
   return "danger";
 }
 

@@ -139,9 +139,9 @@ describe("v2 workflow step resume and retry edges", () => {
       outcomes_by_attempt: [ok, conflict]
     on:
       ok:
-        terminal: done
+        finish: success
       "*":
-        terminal: failed`,
+        finish: failed`,
       }),
     });
     await hub.run();
@@ -167,7 +167,7 @@ describe("v2 workflow step resume and retry edges", () => {
           "  backoff: 0s",
           "on:",
           "  ok:",
-          "    terminal: done",
+          "    finish: success",
         ]),
       }),
       onLaunch: async (launch, launchNumber) => {
@@ -205,7 +205,7 @@ describe("v2 workflow step resume and retry edges", () => {
           "  backoff: 0s",
           "on:",
           "  ok:",
-          "    terminal: done",
+          "    finish: success",
         ]),
       }),
       onLaunch: (launch) => launch.fail(denial),
@@ -249,7 +249,7 @@ describe("v2 workflow step resume and retry edges", () => {
           agentState("follow_up", "second", [
             "on:",
             "  ok:",
-            "    terminal: done",
+            "    finish: success",
             "on_error:",
             "  next: escalate",
           ]),
@@ -261,7 +261,7 @@ describe("v2 workflow step resume and retry edges", () => {
         label: OK
     on:
       ok:
-        terminal: done`,
+        finish: success`,
         ].join("\n"),
       }),
       // The first step reports success only after the run's deadline.

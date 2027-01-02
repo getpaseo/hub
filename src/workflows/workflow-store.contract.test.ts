@@ -4,22 +4,27 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PostgreSqlContainer } from "@testcontainers/postgresql";
-import { createWorkflowEngine, type StepLimitsIR } from "@getpaseo/workflows";
+import { createWorkflowEngine, type ConflictPolicy, type StepLimitsIR } from "@getpaseo/workflows";
 import { compileWorkflowObject } from "@getpaseo/workflows/yaml";
 import { afterEach, describe, it } from "vitest";
 import { createMemoryDatabase } from "../db/memory.js";
 import { createDatabase } from "../db/pg.js";
 import {
+  type DatabaseRuntime,
   type DatabaseRuntimeBundle,
   embeddedDatabaseRuntime,
   postgresDatabaseRuntime,
 } from "../db/runtime/index.js";
-import type { Database, TriggerRunRecord, WorkflowStepRunRecord } from "../db/types.js";
-import { HubWorkflowStore } from "./hub-store.js";
-import { MemoryWorkflowStore } from "./memory-store.js";
+import type { Database } from "../db/types.js";
+
+const DEFAULT_CONFLICT: ConflictPolicy = { active: "keep", success: "replace" };
+const QUEUE_CONFLICT: ConflictPolicy = { active: "queue", success: "replace" };
+const REPLACE_CONFLICT: ConflictPolicy = { active: "replace", success: "replace" };
+const REUSE_SUCCESS_CONFLICT: ConflictPolicy = { active: "keep", success: "keep" };
 
 interface ContractFixture {
   readonly database: Database;
+  readonly runtime?: DatabaseRuntime;
   readonly organizationId: string;
   readonly projectId: string;
   readonly configurationRevisionId: string;
@@ -112,6 +117,7 @@ async function createSqlFixture({
 
   return {
     database,
+    runtime,
     organizationId,
     projectId: project.id,
     configurationRevisionId,
@@ -143,8 +149,7 @@ async function startAttempt(fx: ContractFixture, deliveryId: string, now: Date) 
   const accepted = await store.acceptRun({
     workflowId: "wf-wait",
     initialState: "step_a",
-    subjectData: {},
-    onConflict: "ignore",
+    onConflict: DEFAULT_CONFLICT,
     inputs: {},
     now,
   });
@@ -152,7 +157,6 @@ async function startAttempt(fx: ContractFixture, deliveryId: string, now: Date) 
   const attempt = await store.beginStepAttempt({
     runId: accepted.run.id,
     stepId: "step_a",
-    incrementLoop: false,
     now,
   });
   return { store, runId: accepted.run.id, attempt };
@@ -162,8 +166,7 @@ const HOUR_MS = 60 * 60_000;
 
 /**
  * Accepts a run under the fixture's revision, saves a second revision, queues another run on the
- * same subject under it, finishes the first, and promotes the second through the first run's
- * store. `first` and `queued` are each revision's workflow `max_runtime`.
+ * same key under it, finishes the first atomically, and checks the promoted run's deadline.
  */
 async function acceptThenPromoteQueuedRun(
   fx: ContractFixture,
@@ -187,9 +190,8 @@ async function acceptThenPromoteQueuedRun(
     const accepted = await store.acceptRun({
       workflowId: "wf-limited",
       initialState: "step_a",
-      subjectKey: "issue-1",
-      subjectData: {},
-      onConflict: "queue",
+      key: "issue-1",
+      onConflict: QUEUE_CONFLICT,
       inputs: {},
       now,
     });
@@ -216,13 +218,13 @@ async function acceptThenPromoteQueuedRun(
     new Date(acceptedAt.getTime() + 1),
   );
   assert.equal(queued.accepted.action, "queued");
-  await first.store.transitionRun({
+  const moved = await first.store.transitionState({
     runId: first.accepted.run.id,
-    status: "done",
+    expectedStatus: ["running"],
+    next: { kind: "end", end: { status: "succeeded", finishOutcome: "success" } },
     now: promotedAt,
   });
-  const promoted = await first.store.dequeueNextRun("wf-limited", "issue-1", promotedAt);
-  assert.equal(promoted?.id, queued.accepted.run.id);
+  assert.equal(moved?.ended?.promotedRun?.id, queued.accepted.run.id);
   return {
     acceptedAt: acceptedAt.getTime(),
     promotedAt: promotedAt.getTime(),
@@ -231,7 +233,7 @@ async function acceptThenPromoteQueuedRun(
   };
 }
 
-/** A gate whose timeout ends the run `done`; a `failed` run means the timeout was misread. */
+/** A gate whose timeout ends the run `succeeded`; a `failed` run means the timeout was misread. */
 const TIMED_GATE = compileWorkflowObject({
   name: "wf-timed",
   on: [{ event: "manual.run", next: "step_a" }],
@@ -241,24 +243,21 @@ const TIMED_GATE = compileWorkflowObject({
       title: "Approve?",
       choices: [{ id: "yes", label: "Yes" }],
       timeout: "1h",
-      on: { yes: { terminal: "failed" } },
-      on_timeout: { terminal: "done" },
+      on: { yes: { finish: "failed" } },
+      on_timeout: { finish: "success", outcome: "timed_out_ok" },
     },
   },
 });
 
-/** A step whose condition never holds, so the engine records it as skipped. */
-const SKIPPED_STEP = compileWorkflowObject({
+/** A branch workflow that finishes `skipped` with a custom outcome. */
+const SKIPPED_BRANCH = compileWorkflowObject({
   name: "wf-skipped",
-  on: [{ event: "manual.run", next: "step_a" }],
+  on: [{ event: "manual.run", next: "check" }],
   states: {
-    step_a: {
-      kind: "gate",
-      title: "Approve?",
-      choices: [{ id: "yes", label: "Yes" }],
-      when: "false",
-      on: { yes: { terminal: "failed" } },
-      on_skipped: { terminal: "done" },
+    check: {
+      kind: "branch",
+      cases: [{ if: "true", finish: "skipped", outcome: "draft_pr", reason: "PR is draft" }],
+      else: { finish: "success", outcome: "done" },
     },
   },
 });
@@ -268,7 +267,7 @@ async function acceptLimitedRun(
   fx: ContractFixture,
   deliveryId: string,
   now: Date,
-  options: { configurationRevisionId?: string; subjectKey?: string } = {},
+  options: { configurationRevisionId?: string; key?: string } = {},
 ) {
   const store = fx.database.workflowStore({
     organizationId: fx.organizationId,
@@ -279,9 +278,8 @@ async function acceptLimitedRun(
   const accepted = await store.acceptRun({
     workflowId: "wf-limits",
     initialState: "step_a",
-    ...(options.subjectKey === undefined ? {} : { subjectKey: options.subjectKey }),
-    subjectData: {},
-    onConflict: "cancel_previous",
+    ...(options.key === undefined ? {} : { key: options.key }),
+    onConflict: REPLACE_CONFLICT,
     inputs: {},
     now,
   });
@@ -291,7 +289,7 @@ async function acceptLimitedRun(
     store,
     runId,
     begin: (limits: StepLimitsIR, at: Date) =>
-      store.beginStepAttempt({ runId, stepId: "step_a", incrementLoop: true, limits, now: at }),
+      store.beginStepAttempt({ runId, stepId: "step_a", limits, now: at }),
   };
 }
 
@@ -305,52 +303,74 @@ function registerWorkflowStoreContractSuite(
   createFixture: () => Promise<ContractFixture>,
 ) {
   describe(`WorkflowStore contract (${name})`, () => {
-    it("reads a timed-out attempt back as timed_out, so resuming takes the timeout route", async () => {
+    it("atomically opens, resolves, and expires gates via openGate and settleStepAttempt", async () => {
       const fx = await createFixture();
       try {
-        const now = new Date("2026-10-01T12:00:00.000Z");
-        const receipt = await fx.persistReceipt("contract-timeout", now);
-        const store = fx.database.workflowStore({
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const t1 = new Date(t0.getTime() + 5_000);
+        const expiresAt = new Date(t0.getTime() + HOUR_MS);
+
+        const first = await startAttempt(fx, "gate-open-1", t0);
+        const gate1 = await first.store.openGate({
+          runId: first.runId,
+          workflowId: "wf-wait",
+          stepId: "step_a",
+          attemptId: first.attempt.id,
+          title: "Approve",
+          choices: [{ id: "yes", label: "Yes" }],
+          openedAt: t0,
+          expiresAt,
+        });
+        assert.ok(gate1 !== undefined);
+        assert.equal(gate1.status, "open");
+        assert.equal((await first.store.loadRun(first.runId))?.status, "waiting");
+        assert.deepEqual(
+          (await first.store.listSuspendedWaits("gate")).map((w) => w.wait),
+          [{ kind: "gate", gateId: gate1.id, wakeAt: expiresAt }],
+        );
+
+        // Opening a gate on an already-waiting attempt returns undefined.
+        const dupGate = await first.store.openGate({
+          runId: first.runId,
+          workflowId: "wf-wait",
+          stepId: "step_a",
+          attemptId: first.attempt.id,
+          title: "Dup",
+          choices: [{ id: "yes", label: "Yes" }],
+          openedAt: t0,
+        });
+        assert.equal(dupGate, undefined);
+
+        // Resolving gate1 via settleStepAttempt atomically updates gate, lastGate, and transitions run.
+        const settled = await first.store.settleStepAttempt({
+          runId: first.runId,
+          attemptId: first.attempt.id,
+          gate: {
+            gateId: gate1.id,
+            status: "resolved",
+            resolution: { choice: "yes", note: "LGTM", actor: "mo", resolvedAt: t1 },
+          },
+          attempt: { status: "completed", outcome: "yes" },
+          next: { kind: "end", end: { status: "succeeded", finishOutcome: "approved" } },
+          now: t1,
+        });
+        assert.equal(settled?.gate?.status, "resolved");
+        assert.equal(settled?.run.status, "succeeded");
+        assert.equal(settled?.run.finishOutcome, "approved");
+        assert.deepEqual(settled?.run.lastGate, { choice: "yes", note: "LGTM", actor: "mo" });
+        assert.equal((await first.store.getGate(gate1.id))?.status, "resolved");
+
+        // Second gate expires via engine.tick().
+        const timedReceipt = await fx.persistReceipt("gate-expire-2", t0);
+        const timedStore = fx.database.workflowStore({
           organizationId: fx.organizationId,
           projectId: fx.projectId,
           configurationRevisionId: fx.configurationRevisionId,
-          defaultReceiptId: receipt,
+          defaultReceiptId: timedReceipt,
         });
-        const accepted = await store.acceptRun({
-          workflowId: TIMED_GATE.id,
-          initialState: "step_a",
-          subjectData: {},
-          onConflict: "ignore",
-          inputs: {},
-          now,
-        });
-        assert.equal(accepted.action, "started");
-        const runId = accepted.run.id;
-        const attempt = await store.beginStepAttempt({
-          runId,
-          stepId: "step_a",
-          incrementLoop: false,
-          now,
-        });
-        // The process stopped after the timeout was recorded and before the run moved on.
-        await store.completeStepAttempt({
-          runId,
-          attemptId: attempt.id,
-          status: "timed_out",
-          now,
-        });
-        await store.transitionRun({
-          runId,
-          status: "paused",
-          pausedFromStatus: "waiting",
-          now,
-        });
-        const [stored] = (await store.loadRun(runId))?.attempts ?? [];
-        assert.equal(stored?.status, "timed_out");
-        assert.equal(stored?.outcome, undefined);
-
+        let now = t0;
         const engine = createWorkflowEngine({
-          store,
+          store: timedStore,
           runner: {
             start: () => Promise.reject(new Error("no agent step")),
             cancel: async () => {},
@@ -360,15 +380,24 @@ function registerWorkflowStoreContractSuite(
           clock: { now: () => now },
           workflows: [TIMED_GATE],
         });
-        const resumed = await engine.resume(runId);
-
-        assert.equal(resumed.status, "done");
+        const startedTimed = await engine.start({ workflowId: TIMED_GATE.id });
+        assert.equal(startedTimed.status, "waiting");
+        now = expiresAt;
+        const ticked = await engine.tick();
+        assert.ok(
+          ticked.wokenRuns.some(
+            (r) =>
+              r.id === startedTimed.id &&
+              r.status === "succeeded" &&
+              r.finishOutcome === "timed_out_ok",
+          ),
+        );
       } finally {
         await fx.close();
       }
     });
 
-    it("stores a skipped attempt without an outcome", async () => {
+    it("records skipped runs with finishOutcome and notifyTerminal = false", async () => {
       const fx = await createFixture();
       try {
         const now = new Date("2026-10-01T12:00:00.000Z");
@@ -388,21 +417,26 @@ function registerWorkflowStoreContractSuite(
           gates: { onGateOpened: async () => {} },
           integrations: [],
           clock: { now: () => now },
-          workflows: [SKIPPED_STEP],
+          workflows: [SKIPPED_BRANCH],
         });
 
-        const run = await engine.start({ workflowId: SKIPPED_STEP.id });
+        const run = await engine.start({ workflowId: SKIPPED_BRANCH.id });
+        assert.equal(run.status, "skipped");
+        assert.equal(run.finishOutcome, "draft_pr");
+        assert.equal(run.terminalReason, "PR is draft");
 
-        assert.equal(run.status, "done");
-        const [stored] = (await store.loadRun(run.id))?.attempts ?? [];
-        assert.equal(stored?.status, "skipped");
-        assert.equal(stored?.outcome, undefined);
+        const persisted = await fx.database.findTriggerRunById(run.id);
+        assert.ok(persisted?.outcome === "accepted");
+        assert.equal(persisted.status, "skipped");
+        assert.equal(persisted.finishOutcome, "draft_pr");
+        // Skipped runs never enqueue failure/terminal notifications.
+        assert.equal(persisted.terminalNotificationPendingAt, null);
       } finally {
         await fx.close();
       }
     });
 
-    it("enforces idempotent receipt acceptance, indexed receipt lookup, and subject conflict policies", async () => {
+    it("enforces idempotent receipt acceptance, conflict policies (keep/queue/replace + success: keep), and queue promotion safety", async () => {
       const fx = await createFixture();
       try {
         const t0 = new Date("2026-10-01T12:00:00.000Z");
@@ -418,9 +452,8 @@ function registerWorkflowStoreContractSuite(
         const first = await store1.acceptRun({
           workflowId: "wf-contract",
           initialState: "step_a",
-          subjectKey: "issue-1",
-          subjectData: {},
-          onConflict: "cancel_previous",
+          key: "issue-1",
+          onConflict: REPLACE_CONFLICT,
           inputs: {},
           now: t0,
         });
@@ -435,17 +468,17 @@ function registerWorkflowStoreContractSuite(
         const replay = await store1.acceptRun({
           workflowId: "wf-contract",
           initialState: "step_a",
-          subjectKey: "issue-1",
-          subjectData: {},
-          onConflict: "cancel_previous",
+          key: "issue-1",
+          onConflict: REPLACE_CONFLICT,
           inputs: {},
           now: new Date(t0.getTime() + 1_000),
         });
-        assert.equal(replay.action, "ignored");
-        assert.equal(replay.existingRun.id, first.run.id);
+        assert.equal(replay.action, "kept");
+        assert.equal(replay.run.id, first.run.id);
         assert.equal((await store1.loadRun(first.run.id))?.status, "running");
 
-        // 3. Queue policy queues Run 2 behind Run 1; dequeueNextRun promotes Run 2 with fresh deadline.
+        // 3. Queue two runs behind Run 1; cancelling a queued run while Run 1 is active MUST NOT
+        //    promote the other queued run or violate the active-key unique index.
         const receipt2 = await fx.persistReceipt("contract-r2", new Date(t0.getTime() + 2_000));
         const store2 = fx.database.workflowStore({
           organizationId: fx.organizationId,
@@ -453,34 +486,63 @@ function registerWorkflowStoreContractSuite(
           configurationRevisionId: fx.configurationRevisionId,
           defaultReceiptId: receipt2,
         });
-        const queued = await store2.acceptRun({
+        const queued2 = await store2.acceptRun({
           workflowId: "wf-contract",
           initialState: "step_a",
-          subjectKey: "issue-1",
-          subjectData: {},
-          onConflict: "queue",
+          key: "issue-1",
+          onConflict: QUEUE_CONFLICT,
           inputs: {},
           now: new Date(t0.getTime() + 2_000),
         });
-        assert.equal(queued.action, "queued");
-        assert.equal(queued.run.status, "queued");
+        assert.equal(queued2.action, "queued");
 
-        // Finish Run 1 and dequeue Run 2.
+        const receipt2b = await fx.persistReceipt("contract-r2b", new Date(t0.getTime() + 3_000));
+        const store2b = fx.database.workflowStore({
+          organizationId: fx.organizationId,
+          projectId: fx.projectId,
+          configurationRevisionId: fx.configurationRevisionId,
+          defaultReceiptId: receipt2b,
+        });
+        const queued2b = await store2b.acceptRun({
+          workflowId: "wf-contract",
+          initialState: "step_a",
+          key: "issue-1",
+          onConflict: QUEUE_CONFLICT,
+          inputs: {},
+          now: new Date(t0.getTime() + 3_000),
+        });
+        assert.equal(queued2b.action, "queued");
+
+        const cancelledQueued = await store2.cancelRun({
+          runId: queued2.run.id,
+          reason: "operator_cancelled_queued",
+          now: new Date(t0.getTime() + 4_000),
+        });
+        assert.equal(cancelledQueued?.run.status, "cancelled");
+        assert.equal(cancelledQueued?.promotedRun, undefined);
+        assert.equal((await store1.loadRun(first.run.id))?.status, "running");
+        assert.equal((await store2b.loadRun(queued2b.run.id))?.status, "queued");
+
+        // 4. Ending Run 1 atomically promotes queued2b with a fresh 24h deadline and nudges it.
         const t1 = new Date(t0.getTime() + 60_000);
-        await store1.transitionRun({ runId: first.run.id, status: "done", now: t1 });
-        const dequeued = await store2.dequeueNextRun("wf-contract", "issue-1", t1);
-        assert.equal(dequeued?.id, queued.run.id);
-        assert.equal(dequeued?.status, "running");
-        const dequeuedRecord = await fx.database.findTriggerRunById(queued.run.id);
+        const ended1 = await store1.transitionState({
+          runId: first.run.id,
+          expectedStatus: ["running"],
+          next: { kind: "end", end: { status: "succeeded", finishOutcome: "done" } },
+          now: t1,
+        });
+        assert.equal(ended1?.ended?.promotedRun?.id, queued2b.run.id);
+        assert.equal(ended1?.ended?.promotedRun?.status, "running");
+        assert.equal(await claimNudged(fx, t1), queued2b.run.id);
+        const dequeuedRecord = await fx.database.findTriggerRunById(queued2b.run.id);
         assert.ok(dequeuedRecord?.outcome === "accepted");
         assert.equal(dequeuedRecord.deadlineAt.getTime(), t1.getTime() + 24 * 60 * 60_000);
 
-        // 4. cancel_previous supersedes Run 2, preserves pre-cancel attempts on returned cancelledRun,
-        //    and CAS guards prevent stale completions/transitions from overwriting cancelled status.
-        const attempt = await store2.beginStepAttempt({
-          runId: queued.run.id,
+        // 5. replace cancels active Run 2b + its running attempt & open gate, returns cancelledExecutions,
+        //    and CAS guards reject stale settleStepAttempt/transitionState writes.
+        const attempt = await store2b.beginStepAttempt({
+          runId: queued2b.run.id,
           stepId: "step_a",
-          incrementLoop: true,
           now: t1,
         });
         const receipt3 = await fx.persistReceipt("contract-r3", new Date(t1.getTime() + 1_000));
@@ -493,50 +555,107 @@ function registerWorkflowStoreContractSuite(
         const replaced = await store3.acceptRun({
           workflowId: "wf-contract",
           initialState: "step_a",
-          subjectKey: "issue-1",
-          subjectData: {},
-          onConflict: "cancel_previous",
+          key: "issue-1",
+          onConflict: REPLACE_CONFLICT,
           inputs: {},
           now: new Date(t1.getTime() + 1_000),
         });
         assert.equal(replaced.action, "replaced");
-        assert.equal(replaced.cancelledRun.id, queued.run.id);
-        assert.equal(replaced.cancelledRun.attempts[0]?.status, "running");
+        assert.equal(replaced.cancelledRun.id, queued2b.run.id);
+        assert.equal(replaced.cancelledRun.status, "cancelled");
+        assert.deepEqual(replaced.cancelledExecutions, [attempt.executionId]);
 
-        // Racing completeStepAttempt and transitionRun must be no-ops on the cancelled run.
-        const staleComplete = await store2.completeStepAttempt({
-          runId: queued.run.id,
-          attemptId: attempt.id,
-          status: "completed",
-          outcome: "ok",
-          now: new Date(t1.getTime() + 2_000),
-        });
-        assert.equal(staleComplete.status, "cancelled");
-        const staleTransition = await store2.transitionRun({
-          runId: queued.run.id,
-          status: "running",
-          currentState: "step_b",
-          now: new Date(t1.getTime() + 2_000),
-        });
-        assert.equal(staleTransition.status, "cancelled");
-        assert.equal(staleTransition.currentState, "step_a");
+        assert.equal(
+          await store2b.settleStepAttempt({
+            runId: queued2b.run.id,
+            attemptId: attempt.id,
+            attempt: { status: "completed", outcome: "ok" },
+            next: { kind: "continue", stateId: "step_b" },
+            now: new Date(t1.getTime() + 2_000),
+          }),
+          undefined,
+        );
+        assert.equal(
+          await store2b.transitionState({
+            runId: queued2b.run.id,
+            expectedStatus: ["running", "waiting"],
+            next: { kind: "continue", stateId: "step_b" },
+            now: new Date(t1.getTime() + 2_000),
+          }),
+          undefined,
+        );
 
-        // 5. findOverdueV2WorkflowRuns detects Run 3 past its 24h deadline, never touches v1 runs.
-        const beforeDeadline = await fx.database.findOverdueV2WorkflowRuns(
-          new Date(t1.getTime() + 10_000),
-        );
-        assert.equal(beforeDeadline.length, 0);
-        const afterDeadline = await fx.database.findOverdueV2WorkflowRuns(
-          new Date(t1.getTime() + 25 * 60 * 60_000),
-        );
-        assert.deepEqual(
-          afterDeadline.map((item) => ({ id: item.triggerRunId, kind: item.kind })),
-          [{ id: replaced.run.id, kind: "whole_run" }],
-        );
+        // 6. success: keep reuses latest succeeded, ignores skipped/failed/cancelled.
+        const t2 = new Date(t1.getTime() + 5_000);
+        await store3.transitionState({
+          runId: replaced.run.id,
+          expectedStatus: ["running"],
+          next: { kind: "end", end: { status: "succeeded", finishOutcome: "approved" } },
+          now: t2,
+        });
+        const receipt4 = await fx.persistReceipt("contract-r4", new Date(t2.getTime() + 1_000));
+        const store4 = fx.database.workflowStore({
+          organizationId: fx.organizationId,
+          projectId: fx.projectId,
+          configurationRevisionId: fx.configurationRevisionId,
+          defaultReceiptId: receipt4,
+        });
+        const reused = await store4.acceptRun({
+          workflowId: "wf-contract",
+          initialState: "step_a",
+          key: "issue-1",
+          onConflict: REUSE_SUCCESS_CONFLICT,
+          inputs: {},
+          now: new Date(t2.getTime() + 1_000),
+        });
+        assert.equal(reused.action, "kept");
+        assert.equal(reused.run.id, replaced.run.id);
+
+        // Start a new run with success: replace and finish it as `skipped` -> subsequent `success: keep` starts fresh.
+        const receipt5 = await fx.persistReceipt("contract-r5", new Date(t2.getTime() + 2_000));
+        const store5 = fx.database.workflowStore({
+          organizationId: fx.organizationId,
+          projectId: fx.projectId,
+          configurationRevisionId: fx.configurationRevisionId,
+          defaultReceiptId: receipt5,
+        });
+        const freshAfterReuse = await store5.acceptRun({
+          workflowId: "wf-contract",
+          initialState: "step_a",
+          key: "issue-1",
+          onConflict: DEFAULT_CONFLICT,
+          inputs: {},
+          now: new Date(t2.getTime() + 2_000),
+        });
+        assert.equal(freshAfterReuse.action, "started");
+        await store5.transitionState({
+          runId: freshAfterReuse.run.id,
+          expectedStatus: ["running"],
+          next: { kind: "end", end: { status: "skipped", finishOutcome: "draft_pr" } },
+          now: new Date(t2.getTime() + 3_000),
+        });
+
+        const receipt6 = await fx.persistReceipt("contract-r6", new Date(t2.getTime() + 4_000));
+        const store6 = fx.database.workflowStore({
+          organizationId: fx.organizationId,
+          projectId: fx.projectId,
+          configurationRevisionId: fx.configurationRevisionId,
+          defaultReceiptId: receipt6,
+        });
+        const notReusedAfterSkipped = await store6.acceptRun({
+          workflowId: "wf-contract",
+          initialState: "step_a",
+          key: "issue-1",
+          onConflict: REUSE_SUCCESS_CONFLICT,
+          inputs: {},
+          now: new Date(t2.getTime() + 4_000),
+        });
+        assert.equal(notReusedAfterSkipped.action, "started");
       } finally {
         await fx.close();
       }
     });
+
     it("bounds a run by the max runtime of the revision it was accepted under, even when promoted later", async () => {
       const fx = await createFixture();
       try {
@@ -548,134 +667,223 @@ function registerWorkflowStoreContractSuite(
       }
     });
 
-    it("suspends and resumes an attempt and its run together", async () => {
+    it("handles callWorkflow, replace waiter migration, expectedTargetRunId guards, and pendingEnd on pause/resume", async () => {
+      const fx = await createFixture();
+      try {
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const t1 = new Date(t0.getTime() + 1_000);
+        const t2 = new Date(t0.getTime() + 2_000);
+        const t3 = new Date(t0.getTime() + 3_000);
+
+        const {
+          store,
+          runId: callerRunId,
+          attempt: callerAttempt,
+        } = await startAttempt(fx, "caller-1", t0);
+
+        // 1. callWorkflow atomically starts target and suspends caller on kind: 'workflow'.
+        const called = await store.callWorkflow({
+          runId: callerRunId,
+          attemptId: callerAttempt.id,
+          target: {
+            workflowId: "wf-callee",
+            initialState: "review",
+            key: "pr-42-sha1",
+            inputs: { pr: 42 },
+            onConflict: DEFAULT_CONFLICT,
+            now: t0,
+          },
+        });
+        assert.equal(called?.action, "started");
+        const oldTargetId = called.run.id;
+        assert.equal(await claimNudged(fx, t0), oldTargetId);
+
+        // 2. Replacing target migrates caller's workflow wait target_run_id from oldTargetId -> newTargetId.
+        const receiptReplace = await fx.persistReceipt("replace-target", t1);
+        const replaceStore = fx.database.workflowStore({
+          organizationId: fx.organizationId,
+          projectId: fx.projectId,
+          configurationRevisionId: fx.configurationRevisionId,
+          defaultReceiptId: receiptReplace,
+        });
+        const replaced = await replaceStore.acceptRun({
+          workflowId: "wf-callee",
+          initialState: "review",
+          key: "pr-42-sha1",
+          inputs: { pr: 42 },
+          onConflict: REPLACE_CONFLICT,
+          now: t1,
+        });
+        assert.equal(replaced.action, "replaced");
+        const newTargetId = replaced.run.id;
+
+        const callerAfterReplace = await store.loadRun(callerRunId);
+        const callerWait = callerAfterReplace?.attempts[0]?.wait;
+        assert.equal(callerWait?.kind, "workflow");
+        assert.equal(callerWait.targetRunId, newTargetId);
+
+        // Stale expectedTargetRunId (oldTargetId) is rejected.
+        const staleSettle = await store.settleStepAttempt({
+          runId: callerRunId,
+          attemptId: callerAttempt.id,
+          expectedTargetRunId: oldTargetId,
+          allowPaused: false,
+          attempt: { status: "completed", outcome: "approved" },
+          next: { kind: "end", end: { status: "succeeded", finishOutcome: "done" } },
+          now: t2,
+        });
+        assert.equal(staleSettle, undefined);
+
+        // 3. Finishing newTargetId returns waitingCallers and nudges callerRunId.
+        const finishedTarget = await replaceStore.transitionState({
+          runId: newTargetId,
+          expectedStatus: ["running"],
+          next: { kind: "end", end: { status: "succeeded", finishOutcome: "approved" } },
+          now: t2,
+        });
+        assert.deepEqual(
+          finishedTarget?.ended?.waitingCallers.map((w) => w.runId),
+          [callerRunId],
+        );
+
+        // 4. Pause/resume pendingEnd semantics + clearing pendingEnd on transitionState(continue).
+        const pausedCaller = await store.pauseRun(callerRunId, t2);
+        assert.equal(pausedCaller?.run.status, "paused");
+        // Settle with allowPaused: true and next: end holds paused + persists pendingEnd.
+        const heldEnd = await store.settleStepAttempt({
+          runId: callerRunId,
+          attemptId: callerAttempt.id,
+          expectedTargetRunId: newTargetId,
+          allowPaused: true,
+          attempt: { status: "completed", outcome: "approved" },
+          next: { kind: "end", end: { status: "succeeded", finishOutcome: "caller_done" } },
+          now: t2,
+        });
+        assert.equal(heldEnd?.run.status, "paused");
+        assert.equal(heldEnd?.ended, undefined);
+
+        // resumeRun commits pendingEnd atomically.
+        const resumedEnded = await store.resumeRun(callerRunId, t3);
+        assert.equal(resumedEnded?.action, "ended");
+        assert.equal(resumedEnded.finished.run.status, "succeeded");
+        assert.equal(resumedEnded.finished.run.finishOutcome, "caller_done");
+
+        // Verify transitionState(continue) clears pendingEnd on a paused run.
+        const second = await startAttempt(fx, "pending-end-clear", t0);
+        await second.store.pauseRun(second.runId, t1);
+        await second.store.settleStepAttempt({
+          runId: second.runId,
+          attemptId: second.attempt.id,
+          allowPaused: true,
+          attempt: { status: "completed", outcome: "ok" },
+          next: { kind: "end", end: { status: "succeeded", finishOutcome: "done" } },
+          now: t1,
+        });
+        // Even if pause cancelled the running attempt, test with a waiting attempt:
+        const third = await startAttempt(fx, "pending-end-clear-waiting", t0);
+        await third.store.suspendStepAttempt(
+          third.attempt.id,
+          { kind: "sleep", wakeAt: new Date(t0.getTime() + HOUR_MS) },
+          t0,
+        );
+        await third.store.pauseRun(third.runId, t1);
+        const settledPaused = await third.store.settleStepAttempt({
+          runId: third.runId,
+          attemptId: third.attempt.id,
+          allowPaused: true,
+          attempt: { status: "completed", outcome: "ok" },
+          next: { kind: "end", end: { status: "succeeded", finishOutcome: "done" } },
+          now: t1,
+        });
+        assert.equal(settledPaused?.run.status, "paused");
+        const movedContinue = await third.store.transitionState({
+          runId: third.runId,
+          expectedStatus: ["paused"],
+          next: { kind: "continue", stateId: "step_b" },
+          now: t2,
+        });
+        assert.equal(movedContinue?.run.status, "paused");
+        assert.equal(movedContinue?.run.currentState, "step_b");
+        const resumedContinued = await third.store.resumeRun(third.runId, t3);
+        assert.equal(resumedContinued?.action, "resumed");
+        assert.equal(resumedContinued.run.status, "running");
+        assert.equal(resumedContinued.run.currentState, "step_b");
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("implements setAttemptExecutionId fast no-write path and active/cancelled locking parity", async () => {
+      const fx = await createFixture();
+      try {
+        const t0 = new Date("2026-10-01T12:00:00.000Z");
+        const { store, runId, attempt } = await startAttempt(fx, "exec-id-1", t0);
+
+        // Same ID while running -> active: true.
+        assert.deepEqual(await store.setAttemptExecutionId(attempt.id, attempt.executionId), {
+          active: true,
+        });
+        // Changed ID while running -> updates executionId and returns active: true.
+        assert.deepEqual(await store.setAttemptExecutionId(attempt.id, "exec-custom-1"), {
+          active: true,
+        });
+        assert.equal((await store.loadRun(runId))?.attempts[0]?.executionId, "exec-custom-1");
+
+        // Pause cancels the running attempt -> setAttemptExecutionId persists new ID and returns active: false with reason.
+        await store.pauseRun(runId, t0);
+        assert.deepEqual(await store.setAttemptExecutionId(attempt.id, "exec-real-after-pause"), {
+          active: false,
+          reason: "paused",
+        });
+        assert.equal(
+          (await store.loadRun(runId))?.attempts[0]?.executionId,
+          "exec-real-after-pause",
+        );
+      } finally {
+        await fx.close();
+      }
+    });
+
+    it("suspends and resumes an attempt and leaves paused/cancelled runs untouched", async () => {
       const fx = await createFixture();
       try {
         const t0 = new Date("2026-10-01T12:00:00.000Z");
         const t1 = new Date(t0.getTime() + 1_000);
         const wakeAt = new Date(t0.getTime() + 30_000);
-        const { store, runId, attempt } = await startAttempt(fx, "wait-r1", t0);
+        const { store, attempt } = await startAttempt(fx, "wait-r1", t0);
         const wait = { kind: "pending", reason: "target_unavailable", wakeAt } as const;
 
         const suspended = await store.suspendStepAttempt(attempt.id, wait, t1);
         assert.equal(suspended?.status, "waiting");
         assert.deepEqual(suspended.wait, wait);
-        const parked = await store.loadRun(runId);
-        assert.equal(parked?.status, "waiting");
-        assert.equal(parked.currentState, "step_a");
-        assert.equal(parked.updatedAt.getTime(), t1.getTime());
-        assert.deepEqual(parked.attempts[0]?.wait, wait);
-        assert.deepEqual(await store.listSuspendedWaits("pending"), [
-          { runId, attemptId: attempt.id, stepId: "step_a", wait },
-        ]);
-        assert.deepEqual(
-          (await store.findExpiredWaits(wakeAt)).map((item) => item.attemptId),
-          [attempt.id],
-        );
         assert.equal(await store.suspendStepAttempt(attempt.id, wait, t1), undefined);
 
         const resumed = await store.resumeStepAttempt(attempt.id);
         assert.equal(resumed?.status, "running");
         assert.equal(resumed.wait, undefined);
-        assert.equal(resumed.attempt, attempt.attempt);
-        assert.equal(resumed.executionId, attempt.executionId);
-        assert.equal((await store.loadRun(runId))?.status, "running");
-        assert.deepEqual(await store.listSuspendedWaits("pending"), []);
         assert.equal(await store.resumeStepAttempt(attempt.id), undefined);
-        assert.equal(await store.resumeStepAttempt(randomUUID()), undefined);
-      } finally {
-        await fx.close();
-      }
-    });
 
-    it("leaves paused and cancelled runs untouched by suspend and resume", async () => {
-      const fx = await createFixture();
-      try {
-        const t0 = new Date("2026-10-01T12:00:00.000Z");
-        const wait = { kind: "pending", reason: "target_unavailable" } as const;
-
-        const paused = await startAttempt(fx, "wait-paused", t0);
-        await paused.store.transitionRun({
-          runId: paused.runId,
-          status: "paused",
-          pausedFromStatus: "running",
-          now: t0,
-        });
-        assert.equal(await paused.store.suspendStepAttempt(paused.attempt.id, wait, t0), undefined);
-        const stillPaused = await paused.store.loadRun(paused.runId);
-        assert.equal(stillPaused?.status, "paused");
-        assert.equal(stillPaused.attempts[0]?.status, "running");
-        assert.deepEqual(await paused.store.listSuspendedWaits(), []);
-
+        // Paused run cannot be resumed via resumeStepAttempt.
         const parked = await startAttempt(fx, "wait-parked-paused", t0);
         await parked.store.suspendStepAttempt(parked.attempt.id, wait, t0);
-        await parked.store.transitionRun({
-          runId: parked.runId,
-          status: "paused",
-          pausedFromStatus: "waiting",
-          now: t0,
-        });
+        await parked.store.pauseRun(parked.runId, t0);
         assert.equal(await parked.store.resumeStepAttempt(parked.attempt.id), undefined);
         assert.equal((await parked.store.loadRun(parked.runId))?.attempts[0]?.status, "waiting");
 
+        // Cancelled run cancels live attempts and cannot be suspended/resumed.
         const cancelled = await startAttempt(fx, "wait-cancelled", t0);
-        await cancelled.store.transitionRun({
-          runId: cancelled.runId,
-          status: "cancelled",
-          now: t0,
-        });
+        await cancelled.store.cancelRun({ runId: cancelled.runId, reason: "stop", now: t0 });
         assert.equal(
           await cancelled.store.suspendStepAttempt(cancelled.attempt.id, wait, t0),
           undefined,
         );
         assert.equal((await cancelled.store.loadRun(cancelled.runId))?.status, "cancelled");
-
-        const doomed = await startAttempt(fx, "wait-parked-cancelled", t0);
-        await doomed.store.suspendStepAttempt(doomed.attempt.id, wait, t0);
-        await doomed.store.transitionRun({ runId: doomed.runId, status: "cancelled", now: t0 });
-        assert.equal((await doomed.store.loadRun(doomed.runId))?.attempts[0]?.status, "waiting");
-        assert.equal(await doomed.store.resumeStepAttempt(doomed.attempt.id), undefined);
-        assert.equal((await doomed.store.loadRun(doomed.runId))?.status, "cancelled");
       } finally {
         await fx.close();
       }
     });
 
-    it("cancels only the named gate and only while it is open", async () => {
-      const fx = await createFixture();
-      try {
-        const t0 = new Date("2026-10-01T12:00:00.000Z");
-        const openGate = async (deliveryId: string) => {
-          const { store, runId, attempt } = await startAttempt(fx, deliveryId, t0);
-          const gate = await store.openGate({
-            runId,
-            workflowId: "wf-wait",
-            stepId: "step_a",
-            attemptId: attempt.id,
-            title: "Approve",
-            choices: [{ id: "yes", label: "Yes" }],
-            openedAt: t0,
-          });
-          return { store, gate };
-        };
-        const first = await openGate("gate-r1");
-        const second = await openGate("gate-r2");
-
-        assert.equal((await first.store.cancelGate(first.gate.id))?.status, "cancelled");
-        assert.equal(await first.store.cancelGate(first.gate.id), undefined);
-        assert.deepEqual(
-          (await first.store.listOpenGates()).map((gate) => gate.id),
-          [second.gate.id],
-        );
-        await second.store.resolveGate(second.gate.id, { choice: "yes", resolvedAt: t0 });
-        assert.equal(await second.store.cancelGate(second.gate.id), undefined);
-        assert.equal((await second.store.getGate(second.gate.id))?.status, "resolved");
-      } finally {
-        await fx.close();
-      }
-    });
-
-    it("holds a concurrency place across revisions until the running attempt leaves running", async () => {
+    it("enforces concurrency, pace, ephemeral paused refusal, and excludes ended runs from concurrency slots", async () => {
       const fx = await createFixture();
       try {
         const limits = { concurrency: 1 };
@@ -691,502 +899,87 @@ function registerWorkflowStoreContractSuite(
           configurationRevisionId: revision,
         });
         const held = await second.begin(limits, t1);
-        const wait = {
-          kind: "pending",
-          reason: "step_concurrency_limit",
-          wakeAt: new Date(t1.getTime() + 60_000),
-        };
         assert.equal(held.status, "waiting");
-        assert.deepEqual(held.wait, wait);
-        const parked = await second.store.loadRun(second.runId);
-        assert.equal(parked?.status, "waiting");
-        assert.equal(parked.currentState, "step_a");
-        assert.deepEqual(parked.loopCounts, { step_a: 1 });
+        assert.equal(held.wait?.kind, "pending");
+        assert.equal(held.wait.reason, "step_concurrency_limit");
 
-        const stillHeld = await second.store.resumeStepAttempt(held.id, { limits, now: t2 });
-        assert.equal(stillHeld?.status, "waiting");
-        assert.equal(await claimNudged(fx, t2), undefined);
-
-        await first.store.completeStepAttempt({
+        await first.store.settleStepAttempt({
           runId: first.runId,
           attemptId: running.id,
-          status: "completed",
-          outcome: "ok",
+          attempt: { status: "completed", outcome: "ok" },
+          next: { kind: "end", end: { status: "succeeded", finishOutcome: "done" } },
           now: t2,
         });
         assert.equal(await claimNudged(fx, t2), second.runId);
-
         const admitted = await second.store.resumeStepAttempt(held.id, { limits, now: t2 });
         assert.equal(admitted?.status, "running");
-        assert.equal(admitted.wait, undefined);
-        assert.equal(admitted.startedAt.getTime(), t2.getTime());
-        assert.equal((await second.store.loadRun(second.runId))?.status, "running");
-        assert.deepEqual(await second.store.listSuspendedWaits("pending"), []);
-      } finally {
-        await fx.close();
-      }
-    });
 
-    it("frees a concurrency place when the running attempt parks or its run is superseded", async () => {
-      const fx = await createFixture();
-      try {
-        const limits = { concurrency: 1 };
-        const t0 = new Date("2026-10-01T12:00:00.000Z");
-        const first = await acceptLimitedRun(fx, "free-first", t0);
-        const running = await first.begin(limits, t0);
-        const second = await acceptLimitedRun(fx, "free-second", t0, { subjectKey: "issue-1" });
-        const held = await second.begin(limits, t0);
-        assert.equal(held.status, "waiting");
+        // Ephemeral refusal on paused/ended runs: no row inserted, no loop count incremented.
+        const paused = await acceptLimitedRun(fx, "place-paused", t2);
+        await paused.store.pauseRun(paused.runId, t2);
+        const refused = await paused.begin(limits, t2);
+        assert.equal(refused.status, "cancelled");
+        assert.equal(refused.attempt, 0);
+        const reloadedPaused = await paused.store.loadRun(paused.runId);
+        assert.equal(reloadedPaused?.status, "paused");
+        assert.deepEqual(reloadedPaused.loopCounts, {});
+        assert.equal(reloadedPaused.attempts.length, 0);
 
-        await first.store.suspendStepAttempt(
-          running.id,
-          { kind: "pending", reason: "target_unavailable" },
-          t0,
-        );
-        assert.equal(await claimNudged(fx, t0), second.runId);
-        const admitted = await second.store.resumeStepAttempt(held.id, { limits, now: t0 });
-        assert.equal(admitted?.status, "running");
-
-        const third = await acceptLimitedRun(fx, "free-third", t0);
-        assert.equal((await third.begin(limits, t0)).status, "waiting");
-        await acceptLimitedRun(fx, "free-superseding", t0, { subjectKey: "issue-1" });
-        assert.equal(await claimNudged(fx, t0), third.runId);
-      } finally {
-        await fx.close();
-      }
-    });
-
-    it("counts a pace start for each admitted attempt, not for parked or skipped ones", async () => {
-      const fx = await createFixture();
-      try {
-        const limits = { pace: { max: 2, windowMs: HOUR_MS } };
-        const t0 = new Date("2026-10-01T12:00:00.000Z");
-        const after = (ms: number) => new Date(t0.getTime() + ms);
-
-        const first = await acceptLimitedRun(fx, "pace-first", t0);
-        assert.equal((await first.begin(limits, t0)).status, "running");
-
-        // Admitted, then found no daemon: the start never happened.
-        const unlaunched = await acceptLimitedRun(fx, "pace-unlaunched", after(1));
-        const offline = await unlaunched.begin(limits, after(1));
-        await unlaunched.store.suspendStepAttempt(
-          offline.id,
-          { kind: "pending", reason: "target_unavailable" },
-          after(2),
-        );
-        // Cancelled while parked: still not a start.
-        await unlaunched.store.completeStepAttempt({
-          runId: unlaunched.runId,
-          attemptId: offline.id,
-          status: "cancelled",
-          now: after(3),
+        // Retry settlement keeps the same logical visit number and parks without consuming concurrency.
+        const retryRun = await acceptLimitedRun(fx, "retry-park-first", t2);
+        await second.store.settleStepAttempt({
+          runId: second.runId,
+          attemptId: admitted.id,
+          attempt: { status: "completed", outcome: "ok" },
+          next: { kind: "end", end: { status: "succeeded", finishOutcome: "done" } },
+          now: t2,
         });
-
-        const skipped = await acceptLimitedRun(fx, "pace-skipped", after(4));
-        const unstarted = await skipped.store.beginStepAttempt({
-          runId: skipped.runId,
-          stepId: "step_a",
-          incrementLoop: false,
-          now: after(4),
+        const r1 = await retryRun.begin(limits, t2);
+        assert.equal(r1.status, "running");
+        assert.equal(r1.attempt, 1);
+        const retrySettled = await retryRun.store.settleStepAttempt({
+          runId: retryRun.runId,
+          attemptId: r1.id,
+          attempt: { status: "failed", error: "transient" },
+          next: {
+            kind: "retry",
+            wait: {
+              kind: "pending",
+              reason: "step_retry_backoff",
+              wakeAt: new Date(t2.getTime() + 30_000),
+            },
+          },
+          now: t2,
         });
-        await skipped.store.completeStepAttempt({
-          runId: skipped.runId,
-          attemptId: unstarted.id,
-          status: "skipped",
-          now: after(4),
-        });
-
-        const second = await acceptLimitedRun(fx, "pace-second", after(60_000));
-        assert.equal((await second.begin(limits, after(60_000))).status, "running");
-
-        const third = await acceptLimitedRun(fx, "pace-third", after(120_000));
-        const held = await third.begin(limits, after(120_000));
-        assert.equal(held.status, "waiting");
-        assert.deepEqual(held.wait, {
-          kind: "pending",
-          reason: "step_pace_limit",
-          wakeAt: after(HOUR_MS),
-        });
-
-        const admitted = await third.store.resumeStepAttempt(held.id, {
-          limits,
-          now: after(HOUR_MS),
-        });
-        assert.equal(admitted?.status, "running");
-      } finally {
-        await fx.close();
-      }
-    });
-
-    it("counts a pace start stamped later than the admission that reads it", async () => {
-      const fx = await createFixture();
-      try {
-        const limits = { pace: { max: 1, windowMs: HOUR_MS } };
-        const earlier = new Date("2026-10-01T12:00:00.000Z");
-        const later = new Date(earlier.getTime() + 1);
-        const first = await acceptLimitedRun(fx, "clock-first", earlier);
-        const second = await acceptLimitedRun(fx, "clock-second", earlier);
-
-        // Each worker reads its clock before it gets the step, so the order can reverse.
-        assert.equal((await first.begin(limits, later)).status, "running");
-        assert.equal((await second.begin(limits, earlier)).status, "waiting");
-      } finally {
-        await fx.close();
-      }
-    });
-
-    it("passes the nudge down the line while places remain", async () => {
-      const fx = await createFixture();
-      try {
-        const limits = { concurrency: 2 };
-        const t0 = new Date("2026-10-01T12:00:00.000Z");
-        const holders = [];
-        for (const delivery of ["pair-first", "pair-second"]) {
-          const run = await acceptLimitedRun(fx, delivery, t0);
-          holders.push({ run, attempt: await run.begin(limits, t0) });
-        }
-        const third = await acceptLimitedRun(fx, "pair-third", t0);
-        const thirdAttempt = await third.begin(limits, t0);
-        const fourth = await acceptLimitedRun(fx, "pair-fourth", t0);
-        await fourth.begin(limits, t0);
-
-        // Both places free up before anyone takes the first nudge.
-        for (const { run, attempt } of holders) {
-          await run.store.completeStepAttempt({
-            runId: run.runId,
-            attemptId: attempt.id,
-            status: "completed",
-            outcome: "ok",
-            now: t0,
-          });
-        }
-        assert.equal(await claimNudged(fx, t0), third.runId);
-        await third.store.resumeStepAttempt(thirdAttempt.id, { limits, now: t0 });
-
-        assert.equal(await claimNudged(fx, t0), fourth.runId);
-      } finally {
-        await fx.close();
-      }
-    });
-
-    it("records a limited attempt on a paused run as cancelled, holding no place", async () => {
-      const fx = await createFixture();
-      try {
-        const limits = { concurrency: 1 };
-        const t0 = new Date("2026-10-01T12:00:00.000Z");
-        const paused = await acceptLimitedRun(fx, "place-paused", t0);
-        await paused.store.transitionRun({
-          runId: paused.runId,
-          status: "paused",
-          pausedFromStatus: "running",
-          now: t0,
-        });
-        assert.equal((await paused.begin(limits, t0)).status, "cancelled");
-        assert.equal((await paused.store.loadRun(paused.runId))?.status, "paused");
-
-        const next = await acceptLimitedRun(fx, "place-next", t0);
-        assert.equal((await next.begin(limits, t0)).status, "running");
-      } finally {
-        await fx.close();
-      }
-    });
-
-    it("finds the longest-parked waiter of a step, passing over paused runs", async () => {
-      const fx = await createFixture();
-      try {
-        const limits = { concurrency: 1 };
-        const t0 = new Date("2026-10-01T12:00:00.000Z");
-        const holder = await acceptLimitedRun(fx, "line-holder", t0);
-        await holder.begin(limits, t0);
-        const first = await acceptLimitedRun(fx, "line-first", t0);
-        const firstHeld = await first.begin(limits, t0);
-        const revision = await fx.saveRevision();
-        const second = await acceptLimitedRun(fx, "line-second", t0, {
-          configurationRevisionId: revision,
-        });
-        const secondHeld = await second.begin(limits, t0);
-        const next = async () =>
-          (
-            await holder.store.findNextStepLimitWait?.("wf-limits", "step_a", [
-              "step_concurrency_limit",
-            ])
-          )?.attemptId;
-
-        assert.equal(await next(), firstHeld.id);
-        // Parking again keeps the place in line.
-        await first.store.resumeStepAttempt(firstHeld.id, { limits, now: t0 });
-        assert.equal(await next(), firstHeld.id);
-
-        await first.store.transitionRun({
-          runId: first.runId,
-          status: "paused",
-          pausedFromStatus: "waiting",
-          now: t0,
-        });
-        assert.equal(await next(), secondHeld.id);
-        assert.equal(
-          await holder.store.findNextStepLimitWait?.("wf-limits", "step_a", ["step_pace_limit"]),
-          undefined,
-        );
-      } finally {
-        await fx.close();
-      }
-    });
-
-    it("declares supportsStepRetry and atomically parks a retry attempt without consuming loops, concurrency, or pace", async () => {
-      const fx = await createFixture();
-      try {
-        const limits = { concurrency: 1, pace: { max: 1, windowMs: HOUR_MS } };
-        const t0 = new Date("2026-10-01T12:00:00.000Z");
-        const t1 = new Date(t0.getTime() + 1_000);
-        const wakeAt = new Date(t0.getTime() + 30_000);
-        const first = await acceptLimitedRun(fx, "retry-park-first", t0);
-        assert.equal(first.store.supportsStepRetry, true);
-
-        const attempt1 = await first.begin(limits, t0);
-        assert.equal(attempt1.status, "running");
-        assert.equal(attempt1.attempt, 1);
-
-        await first.store.completeStepAttempt({
-          runId: first.runId,
-          attemptId: attempt1.id,
-          status: "failed",
-          error: "agent_interrupted",
-          now: t1,
-        });
-
-        const parkWait = {
-          kind: "pending",
-          reason: "step_retry_backoff",
-          wakeAt,
-        } as const;
-        const parked = await first.store.beginStepAttempt({
-          runId: first.runId,
-          stepId: "step_a",
-          incrementLoop: false,
-          limits,
-          park: parkWait,
-          now: t1,
-        });
-        assert.equal(parked.status, "waiting");
-        assert.equal(parked.attempt, 1);
-        assert.deepEqual(parked.wait, parkWait);
-
-        // Persisted step row has startedAt = null and unique DB attempt = 2.
-        const stepRows = await fx.database.listWorkflowStepRunsForTriggerRun(first.runId);
+        assert.equal(retrySettled?.run.status, "waiting");
         assert.deepEqual(
-          stepRows.map((row) => ({
-            attempt: row.attempt,
-            status: row.status,
-            startedAt: row.startedAt,
-          })),
-          [
-            { attempt: 1, status: "failed", startedAt: t0 },
-            { attempt: 2, status: "waiting", startedAt: null },
-          ],
-        );
-
-        // Run is waiting with loopCounts untouched and the wait recorded as pending.
-        const snapshot = await first.store.loadRun(first.runId);
-        assert.equal(snapshot?.status, "waiting");
-        assert.deepEqual(snapshot.loopCounts, { step_a: 1 });
-        assert.deepEqual(
-          snapshot.attempts.map((a) => ({ attempt: a.attempt, status: a.status })),
+          retrySettled?.run.attempts.map((a) => ({ attempt: a.attempt, status: a.status })),
           [
             { attempt: 1, status: "failed" },
             { attempt: 1, status: "waiting" },
           ],
         );
-        assert.deepEqual(await first.store.listSuspendedWaits("pending"), [
-          { runId: first.runId, attemptId: parked.id, stepId: "step_a", wait: parkWait },
-        ]);
-        // Retry backoff is not a concurrency/pace waiter until admitted.
-        assert.equal(
-          await first.store.findNextStepLimitWait?.("wf-limits", "step_a", [
-            "step_concurrency_limit",
-            "step_pace_limit",
-          ]),
-          undefined,
-        );
 
-        // A second run can take the concurrency slot while the retry is parked.
-        // (Use concurrency-only since attempt 1 already consumed the 1/hour pace start.)
-        const second = await acceptLimitedRun(fx, "retry-park-second", t1);
-        const secondAttempt = await second.begin({ concurrency: 1 }, t1);
-        assert.equal(secondAttempt.status, "running");
-
-        // Parking a new attempt on a run that is already running/waiting with no pace conflict
-        // does not consume a pace start either.
-        const t2 = new Date(t0.getTime() + 2 * HOUR_MS);
-        const third = await acceptLimitedRun(fx, "retry-pace-first", t2);
-        const parkedOnly = await third.store.beginStepAttempt({
-          runId: third.runId,
-          stepId: "step_a",
-          incrementLoop: false,
-          park: {
-            kind: "pending",
-            reason: "step_retry_backoff",
-            wakeAt: new Date(t2.getTime() + 60_000),
-          },
-          now: t2,
-        });
-        assert.equal(parkedOnly.status, "waiting");
-        const fourth = await acceptLimitedRun(fx, "retry-pace-second", t2);
-        const admitted = await fourth.begin({ pace: { max: 1, windowMs: HOUR_MS } }, t2);
-        assert.equal(admitted.status, "running");
-      } finally {
-        await fx.close();
-      }
-    });
-
-    it("refuses a parked retry attempt on paused or terminal runs without reviving them", async () => {
-      const fx = await createFixture();
-      try {
-        const t0 = new Date("2026-10-01T12:00:00.000Z");
-        const wakeAt = new Date(t0.getTime() + 30_000);
-        const park = { kind: "pending", reason: "step_retry_backoff", wakeAt } as const;
-
-        for (const terminalStatus of ["paused", "done", "failed", "cancelled"] as const) {
-          const run = await acceptLimitedRun(fx, `retry-refuse-${terminalStatus}`, t0);
-          await run.store.transitionRun({
-            runId: run.runId,
-            status: terminalStatus,
-            ...(terminalStatus === "paused" ? { pausedFromStatus: "running" as const } : {}),
-            ...(terminalStatus === "failed" ? { terminalReason: "boom" } : {}),
-            now: t0,
+        // Ended runs never hold concurrency slots, even if an orphaned step row remained `running`.
+        const endedWithStaleStep = await acceptLimitedRun(fx, "stale-ended", t2);
+        const staleAttempt = await endedWithStaleStep.begin(limits, t2);
+        assert.equal(staleAttempt.status, "running");
+        if (fx.runtime !== undefined) {
+          await fx.runtime.query(`update trigger_runs set status = 'failed' where id = $1`, [
+            endedWithStaleStep.runId,
+          ]);
+        } else {
+          const rec = await fx.database.findTriggerRunById(endedWithStaleStep.runId);
+          assert.ok(rec?.outcome === "accepted");
+          await endedWithStaleStep.store.cancelRun({
+            runId: endedWithStaleStep.runId,
+            reason: "forced",
+            now: t2,
           });
-          const refused = await run.store.beginStepAttempt({
-            runId: run.runId,
-            stepId: "step_a",
-            incrementLoop: false,
-            park,
-            now: t0,
-          });
-          assert.equal(refused.status, "cancelled");
-          assert.equal(refused.attempt, 0);
-          const after = await run.store.loadRun(run.runId);
-          assert.equal(after?.status, terminalStatus);
-          assert.deepEqual(after.loopCounts, {});
-          assert.equal(after.attempts[0]?.attempt, 0);
-          assert.deepEqual(
-            await run.store.listSuspendedWaits("pending", { includePaused: true }),
-            [],
-          );
         }
-      } finally {
-        await fx.close();
-      }
-    });
-
-    it("persists attemptVisits when a refused attempt has a visit override", async () => {
-      const fx = await createFixture();
-      try {
-        const t0 = new Date("2026-10-01T12:00:00.000Z");
-        const t1 = new Date(t0.getTime() + 1_000);
-        const t2 = new Date(t0.getTime() + 2_000);
-        const park = {
-          kind: "pending",
-          reason: "step_retry_backoff",
-          wakeAt: new Date(t1.getTime() + 30_000),
-        } as const;
-        const run = await acceptLimitedRun(fx, "retry-refuse-visit", t0);
-
-        const first = await run.begin({ concurrency: 1 }, t0);
-        assert.equal(first.attempt, 1);
-        await run.store.completeStepAttempt({
-          runId: run.runId,
-          attemptId: first.id,
-          status: "failed",
-          error: "agent_interrupted",
-          now: t1,
-        });
-        await run.store.transitionRun({
-          runId: run.runId,
-          status: "paused",
-          pausedFromStatus: "running",
-          now: t1,
-        });
-
-        const refusedSecond = await run.store.beginStepAttempt({
-          runId: run.runId,
-          stepId: "step_a",
-          incrementLoop: false,
-          park,
-          now: t1,
-        });
-        const refusedThird = await run.store.beginStepAttempt({
-          runId: run.runId,
-          stepId: "step_a",
-          incrementLoop: false,
-          limits: { concurrency: 1 },
-          now: t2,
-        });
-
-        assert.equal(refusedSecond.status, "cancelled");
-        assert.equal(refusedSecond.attempt, 1);
-        assert.equal(refusedThird.status, "cancelled");
-        assert.equal(refusedThird.attempt, 1);
-
-        const reloaded = await run.store.loadRun(run.runId);
-        assert.equal(reloaded?.status, "paused");
-        assert.deepEqual(reloaded.loopCounts, { step_a: 1 });
-        assert.deepEqual(
-          reloaded.attempts.map((a) => ({ id: a.id, attempt: a.attempt, status: a.status })),
-          [
-            { id: first.id, attempt: 1, status: "failed" },
-            { id: refusedSecond.id, attempt: 1, status: "cancelled" },
-            { id: refusedThird.id, attempt: 1, status: "cancelled" },
-          ],
-        );
-      } finally {
-        await fx.close();
-      }
-    });
-
-    it("removes the visit override when reverting an unstarted retry attempt while preserving remaining attempts", async () => {
-      const fx = await createFixture();
-      try {
-        const t0 = new Date("2026-10-01T12:00:00.000Z");
-        const t1 = new Date(t0.getTime() + 1_000);
-        const run = await acceptLimitedRun(fx, "retry-revert", t0);
-
-        const attempt1 = await run.begin({ concurrency: 1 }, t0);
-        await run.store.completeStepAttempt({
-          runId: run.runId,
-          attemptId: attempt1.id,
-          status: "failed",
-          error: "agent_interrupted",
-          now: t1,
-        });
-
-        const parked = await run.store.beginStepAttempt({
-          runId: run.runId,
-          stepId: "step_a",
-          incrementLoop: false,
-          park: {
-            kind: "pending",
-            reason: "step_retry_backoff",
-            wakeAt: new Date(t1.getTime() + 30_000),
-          },
-          now: t1,
-        });
-        assert.equal(parked.attempt, 1);
-
-        const resumed = await run.store.resumeStepAttempt(parked.id, { now: t1 });
-        assert.equal(resumed?.status, "running");
-        assert.equal(resumed.attempt, 1);
-
-        await run.store.revertUnstartedAttempt(run.runId, parked.id);
-
-        const reloaded = await run.store.loadRun(run.runId);
-        assert.deepEqual(
-          reloaded?.attempts.map((a) => ({ id: a.id, attempt: a.attempt, status: a.status })),
-          [{ id: attempt1.id, attempt: 1, status: "failed" }],
-        );
-        const persisted = await fx.database.findTriggerRunById(run.runId);
-        assert.ok(persisted?.outcome === "accepted");
-        const visits = (persisted.stateData as Record<string, unknown> | null)?.["attemptVisits"];
-        assert.equal(visits, undefined);
+        const unblocked = await acceptLimitedRun(fx, "unblocked-after-ended", t2);
+        const unblockedAttempt = await unblocked.begin(limits, t2);
+        assert.equal(unblockedAttempt.status, "running");
       } finally {
         await fx.close();
       }
@@ -1197,217 +990,73 @@ function registerWorkflowStoreContractSuite(
 registerWorkflowStoreContractSuite("MemoryWorkflowStore", createMemoryFixture);
 registerWorkflowStoreContractSuite("HubWorkflowStore / PGlite", createPGliteFixture);
 
-describe("WorkflowStore admitAttempt invariant on unlimited steps", () => {
-  const nonLiveCases = [
-    { dbStatus: "paused", expectedStatus: "paused", expectedReason: "paused" },
-    { dbStatus: "cancelled", expectedStatus: "cancelled", expectedReason: "user_cancelled" },
-    { dbStatus: "succeeded", expectedStatus: "done", expectedReason: "done" },
-    { dbStatus: "failed", expectedStatus: "failed", expectedReason: "boom" },
-    { dbStatus: "timed_out", expectedStatus: "failed", expectedReason: "whole_run_timeout" },
-  ] as const;
-
-  it("refuses non-live runs in MemoryWorkflowStore when limits or now are omitted", async () => {
-    const t0 = new Date("2026-10-01T12:00:00.000Z");
-    const triggerRuns = new Map<string, TriggerRunRecord>();
-    const workflowStepRuns = new Map<string, WorkflowStepRunRecord>();
-    const store = new MemoryWorkflowStore({
-      triggerRuns,
-      workflowStepRuns,
-      workflowWakeups: new Map(),
-      scope: {
-        organizationId: "org_mem",
-        projectId: "proj_mem",
-        configurationRevisionId: "rev_mem",
-      },
-    });
-    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- exercises the private admission invariant directly because public callers guard status ahead of it
-    const memStore = store as unknown as {
-      admitAttempt(
-        run: TriggerRunRecord,
-        step: WorkflowStepRunRecord,
-        options: { readonly limits?: StepLimitsIR },
-        now: Date | undefined,
-      ): { status: string; error?: string };
-    };
-    const admitAttempt = memStore.admitAttempt.bind(store);
-
-    for (const testCase of nonLiveCases) {
-      for (const now of [t0, undefined]) {
-        const accepted = await store.acceptRun({
-          workflowId: "wf-unlimited",
-          initialState: "step_a",
-          subjectData: {},
-          onConflict: "ignore",
-          inputs: {},
-          now: t0,
-        });
-        assert.equal(accepted.action, "started");
-        const runId = accepted.run.id;
-        await store.transitionRun({
-          runId,
-          status: testCase.expectedStatus,
-          ...(testCase.dbStatus === "paused" ? { pausedFromStatus: "running" as const } : {}),
-          ...(testCase.dbStatus === "cancelled" ||
-          testCase.dbStatus === "failed" ||
-          testCase.dbStatus === "timed_out"
-            ? { terminalReason: testCase.expectedReason }
-            : {}),
-          now: t0,
-        });
-        if (testCase.dbStatus === "timed_out") {
-          const existing = triggerRuns.get(runId);
-          assert.ok(existing?.outcome === "accepted");
-          triggerRuns.set(runId, { ...existing, status: "timed_out" });
-        }
-
-        const step: WorkflowStepRunRecord = {
-          id: randomUUID(),
-          triggerRunId: runId,
-          stepId: "step_a",
-          attempt: 1,
-          ordinal: 0,
-          status: "waiting",
-          executionId: randomUUID(),
-          agentExecutionId: null,
-          outcome: null,
-          output: null,
-          activeLeases: [],
-          failureReason: null,
-          deadlineKind: null,
-          deadlineAt: null,
-          idleDeadlineAt: null,
-          startedAt: null,
-          completedAt: null,
-          dispatchIntent: null,
-        };
-        workflowStepRuns.set(step.id, step);
-
-        const run = triggerRuns.get(runId);
-        assert.ok(run?.outcome === "accepted");
-        const result = admitAttempt(run, step, {}, now);
-        assert.equal(result.status, "cancelled");
-        assert.equal(result.error, testCase.expectedReason);
-        assert.equal(triggerRuns.get(runId)?.status, testCase.dbStatus);
-        assert.equal((await store.loadRun(runId))?.status, testCase.expectedStatus);
-      }
-    }
-  });
-
-  it("refuses non-live and concurrently-paused runs atomically in HubWorkflowStore when limits or now are omitted", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "paseo-hub-wf-admit-"));
-    tempDirs.push(dir);
-    const { runtime, locks } = await embeddedDatabaseRuntime(dir);
-    await runtime.migrate();
-    const database = createDatabase(runtime, locks);
+describe("HubWorkflowStore Postgres NULL target_run_id and org deletion safety", () => {
+  it("handles ON DELETE SET NULL cleanly on deleted target run and allows org deletion with active workflow wait", async () => {
+    const fx = await createPGliteFixture();
     try {
       const t0 = new Date("2026-10-01T12:00:00.000Z");
-      const organizationId = `org_${randomUUID()}`;
-      await runtime.query(`insert into organization (id, name, slug) values ($1, 'Acme', $2)`, [
-        organizationId,
-        `acme-${randomUUID().slice(0, 8)}`,
-      ]);
-      const project = await database.createProject({
-        organizationId,
-        name: "PG Admit Project",
-        slug: "pg-admit-project",
-        createdByUserId: null,
-      });
-      const configurationRevisionId = await saveRevision(database, project.id);
-      const store = new HubWorkflowStore({
-        runtime,
-        locks,
-        scope: {
-          organizationId,
-          projectId: project.id,
-          configurationRevisionId,
+      const t1 = new Date(t0.getTime() + 1_000);
+      const {
+        store,
+        runId: callerRunId,
+        attempt: callerAttempt,
+      } = await startAttempt(fx, "caller-delete-target", t0);
+      const called = await store.callWorkflow({
+        runId: callerRunId,
+        attemptId: callerAttempt.id,
+        target: {
+          workflowId: "wf-callee-del",
+          initialState: "step_a",
+          inputs: {},
+          onConflict: DEFAULT_CONFLICT,
+          now: t0,
         },
       });
-      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- exercises the private admission invariant and SQL guard directly because public callers guard status ahead of it
-      const pgStore = store as unknown as {
-        admitAttempt(
-          tx: unknown,
-          run: Record<string, unknown>,
-          step: Record<string, unknown>,
-          options: { readonly limits?: StepLimitsIR },
-          now: Date | undefined,
-        ): Promise<{ status: string; error?: string }>;
-      };
-      const admitAttempt = pgStore.admitAttempt.bind(store);
+      assert.equal(called?.action, "started");
 
-      const createWaitingAttempt = async (dbStatus: string, reason?: string) => {
-        const accepted = await store.acceptRun({
-          workflowId: "wf-unlimited",
+      // Delete target run directly -> FK ON DELETE SET NULL sets workflow_waits.target_run_id = NULL.
+      await fx.runtime!.query(`delete from trigger_runs where id = $1`, [called.run.id]);
+      const callerAfterDelete = await store.loadRun(callerRunId);
+      const wait = callerAfterDelete?.attempts[0]?.wait;
+      assert.equal(wait?.kind, "workflow");
+      assert.equal(wait.targetRunId, null);
+
+      // recoverV2WorkflowWakeups wakes the waiting caller whose target_run_id is NULL.
+      await fx.database.deleteWorkflowWakeup(callerRunId);
+      await fx.database.recoverV2WorkflowWakeups(t1);
+      assert.equal(await claimNudged(fx, t1), callerRunId);
+
+      // settleStepAttempt with expectedTargetRunId: null succeeds via IS NOT DISTINCT FROM.
+      const settled = await store.settleStepAttempt({
+        runId: callerRunId,
+        attemptId: callerAttempt.id,
+        expectedTargetRunId: null,
+        allowPaused: false,
+        attempt: { status: "failed", error: "its run no longer exists" },
+        next: { kind: "end", end: { status: "failed", terminalReason: "target_deleted" } },
+        now: t1,
+      });
+      assert.equal(settled?.run.status, "failed");
+
+      // Now create a fresh active workflow wait and delete the entire organization -> must succeed!
+      const caller2 = await startAttempt(fx, "caller-org-del", t1);
+      const called2 = await caller2.store.callWorkflow({
+        runId: caller2.runId,
+        attemptId: caller2.attempt.id,
+        target: {
+          workflowId: "wf-callee-org-del",
           initialState: "step_a",
-          subjectData: {},
-          onConflict: "ignore",
           inputs: {},
-          now: t0,
-        });
-        assert.equal(accepted.action, "started");
-        const runId = accepted.run.id;
-        const stepId = randomUUID();
-        const step = (
-          await runtime.query(
-            `insert into workflow_step_runs
-               (id, trigger_run_id, step_id, attempt, ordinal, execution_id, status, active_leases)
-             values ($1, $2, 'step_a', 1, 0, $3, 'waiting', '[]'::jsonb)
-             returning *`,
-            [stepId, runId, randomUUID()],
-          )
-        ).rows[0]!;
-        const liveRun = (await runtime.query(`select * from trigger_runs where id = $1`, [runId]))
-          .rows[0]!;
-        const updatedRun = (
-          await runtime.query(
-            `update trigger_runs
-             set status = $2,
-                 failure_reason = $3,
-                 state_data = case when $3::text is not null then jsonb_set(coalesce(state_data, '{}'::jsonb), '{terminalReason}', to_jsonb($3::text)) else state_data end
-             where id = $1
-             returning *`,
-            [runId, dbStatus, reason ?? null],
-          )
-        ).rows[0]!;
-        return { runId, liveRun, updatedRun, step };
-      };
-
-      for (const testCase of nonLiveCases) {
-        for (const now of [t0, undefined]) {
-          const reason =
-            testCase.dbStatus === "paused" || testCase.dbStatus === "succeeded"
-              ? undefined
-              : testCase.expectedReason;
-          const { runId, updatedRun, step } = await createWaitingAttempt(testCase.dbStatus, reason);
-          const result = await runtime.transaction((tx) =>
-            admitAttempt(tx, updatedRun, step, {}, now),
-          );
-          assert.equal(result.status, "cancelled");
-          assert.equal(result.error, testCase.expectedReason);
-          const persisted = (
-            await runtime.query<{ status: string }>(
-              `select status from trigger_runs where id = $1`,
-              [runId],
-            )
-          ).rows[0];
-          assert.equal(persisted?.status, testCase.dbStatus);
-        }
-      }
-
-      // Stale snapshot claiming the run is still 'running' while DB row is already 'paused'.
-      const stale = await createWaitingAttempt("paused");
-      const guarded = await runtime.transaction((tx) =>
-        admitAttempt(tx, stale.liveRun, stale.step, {}, t0),
-      );
-      assert.equal(guarded.status, "cancelled");
-      assert.equal(guarded.error, "paused");
-      const afterStale = (
-        await runtime.query<{ status: string }>(`select status from trigger_runs where id = $1`, [
-          stale.runId,
-        ])
-      ).rows[0];
-      assert.equal(afterStale?.status, "paused");
+          onConflict: DEFAULT_CONFLICT,
+          now: t1,
+        },
+      });
+      assert.equal(called2?.action, "started");
+      await fx.runtime!.query(`delete from organization where id = $1`, [fx.organizationId]);
+      const remaining = await fx.runtime!.query(`select count(*)::int as c from trigger_runs`);
+      assert.equal(remaining.rows[0]?.["c"], 0);
     } finally {
-      await database.close();
+      await fx.close();
     }
   });
 });

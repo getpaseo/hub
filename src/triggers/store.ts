@@ -1,3 +1,4 @@
+import type { WorkflowIR } from "@getpaseo/workflows";
 import { parseCompiledHubConfig } from "../config/compiler.js";
 import type {
   Database,
@@ -17,6 +18,7 @@ import {
   workflowV2RuntimeSignature,
   type CompiledWorkflowV2Document,
 } from "../workflows/v2-compile.js";
+import { validateWorkflowV2Composition } from "../workflows/v2-composition-validation.js";
 import {
   compileTriggerDocument,
   parseTriggerDocument,
@@ -87,30 +89,45 @@ export class OrganizationTriggerStore {
     return revision;
   }
 
-  async save(input: SaveTriggerInput): Promise<SavedOrganizationTrigger> {
+  async save(
+    input: SaveTriggerInput,
+  ): Promise<SavedOrganizationTrigger & { readonly warnings?: readonly string[] }> {
     const previousYaml = await this.activeYaml(input.triggerId);
-    const prepared = await this.validate(
+    const prepared = await this.validateSingleDocument(
       input.yaml,
       previousYaml === undefined ? {} : { previousYaml },
     );
     if (prepared.format === "workflow_v2") {
-      return this.database.saveOrganizationTrigger({
-        organizationId: this.organizationId,
-        ...(input.triggerId === undefined ? {} : { triggerId: input.triggerId }),
-        name: prepared.name,
-        enabled: prepared.workflow.enabled,
-        format: "workflow_v2",
-        yaml: input.yaml,
-        normalizedConfiguration: prepared.resolved.configuration,
-        workflowIr: prepared.workflow.workflowIr,
-        contentHash: prepared.workflow.authoredHash,
-        sourceKind: input.sourceKind ?? "manual",
-        sourceEvidence: input.sourceEvidence ?? {
-          kind: "manual",
-          authoredFormat: "workflow_v2",
-        },
-        createdByUserId: input.userId,
-        routes: prepared.workflow.enabled ? prepared.resolved.routes : [],
+      return this.database.synchronizeOrganizationTriggers(this.organizationId, async () => {
+        const existingWorkflows = await this.listOrganizationWorkflowIrs();
+        const composition = validateWorkflowV2Composition(
+          prepared.workflow.workflowIr,
+          existingWorkflows,
+        );
+        if (composition.issues.length > 0) {
+          throw new TriggerDocumentError(composition.issues);
+        }
+        const saved = await this.database.saveOrganizationTrigger({
+          organizationId: this.organizationId,
+          ...(input.triggerId === undefined ? {} : { triggerId: input.triggerId }),
+          name: prepared.name,
+          enabled: prepared.workflow.enabled,
+          format: "workflow_v2",
+          yaml: input.yaml,
+          normalizedConfiguration: prepared.resolved.configuration,
+          workflowIr: prepared.workflow.workflowIr,
+          contentHash: prepared.workflow.authoredHash,
+          sourceKind: input.sourceKind ?? "manual",
+          sourceEvidence: input.sourceEvidence ?? {
+            kind: "manual",
+            authoredFormat: "workflow_v2",
+          },
+          createdByUserId: input.userId,
+          routes: prepared.workflow.enabled ? prepared.resolved.routes : [],
+        });
+        return composition.warnings.length === 0
+          ? saved
+          : { ...saved, warnings: composition.warnings };
       });
     }
     const recurrence = prepared.compiled.authored.on["schedule.tick"]?.recurrence;
@@ -142,6 +159,31 @@ export class OrganizationTriggerStore {
    * skips the daemon — a prompt edit does not need the daemon online, a new agent does.
    */
   async validate(yaml: string, options: { previousYaml?: string } = {}) {
+    const prepared = await this.validateSingleDocument(yaml, options);
+    if (prepared.format !== "workflow_v2") {
+      return prepared;
+    }
+    const warnings = await this.database.synchronizeOrganizationTriggers(
+      this.organizationId,
+      async () => {
+        const existingWorkflows = await this.listOrganizationWorkflowIrs();
+        const composition = validateWorkflowV2Composition(
+          prepared.workflow.workflowIr,
+          existingWorkflows,
+        );
+        if (composition.issues.length > 0) {
+          throw new TriggerDocumentError(composition.issues);
+        }
+        return composition.warnings;
+      },
+    );
+    return {
+      ...prepared,
+      ...(warnings.length === 0 ? {} : { warnings }),
+    };
+  }
+
+  private async validateSingleDocument(yaml: string, options: { previousYaml?: string } = {}) {
     if (isWorkflowV2Yaml(yaml)) {
       const workflow = compileWorkflowV2Document(yaml, {
         enforceAbsoluteCwd: options.previousYaml !== yaml,
@@ -192,6 +234,21 @@ export class OrganizationTriggerStore {
       await this.validateAgainstDaemon(compiled, resolved.configuration);
     }
     return { format: "single_run" as const, name: compiled.authored.name, compiled, resolved };
+  }
+
+  private async listOrganizationWorkflowIrs(): Promise<Map<string, WorkflowIR>> {
+    const triggers = await this.database.listOrganizationTriggers(this.organizationId);
+    const workflows = new Map<string, WorkflowIR>();
+    for (const trigger of triggers) {
+      if (trigger.format !== "workflow_v2") continue;
+      const revision = await this.database.findOrganizationTriggerRevision(
+        trigger.id,
+        trigger.activeRevisionId,
+      );
+      if (revision?.workflowIr == null) continue;
+      workflows.set(trigger.name, { ...revision.workflowIr, enabled: trigger.enabled });
+    }
+    return workflows;
   }
 
   private async activeYaml(triggerId: string | undefined): Promise<string | undefined> {

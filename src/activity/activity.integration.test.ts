@@ -159,6 +159,7 @@ describe("activity store", () => {
             waiting: 0,
             paused: 0,
             succeeded: 20,
+            skipped: 0,
             failed: 20,
             timed_out: 0,
             cancelled: 0,

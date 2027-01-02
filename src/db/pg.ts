@@ -224,6 +224,16 @@ class PgDatabase implements Database {
     );
   }
 
+  synchronizeOrganizationTriggers<T>(
+    organizationId: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    return this.locks.withLock(
+      JSON.stringify(["organization-triggers", organizationId]),
+      operation,
+    );
+  }
+
   pendingGitHubInstallationSyncs(owner: GitHubInstallationSyncOwner) {
     return this.triggerAcceptance.pendingGitHubInstallationSyncs(owner);
   }
@@ -1487,15 +1497,35 @@ class PgDatabase implements Database {
        from trigger_runs runs
        left join workflow_wakeups wakeups on wakeups.trigger_run_id = runs.id
        where runs.workflow_version = 2
-         and runs.status = 'running'
          and runs.deadline_at > $1
-         and not exists (
-           select 1 from agent_executions executions
-           join workflow_step_runs live_steps on live_steps.id = executions.workflow_step_run_id
-           where live_steps.trigger_run_id = runs.id
-             and executions.status in ('spawning', 'running')
-         )
          and wakeups.trigger_run_id is null
+         and (
+           (
+             runs.status = 'running'
+             and not exists (
+               select 1 from agent_executions executions
+               join workflow_step_runs live_steps on live_steps.id = executions.workflow_step_run_id
+               where live_steps.trigger_run_id = runs.id
+                 and executions.status in ('spawning', 'running')
+             )
+           )
+           or (
+             runs.status = 'waiting'
+             and exists (
+               select 1 from workflow_waits waits
+               join workflow_step_runs steps on steps.id = waits.step_attempt_id
+               left join trigger_runs target on target.id = waits.target_run_id
+               where waits.trigger_run_id = runs.id
+                 and waits.kind = 'workflow'
+                 and steps.status = 'waiting'
+                 and (
+                   waits.target_run_id is null
+                   or target.id is null
+                   or target.status in ('succeeded', 'failed', 'timed_out', 'skipped', 'cancelled', 'rejected')
+                 )
+             )
+           )
+         )
        on conflict (trigger_run_id) do nothing`,
       [now],
     );
@@ -4958,6 +4988,7 @@ interface TriggerRunRow extends QueryRow {
   state_data: Record<string, unknown> | null;
   outcome: TriggerRunRecord["outcome"];
   status: TriggerRunRecord["status"];
+  finish_outcome: string | null;
   prompt: string;
   inputs: unknown;
   values: unknown;
@@ -5072,6 +5103,7 @@ function toTriggerRunRecord(row: TriggerRunRow): TriggerRunRecord {
     outcome: "accepted",
     workflowVersion: row.workflow_version ?? 1,
     status: row.status,
+    finishOutcome: row.finish_outcome ?? null,
     subjectKey: row.subject_key ?? null,
     currentState: row.current_state ?? null,
     loopCounts: row.loop_counts ?? {},

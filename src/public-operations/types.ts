@@ -108,6 +108,7 @@ export type DispatchManualRunResult =
         | "succeeded"
         | "failed"
         | "timed_out"
+        | "skipped"
         | "cancelled";
     }
   | { status: "project_not_found" }
@@ -146,7 +147,7 @@ export interface TriggerYamlInput {
 }
 
 export type ValidateTriggerResult =
-  | { status: "valid"; name: string; valid: true }
+  | { status: "valid"; name: string; valid: true; warnings?: readonly string[] }
   | { status: "invalid_trigger"; issues: readonly DomainIssue[] }
   | InfrastructureUnavailable;
 
@@ -158,6 +159,7 @@ export type InstallTriggerResult =
       revisionId: string;
       version: number;
       active: true;
+      warnings?: readonly string[];
     }
   | { status: "invalid_trigger"; issues: readonly DomainIssue[] }
   | InfrastructureUnavailable;
@@ -244,12 +246,18 @@ export interface PublicOperationCapabilities {
     rotateWebhookSecret(
       triggerId: string,
     ): Promise<{ endpointId: string; secret: string } | undefined>;
-    validate(yaml: string): Promise<{ name: string }>;
+    validate(yaml: string): Promise<{ name: string; warnings?: readonly string[] }>;
     install(input: {
       yaml: string;
       credentialId: string;
       credentialKind: "apiKey" | "cliCredential";
-    }): Promise<{ triggerId: string; name: string; revisionId: string; version: number }>;
+    }): Promise<{
+      triggerId: string;
+      name: string;
+      revisionId: string;
+      version: number;
+      warnings?: readonly string[];
+    }>;
   };
   configurationForProject(projectId: string): {
     validateBundle(

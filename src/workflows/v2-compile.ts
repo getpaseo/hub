@@ -348,7 +348,9 @@ function toTriggerAgentConfig(agent: AgentSpecIR, provider: string): TriggerAgen
 }
 
 function isSupportedV2TriggerEvent(eventName: string): boolean {
-  return eventName === "manual.run" || eventName.startsWith("github.");
+  return (
+    eventName === "manual.run" || eventName === "workflow.call" || eventName.startsWith("github.")
+  );
 }
 
 function collectV2EventBindingIssues(
@@ -360,7 +362,7 @@ function collectV2EventBindingIssues(
     if (!isSupportedV2TriggerEvent(trigger.event)) {
       issues.push({
         path: ["on", index],
-        message: `"${trigger.event}" triggers are not supported in version: 2 workflows yet (supported: manual.run, github.*)`,
+        message: `"${trigger.event}" triggers are not supported in version: 2 workflows yet (supported: manual.run, workflow.call, github.*)`,
       });
       continue;
     }
@@ -375,17 +377,17 @@ function collectV2FilterIssues(
 ): void {
   const eventName = trigger.event;
   const filters = trigger.filters;
-  if (eventName === "manual.run") {
+  if (eventName === "manual.run" || eventName === "workflow.call") {
     if (trigger.connection !== undefined) {
       issues.push({
         path: ["on", index, "connection"],
-        message: "manual.run triggers do not accept connection",
+        message: `${eventName} triggers do not accept connection`,
       });
     }
     if (filters !== undefined && Object.keys(filters).length > 0) {
       issues.push({
         path: ["on", index, "filters"],
-        message: "manual.run triggers do not accept filters",
+        message: `${eventName} triggers do not accept filters`,
       });
     }
     return;

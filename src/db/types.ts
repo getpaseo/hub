@@ -755,7 +755,9 @@ export interface AcceptedTriggerRunRecord extends TriggerRunEvidence {
     | "succeeded"
     | "failed"
     | "timed_out"
+    | "skipped"
     | "cancelled";
+  finishOutcome: string | null;
   subjectKey: string | null;
   currentState: string | null;
   loopCounts: Readonly<Record<string, number>>;
@@ -1290,6 +1292,7 @@ export function isTerminalTriggerRunStatus(status: TriggerRunRecord["status"]): 
     status === "succeeded" ||
     status === "failed" ||
     status === "timed_out" ||
+    status === "skipped" ||
     status === "cancelled" ||
     status === "rejected"
   );
@@ -1473,6 +1476,10 @@ export interface Database {
   acceptLinearEvent(input: AcceptLinearEventInput): Promise<ProviderEventAcceptance>;
   persistManualEvent(input: PersistManualEventInput): Promise<ManualEventPersistence>;
   synchronizeGitHubInstallation<T>(installationId: number, operation: () => Promise<T>): Promise<T>;
+  synchronizeOrganizationTriggers<T>(
+    organizationId: string,
+    operation: () => Promise<T>,
+  ): Promise<T>;
   pendingGitHubInstallationSyncs(
     owner: GitHubInstallationSyncOwner,
   ): Promise<

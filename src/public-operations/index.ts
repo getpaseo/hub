@@ -54,7 +54,14 @@ export function createPublicOperations(
           capabilities,
           authorization.organizationId,
         ).validate(input.yaml);
-        return { status: "valid", name: trigger.name, valid: true };
+        return {
+          status: "valid",
+          name: trigger.name,
+          valid: true,
+          ...(trigger.warnings !== undefined && trigger.warnings.length > 0
+            ? { warnings: trigger.warnings }
+            : {}),
+        };
       } catch (error) {
         if (error instanceof TriggerDocumentError) {
           return { status: "invalid_trigger", issues: error.issues };
@@ -72,7 +79,17 @@ export function createPublicOperations(
           credentialId: authorization.credentialId,
           credentialKind: authorization.kind,
         });
-        return { status: "installed", ...installed, active: true };
+        return {
+          status: "installed",
+          triggerId: installed.triggerId,
+          name: installed.name,
+          revisionId: installed.revisionId,
+          version: installed.version,
+          active: true,
+          ...(installed.warnings !== undefined && installed.warnings.length > 0
+            ? { warnings: installed.warnings }
+            : {}),
+        };
       } catch (error) {
         if (error instanceof TriggerDocumentError) {
           return { status: "invalid_trigger", issues: error.issues };

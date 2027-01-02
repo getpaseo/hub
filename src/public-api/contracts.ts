@@ -26,7 +26,11 @@ export const TriggerYamlRequestSchema = z
   });
 
 export const ValidatedTriggerSchema = z
-  .object({ name: z.string(), valid: z.literal(true) })
+  .object({
+    name: z.string(),
+    valid: z.literal(true),
+    warnings: z.array(z.string()).optional(),
+  })
   .strict()
   .openapi("ValidatedTrigger");
 
@@ -37,6 +41,7 @@ export const InstalledTriggerSchema = z
     revisionId: z.string().uuid(),
     version: z.number().int().positive(),
     active: z.literal(true),
+    warnings: z.array(z.string()).optional(),
   })
   .strict()
   .openapi("InstalledTrigger");
@@ -312,6 +317,7 @@ export const DispatchedManualRunSchema = z
       "succeeded",
       "failed",
       "timed_out",
+      "skipped",
       "cancelled",
     ]),
   })

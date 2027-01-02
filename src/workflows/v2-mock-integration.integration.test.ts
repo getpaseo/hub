@@ -163,9 +163,9 @@ inputs:
   pr:
     type: string
     default: "123"
-subject:
-  key: "pr-\${{ inputs.pr }}"
-  on_conflict: ignore
+key: "pr-\${{ inputs.pr }}"
+on_conflict:
+  active: keep
 states:
   triage:
     kind: mock.step
@@ -177,7 +177,7 @@ states:
       ok:
         next: fix
       "*":
-        terminal: failed
+        finish: failed
   fix:
     kind: mock.step
     max_loops: 3
@@ -194,9 +194,9 @@ states:
       ok:
         next: wait_ci
       "*":
-        terminal: failed
+        finish: failed
     on_max_loops_exceeded:
-      terminal: failed
+      finish: failed
       reason: max_loops_exceeded
   wait_ci:
     kind: mock.wait
@@ -212,10 +212,10 @@ states:
       dirty_or_behind:
         next: fix
     on_timeout:
-      terminal: failed
+      finish: failed
       reason: ci_timed_out
     on_max_loops_exceeded:
-      terminal: failed
+      finish: failed
       reason: wait_loops_exceeded
   cooldown:
     kind: sleep
@@ -231,9 +231,9 @@ states:
         merged: true
     on:
       merged:
-        terminal: done
+        finish: success
       "*":
-        terminal: failed
+        finish: failed
 `;
 
 async function expectTriggerDocumentError(
@@ -515,7 +515,8 @@ states:
       github:
         connection: gh
     on:
-      "*": done
+      "*":
+        finish: success
 `;
       const authError = await expectTriggerDocumentError(fx.triggerStoreA.validate(badAuthYaml));
       assert.ok(

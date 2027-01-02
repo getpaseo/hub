@@ -65,7 +65,7 @@ states:
     prompt: "Implement using plan: \${{ steps.open_pr.outputs.summary }} (outcome=\${{ steps.open_pr.outcome }}, attempts=\${{ steps.open_pr.attempts }})"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 
 describe("Workflows v2 isolated runtime & version: 2 deploy (PGlite)", () => {
@@ -448,9 +448,9 @@ states:
       retry:
         next: fix
       ok:
-        terminal: done
+        finish: success
     on_max_loops_exceeded:
-      terminal: failed
+      finish: failed
       reason: max_loops_reached
 `;
       const { trigger: loopTrigger } = await fx.triggerStore.save({
@@ -518,17 +518,14 @@ states:
       );
 
       // 2. subject.key on_conflict policies: ignore, queue, cancel_previous
-      const makeSubjectYaml = (
-        name: string,
-        policy: "ignore" | "queue" | "cancel_previous",
-      ) => `version: 2
+      const makeSubjectYaml = (name: string, policy: "keep" | "queue" | "replace") => `version: 2
 name: ${name}
 on:
   - event: manual.run
     next: work
-subject:
-  key: "issue-\${{ event.issue_number }}"
-  on_conflict: ${policy}
+key: "issue-\${{ event.issue_number }}"
+on_conflict:
+  active: ${policy}
 states:
   work:
     kind: agent
@@ -537,15 +534,15 @@ states:
       cwd: /workspace/app
     agent:
       provider: codex
-    prompt: "Work on \${{ subject.key }}"
+    prompt: "Work on \${{ run.key }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 
-      // 2a. ignore
+      // 2a. keep
       const { trigger: ignoreTrigger } = await fx.triggerStore.save({
-        yaml: makeSubjectYaml("subj-ignore", "ignore"),
+        yaml: makeSubjectYaml("subj-ignore", "keep"),
         userId: fx.userId,
       });
       for (const deliveryId of ["ign-1", "ign-2"]) {
@@ -588,7 +585,7 @@ states:
       await v2Engine.processAvailable();
       const queuedList = await fx.database.workflows.listRuns({
         workflowId: "subj-queue",
-        subjectKey: "issue-77",
+        key: "issue-77",
       });
       assert.equal(queuedList.length, 2);
       assert.equal(queuedList[0]?.status, "running");
@@ -610,14 +607,14 @@ states:
       await v2Engine.processAvailable();
       const afterDequeue = await fx.database.workflows.listRuns({
         workflowId: "subj-queue",
-        subjectKey: "issue-77",
+        key: "issue-77",
       });
-      assert.equal(afterDequeue[0]?.status, "done");
+      assert.equal(afterDequeue[0]?.status, "succeeded");
       assert.equal(afterDequeue[1]?.status, "running");
 
-      // 2c. cancel_previous
+      // 2c. replace
       const { trigger: cancelTrigger } = await fx.triggerStore.save({
-        yaml: makeSubjectYaml("subj-cancel", "cancel_previous"),
+        yaml: makeSubjectYaml("subj-cancel", "replace"),
         userId: fx.userId,
       });
       const c1 = await fx.database.persistManualEvent({
@@ -652,7 +649,7 @@ states:
 
       const cancelRuns = await fx.database.workflows.listRuns({
         workflowId: "subj-cancel",
-        subjectKey: "issue-99",
+        key: "issue-99",
       });
       assert.equal(cancelRuns.length, 2);
       assert.equal(cancelRuns[0]?.status, "cancelled");
@@ -703,7 +700,7 @@ states:
     prompt: "hi"
     on:
       ok:
-        terminal: done
+        finish: success
 `),
         TriggerDocumentError,
       );
@@ -727,7 +724,7 @@ states:
     prompt: "hi"
     on:
       ok:
-        terminal: done
+        finish: success
 `),
         TriggerDocumentError,
       );
@@ -751,7 +748,7 @@ states:
     prompt: "hi"
     on:
       ok:
-        terminal: done
+        finish: success
 `),
         TriggerDocumentError,
       );
@@ -775,7 +772,7 @@ states:
     prompt: "hi"
     on:
       ok:
-        terminal: done
+        finish: success
 `),
         TriggerDocumentError,
       );
@@ -800,7 +797,7 @@ states:
     prompt: "hi"
     on:
       ok:
-        terminal: done
+        finish: success
 `),
           TriggerDocumentError,
         );
@@ -830,7 +827,7 @@ states:
     prompt: "hi"
     on:
       ok:
-        terminal: done
+        finish: success
 `),
         TriggerDocumentError,
       );
@@ -856,7 +853,7 @@ states:
     prompt: "hi"
     on:
       ok:
-        terminal: done
+        finish: success
 `),
         TriggerDocumentError,
       );
@@ -878,7 +875,7 @@ states:
     prompt: "hi"
     on:
       ok:
-        terminal: done
+        finish: success
 `);
       } catch (error) {
         missingProviderError = error;
@@ -912,7 +909,7 @@ states:
     prompt: "hi"
     on:
       ok:
-        terminal: done
+        finish: success
 `);
       } catch (error) {
         badContinuationError = error;
@@ -966,7 +963,7 @@ states:
     prompt: "Should not run"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
       await assert.rejects(
         () => fx.triggerStore.save({ yaml: closedByDefaultYaml, userId: fx.userId }),
@@ -995,7 +992,7 @@ states:
     prompt: "Triage issue #\${{ event.issue.number }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 
       const { trigger } = await fx.triggerStore.save({
@@ -1129,7 +1126,7 @@ states:
     prompt: "Triage issue #\${{ event.issue.number }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
       const { trigger } = await fx.triggerStore.save({
         yaml: ownerOnlyYaml,
@@ -1223,9 +1220,9 @@ name: live-cancel-v2
 on:
   - event: manual.run
     next: work
-subject:
-  key: "pr-\${{ event.pr_number }}"
-  on_conflict: cancel_previous
+key: "pr-\${{ event.pr_number }}"
+on_conflict:
+  active: replace
 states:
   work:
     kind: agent
@@ -1234,10 +1231,10 @@ states:
       cwd: /workspace/app
     agent:
       provider: codex
-    prompt: "Work on \${{ subject.key }}"
+    prompt: "Work on \${{ run.key }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
       const { trigger } = await fx.triggerStore.save({ yaml: cancelYaml, userId: fx.userId });
 
@@ -1373,9 +1370,9 @@ name: replay-safe-v2
 on:
   - event: manual.run
     next: work
-subject:
-  key: "issue-\${{ event.issue_number }}"
-  on_conflict: cancel_previous
+key: "issue-\${{ event.issue_number }}"
+on_conflict:
+  active: replace
 states:
   work:
     kind: agent
@@ -1384,10 +1381,10 @@ states:
       cwd: /workspace/app
     agent:
       provider: codex
-    prompt: "Work on \${{ subject.key }}"
+    prompt: "Work on \${{ run.key }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
       const { trigger } = await fx.triggerStore.save({ yaml: cancelYaml, userId: fx.userId });
 
@@ -1440,9 +1437,9 @@ name: cas-guard-v2
 on:
   - event: manual.run
     next: step_a
-subject:
-  key: "issue-\${{ event.issue_number }}"
-  on_conflict: cancel_previous
+key: "issue-\${{ event.issue_number }}"
+on_conflict:
+  active: replace
 states:
   step_a:
     kind: agent
@@ -1465,7 +1462,7 @@ states:
     prompt: "Step B"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
       const { trigger } = await fx.triggerStore.save({ yaml: cancelYaml, userId: fx.userId });
 
@@ -1509,30 +1506,32 @@ states:
       assert.equal(ev2.status, "accepted");
       await handler(ev2.event);
 
-      // Simulate a racing worker calling completeStepAttempt and transitionRun on the now-cancelled Run 1.
+      // Simulate a racing worker calling settleStepAttempt and transitionState on the now-cancelled Run 1.
       const store = fx.database.workflowStore({
         organizationId: fx.organizationId,
         projectId: trigger.runtimeProjectId,
         configurationRevisionId: run1.configurationRevisionId,
       });
-      const afterComplete = await store.completeStepAttempt({
+      const afterComplete = await store.settleStepAttempt({
         runId: run1.id,
         attemptId: step1.id,
-        status: "completed",
-        outcome: "ok",
-        output: {},
+        attempt: { status: "completed", outcome: "ok", output: {} },
+        next: { kind: "continue", stateId: "step_b" },
         now: currentTime,
       });
-      assert.equal(afterComplete.status, "cancelled");
+      assert.equal(afterComplete, undefined);
 
-      const afterTransition = await store.transitionRun({
+      const afterTransition = await store.transitionState({
         runId: run1.id,
-        status: "running",
-        currentState: "step_b",
+        expectedStatus: ["running", "waiting"],
+        next: { kind: "continue", stateId: "step_b" },
         now: currentTime,
       });
-      assert.equal(afterTransition.status, "cancelled");
-      assert.equal(afterTransition.currentState, "step_a");
+      assert.equal(afterTransition, undefined);
+
+      const reloadedRun1 = await store.loadRun(run1.id);
+      assert.equal(reloadedRun1?.status, "cancelled");
+      assert.equal(reloadedRun1?.currentState, "step_a");
 
       // Step row itself remained cancelled (not overwritten to succeeded).
       const finalStep1 = await fx.database.findWorkflowStepRunById(step1.id);
@@ -1550,9 +1549,9 @@ name: deadline-dequeue-v2
 on:
   - event: manual.run
     next: work
-subject:
-  key: "issue-\${{ event.issue_number }}"
-  on_conflict: queue
+key: "issue-\${{ event.issue_number }}"
+on_conflict:
+  active: queue
 states:
   work:
     kind: agent
@@ -1564,7 +1563,7 @@ states:
     prompt: "Work on \${{ event.tag }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
       const { trigger } = await fx.triggerStore.save({ yaml: queueYaml, userId: fx.userId });
 
@@ -1679,9 +1678,9 @@ inputs:
     default: false
 values:
   issue: "\${{ inputs.issue_number }}"
-subject:
-  key: "issue-\${{ values.issue }}"
-  on_conflict: ignore
+key: "issue-\${{ values.issue }}"
+on_conflict:
+  active: keep
 states:
   triage:
     kind: agent
@@ -1690,10 +1689,10 @@ states:
       cwd: /workspace/app
     agent:
       provider: codex
-    prompt: "#\${{ inputs.issue_number }} (\${{ values.issue }}) \${{ subject.key }} dry_run=\${{ inputs.dry_run }} text=\${{ paseo.prompt }}"
+    prompt: "#\${{ inputs.issue_number }} (\${{ values.issue }}) \${{ run.key }} dry_run=\${{ inputs.dry_run }} text=\${{ paseo.prompt }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 
     async function dispatchManualRun(input: unknown) {
@@ -1821,7 +1820,7 @@ states:
     prompt: "Triage issue #\${{ event.issue.number }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
     const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
     const createdReactions: Parameters<GitHubReactionClient["createReaction"]>[0][] = [];

@@ -26,9 +26,9 @@ name: auth-v2
 on:
   - event: manual.run
     next: work
-subject:
-  key: "pr-\${{ event.pr_number }}"
-  on_conflict: cancel_previous
+key: "pr-\${{ event.pr_number }}"
+on_conflict:
+  active: replace
 states:
   work:
     kind: agent
@@ -43,10 +43,10 @@ states:
           contents: write
     agent:
       provider: codex
-    prompt: "Work on \${{ subject.key }}"
+    prompt: "Work on \${{ run.key }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 
 async function createFixture(options?: Parameters<typeof createWorkflowV2Fixture>[0]) {

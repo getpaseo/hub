@@ -36,6 +36,7 @@ export const RUN_STATUSES = [
   "waiting",
   "paused",
   "succeeded",
+  "skipped",
   "failed",
   "timed_out",
   "cancelled",

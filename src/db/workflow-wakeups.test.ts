@@ -62,8 +62,7 @@ async function createPgHarness(): Promise<WakeupHarness> {
     .acceptRun({
       workflowId: "wakeup-test",
       initialState: "done",
-      subjectData: {},
-      onConflict: "ignore",
+      onConflict: { active: "keep", success: "replace" },
       inputs: {},
       now: T0,
     });
@@ -309,8 +308,7 @@ describe("MemoryDatabase.rescheduleWorkflowRun", () => {
         .acceptRun({
           workflowId: "wakeup-memory",
           initialState: "done",
-          subjectData: {},
-          onConflict: "ignore",
+          onConflict: { active: "keep", success: "replace" },
           inputs: {},
           now: T0,
         });

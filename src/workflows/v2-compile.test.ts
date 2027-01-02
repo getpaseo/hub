@@ -26,7 +26,7 @@ states:
     prompt: "Check PR"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 }
 
@@ -40,9 +40,9 @@ function getPrYaml(options: { input?: string; outcomes?: string } = {}): string 
     options.outcomes ??
     `    on:
       found:
-        terminal: done
+        finish: success
       not_found:
-        terminal: done`;
+        finish: success`;
   return `
 version: 2
 name: fetch_pr
@@ -117,7 +117,7 @@ describe("compileWorkflowV2Document (draft filter & github.get_pr)", () => {
           getPrYaml({
             outcomes: `    on:
       missing:
-        terminal: done`,
+        finish: success`,
           }),
         ),
       TriggerDocumentError,

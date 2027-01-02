@@ -163,7 +163,7 @@ states:
     prompt: "triage:#\${{ event.issue.number }}"
     on:
       ok:
-        terminal: done
+        finish: success
   diagnose:
     kind: agent
     target:
@@ -174,7 +174,7 @@ states:
     prompt: "diagnose:#\${{ event.issue.number ?? 'manual' }}"
     on:
       ok:
-        terminal: done
+        finish: success
   fix:
     kind: agent
     target:
@@ -185,7 +185,7 @@ states:
     prompt: "fix:#\${{ event.issue.number }}"
     on:
       ok:
-        terminal: done
+        finish: success
   fallback:
     kind: agent
     target:
@@ -196,7 +196,7 @@ states:
     prompt: "fallback:#\${{ event.issue.number }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 
 describe("Workflows v2 multi-trigger (PGlite)", () => {
@@ -238,7 +238,7 @@ states:
     prompt: "Triage"
     on:
       ok:
-        terminal: done
+        finish: success
   diagnose:
     kind: agent
     target:
@@ -249,7 +249,7 @@ states:
     prompt: "Diagnose"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 
     const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
@@ -321,7 +321,7 @@ states:
     prompt: "Work"
     on:
       ok:
-        terminal: done
+        finish: success
 `);
     assert.ok(
       mapError.issues.some(
@@ -347,7 +347,7 @@ states:
     prompt: "Work"
     on:
       ok:
-        terminal: done
+        finish: success
 `);
     assert.ok(hasPath(emptyError, ["on"]));
 
@@ -374,7 +374,7 @@ states:
     prompt: "Work"
     on:
       ok:
-        terminal: done
+        finish: success
 `);
     assert.ok(hasPath(badNextError, ["on", 1, "next"]));
 
@@ -401,7 +401,7 @@ states:
     prompt: "Work"
     on:
       ok:
-        terminal: done
+        finish: success
 `);
     assert.ok(hasPath(badRepoError, ["on", 1, "filters", "repo"]));
 
@@ -424,7 +424,7 @@ states:
     prompt: "Work"
     on:
       ok:
-        terminal: done
+        finish: success
 `);
     assert.ok(
       dupManualError.issues.some((issue) => {
@@ -457,7 +457,7 @@ states:
     prompt: "Deploy"
     on:
       ok:
-        terminal: done
+        finish: success
   preview:
     kind: agent
     target:
@@ -468,7 +468,7 @@ states:
     prompt: "Preview"
     on:
       ok:
-        terminal: done
+        finish: success
 `);
     assert.ok(hasPath(manualConnectionError, ["on", 0, "connection"]));
   });
@@ -503,7 +503,7 @@ states:
     prompt: "Work"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
     const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
 
@@ -708,7 +708,7 @@ states:
     prompt: "Triage"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
     const { trigger } = await fx.triggerStore.save({ yaml, userId: fx.userId });
     const activeRevision = await fx.database.findActiveProjectConfiguration(
@@ -745,7 +745,7 @@ states:
     const fx = await createWorkflowV2Fixture();
     const { installationId, repositoryId } = await connectGitHub(fx);
 
-    const makeYaml = (name: string, policy: "ignore" | "queue" | "cancel_previous") => `version: 2
+    const makeYaml = (name: string, policy: "keep" | "queue" | "replace") => `version: 2
 name: ${name}
 on:
   - event: github.issue_created
@@ -761,9 +761,9 @@ on:
       label: factory-v2
       from_users: [boudra]
     next: diagnose
-subject:
-  key: "issue-\${{ event.issue.number }}"
-  on_conflict: ${policy}
+key: "issue-\${{ event.issue.number }}"
+on_conflict:
+  active: ${policy}
 states:
   triage:
     kind: agent
@@ -775,7 +775,7 @@ states:
     prompt: "triage:#\${{ event.issue.number }}"
     on:
       ok:
-        terminal: done
+        finish: success
   diagnose:
     kind: agent
     target:
@@ -786,7 +786,7 @@ states:
     prompt: "diagnose:#\${{ event.issue.number }}"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
 
     const now = new Date("2026-12-30T10:00:00.000Z");
@@ -861,7 +861,7 @@ states:
 
     // Ignore: second event does not create a run.
     const ignored = await fx.triggerStore.save({
-      yaml: makeYaml("conflict-ignore", "ignore"),
+      yaml: makeYaml("conflict-ignore", "keep"),
       userId: fx.userId,
     });
     const i1 = await deliverGitHubIssueEvent({
@@ -900,7 +900,7 @@ states:
 
     // cancel_previous: second run cancels the first and starts at diagnose.
     const cancelling = await fx.triggerStore.save({
-      yaml: makeYaml("conflict-cancel", "cancel_previous"),
+      yaml: makeYaml("conflict-cancel", "replace"),
       userId: fx.userId,
     });
     const c1 = await deliverGitHubIssueEvent({
@@ -982,7 +982,7 @@ states:
     prompt: "Triage"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
     const { trigger: v2Trigger } = await fx.triggerStore.save({ yaml: v2Yaml, userId: fx.userId });
     const v2Rev = await fx.triggerStore.activeRevision(v2Trigger);
@@ -1025,7 +1025,7 @@ states:
     prompt: "Work"
     on:
       ok:
-        terminal: done
+        finish: success
 `;
     await fx.triggerStore.save({ yaml: modernYaml, userId: fx.userId });
 

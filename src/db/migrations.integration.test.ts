@@ -315,7 +315,7 @@ describe("database migration application", () => {
     assert.deepEqual(after, before);
     assert.deepEqual(await historicalShape(fixture.url), {
       authTables: 7,
-      drizzleMigrations: 58,
+      drizzleMigrations: 59,
       legacyArtifacts: null,
       legacyOperatorPrincipals: null,
       bootstrapOrganizationId: fixture.organizationId,
@@ -1560,7 +1560,7 @@ describe("database migration application", () => {
          values ('${v2TriggerId}', '${orgId}', 'new-v2', true, 'workflow_v2', '${projectId}')`,
       );
 
-      // New workflow_waits, workflow_gates, and workflow_outputs tables exist.
+      // workflow_waits and workflow_gates exist; unused workflow_outputs was dropped in 0058.
       const tables = await poolQuery<{ table_name: string }>(
         url,
         `select table_name from information_schema.tables
@@ -1570,7 +1570,18 @@ describe("database migration application", () => {
       );
       assert.deepEqual(
         tables.rows.map((r) => r.table_name),
-        ["workflow_gates", "workflow_outputs", "workflow_waits"],
+        ["workflow_gates", "workflow_waits"],
+      );
+
+      // trigger_runs accepts 'skipped' and records finish_outcome.
+      const skippedRunId = "60000000-0000-4000-8000-000000000009";
+      await poolQuery(
+        url,
+        `insert into trigger_runs
+           (id, organization_id, project_id, configuration_revision_id, provider_event_receipt_id,
+            configured_trigger_name, workflow_version, outcome, status, finish_outcome, prompt, deadline_at)
+         values ('${skippedRunId}', '${orgId}', '${projectId}', '${revisionId}', '${receiptId}',
+                 'new-v2', 2, 'accepted', 'skipped', 'draft_pr', '', now() + interval '1 hour')`,
       );
     } finally {
       await database.close();
