@@ -797,62 +797,10 @@ states:
       `expected rename warning for wf_a calling wf_b, got: ${JSON.stringify(renamedCallee)}`,
     );
 
-    // 8. Exercise real HTTP POST /api/v1/triggers/validate and /api/v1/triggers/install through
-    // createHubApplication to verify warnings are wired end-to-end across app.ts and public-api.
-    const { trigger: callerTrigger } = await hub.triggerStore.save({
-      yaml: ISSUE_CALLER_YAML,
-      userId: hub.fx.userId,
-    });
-    const apiKeys = new OrganizationApiKeys(hub.fx.runtime, hub.fx.locks);
-    const cliCredentials = new OrganizationCliCredentials(hub.fx.runtime);
-    const authenticator = new PublicCredentialAuthenticator(apiKeys, cliCredentials);
-    const key = await apiKeys.create(hub.fx.organizationId, hub.fx.userId, "comp-key", [
-      "configuration:validate",
-      "configuration:install",
-      "runs:dispatch",
-    ]);
-    const app = createHubApplication({
-      database: hub.fx.database,
-      entitlements: hub.fx.entitlements,
-      enableTestWorkflowIntegration: true,
-      publicApi: { status: "enabled", authenticator },
-    });
-    await app.hub.start();
-    onTestFinished(() => app.hub.stop());
-    const postPublic = (path: string, body: unknown) =>
-      app.publicApi.handle(
-        new Request(`https://hub.test${path}`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${key.secret}`,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify(body),
-        }),
-      );
-
-    const warnYaml = wfB.replace("outcome: ok", "outcome: changed_ok");
-    const validateRes = await postPublic("/api/v1/triggers/validate", { yaml: warnYaml });
-    assert.equal(validateRes.status, 200, await validateRes.clone().text());
-    const validatedBody = ValidatedTriggerSchema.parse(await validateRes.json());
-    assert.ok(
-      validatedBody.warnings?.some((w) => w.includes("wf_a") && w.includes("changed_ok")),
-      `expected caller warning from /api/v1/triggers/validate, got: ${JSON.stringify(validatedBody)}`,
-    );
-
-    const installRes = await postPublic("/api/v1/triggers/install", { yaml: warnYaml });
-    assert.equal(installRes.status, 201, await installRes.clone().text());
-    const installedBody = InstalledTriggerSchema.parse(await installRes.json());
-    assert.ok(
-      installedBody.warnings?.some((w) => w.includes("wf_a") && w.includes("changed_ok")),
-      `expected caller warning from /api/v1/triggers/install, got: ${JSON.stringify(installedBody)}`,
-    );
-
-    // 9. Manual run trigger.inputs mapping is owned solely by resolveWorkflowStart:
+    // 8. Manual run trigger.inputs mapping is owned solely by resolveWorkflowStart:
     // - CLI omitted flag lets trigger.inputs mapping win over declared default
     // - explicit CLI override wins over trigger.inputs mapping
     // - missing mapping value falls back to declared default
-    // - invalid object or mapped inputs return HTTP 400 invalid_input (never retryable 409)
     const mappedChoiceYaml = `version: 2
 name: mapped_choice_wf
 on:
@@ -879,7 +827,7 @@ states:
       userId: hub.fx.userId,
     });
 
-    // 9a. CLI omitted flag -> uses trigger.inputs mapping ("gold"), NOT declared default ("silver").
+    // 8a. CLI omitted flag -> uses trigger.inputs mapping ("gold"), NOT declared default ("silver").
     const cliMapped = await hub.fx.database.persistManualEvent({
       organizationId: hub.fx.organizationId,
       projectId: mappedTrigger.runtimeProjectId,
@@ -898,7 +846,7 @@ states:
     assert.equal(cliMappedRun.status, "succeeded");
     assert.deepEqual(cliMappedRun.inputs, { tier: "gold" });
 
-    // 9b. Explicit CLI flag ("tier=silver") overrides trigger.inputs mapping ("gold").
+    // 8b. Explicit CLI flag ("tier=silver") overrides trigger.inputs mapping ("gold").
     const cliOverride = await hub.fx.database.persistManualEvent({
       organizationId: hub.fx.organizationId,
       projectId: mappedTrigger.runtimeProjectId,
@@ -917,7 +865,7 @@ states:
     assert.equal(cliOverrideRun.status, "skipped");
     assert.deepEqual(cliOverrideRun.inputs, { tier: "silver" });
 
-    // 9c. Missing mapping value (event.actor omitted -> null) falls back to declared default ("silver").
+    // 8c. Missing mapping value (event.actor omitted -> null) falls back to declared default ("silver").
     const cliFallback = await hub.fx.database.persistManualEvent({
       organizationId: hub.fx.organizationId,
       projectId: mappedTrigger.runtimeProjectId,
@@ -936,39 +884,94 @@ states:
     assert.equal(cliFallbackRun.status, "skipped");
     assert.deepEqual(cliFallbackRun.inputs, { tier: "silver" });
 
-    // 9d. HTTP POST /api/v1/manual-runs returns 400 invalid_input for both invalid object input
-    // and invalid mapped input (never a retryable 409 dispatch_conflict), and replays stay 400.
-    const badObjectRes = await postPublic("/api/v1/manual-runs", {
-      projectSlug: "ignored",
-      trigger: "mapped_choice_wf",
-      actor: "gold",
-      deliveryKey: "http-bad-object-input",
-      input: { tier: "bronze" },
+    // 9. Exercise real HTTP POST /api/v1/triggers/{validate,install} and /api/v1/manual-runs
+    // through createHubApplication, scoping app.hub's lifecycle strictly to the HTTP requests so
+    // its background worker never competes with fixture-driven hub.v2Engine runs.
+    const { trigger: callerTrigger } = await hub.triggerStore.save({
+      yaml: ISSUE_CALLER_YAML,
+      userId: hub.fx.userId,
     });
-    assert.equal(badObjectRes.status, 400, await badObjectRes.clone().text());
-    const badObjectProblem = ProblemSchema.parse(await badObjectRes.json());
-    assert.equal(badObjectProblem.code, "invalid_input");
+    const apiKeys = new OrganizationApiKeys(hub.fx.runtime, hub.fx.locks);
+    const cliCredentials = new OrganizationCliCredentials(hub.fx.runtime);
+    const authenticator = new PublicCredentialAuthenticator(apiKeys, cliCredentials);
+    const key = await apiKeys.create(hub.fx.organizationId, hub.fx.userId, "comp-key", [
+      "configuration:validate",
+      "configuration:install",
+      "runs:dispatch",
+    ]);
+    const app = createHubApplication({
+      database: hub.fx.database,
+      entitlements: hub.fx.entitlements,
+      enableTestWorkflowIntegration: true,
+      publicApi: { status: "enabled", authenticator },
+    });
+    const postPublic = (path: string, body: unknown) =>
+      app.publicApi.handle(
+        new Request(`https://hub.test${path}`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${key.secret}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+        }),
+      );
 
-    const badMappedRes = await postPublic("/api/v1/manual-runs", {
-      projectSlug: "ignored",
-      trigger: "mapped_choice_wf",
-      actor: "bronze",
-      deliveryKey: "http-bad-mapped-input",
-      input: {},
-    });
-    assert.equal(badMappedRes.status, 400, await badMappedRes.clone().text());
-    const badMappedProblem = ProblemSchema.parse(await badMappedRes.json());
-    assert.equal(badMappedProblem.code, "invalid_input");
+    await app.hub.start();
+    try {
+      const warnYaml = wfB.replace("outcome: ok", "outcome: changed_ok");
+      const validateRes = await postPublic("/api/v1/triggers/validate", { yaml: warnYaml });
+      assert.equal(validateRes.status, 200, await validateRes.clone().text());
+      const validatedBody = ValidatedTriggerSchema.parse(await validateRes.json());
+      assert.ok(
+        validatedBody.warnings?.some((w) => w.includes("wf_a") && w.includes("changed_ok")),
+        `expected caller warning from /api/v1/triggers/validate, got: ${JSON.stringify(validatedBody)}`,
+      );
 
-    const badMappedReplay = await postPublic("/api/v1/manual-runs", {
-      projectSlug: "ignored",
-      trigger: "mapped_choice_wf",
-      actor: "bronze",
-      deliveryKey: "http-bad-mapped-input",
-      input: {},
-    });
-    assert.equal(badMappedReplay.status, 400, await badMappedReplay.clone().text());
-    assert.equal(ProblemSchema.parse(await badMappedReplay.json()).code, "invalid_input");
+      const installRes = await postPublic("/api/v1/triggers/install", { yaml: warnYaml });
+      assert.equal(installRes.status, 201, await installRes.clone().text());
+      const installedBody = InstalledTriggerSchema.parse(await installRes.json());
+      assert.ok(
+        installedBody.warnings?.some((w) => w.includes("wf_a") && w.includes("changed_ok")),
+        `expected caller warning from /api/v1/triggers/install, got: ${JSON.stringify(installedBody)}`,
+      );
+
+      // Invalid object or mapped inputs return HTTP 400 invalid_input (never retryable 409) and
+      // replays stay 400.
+      const badObjectRes = await postPublic("/api/v1/manual-runs", {
+        projectSlug: "ignored",
+        trigger: "mapped_choice_wf",
+        actor: "gold",
+        deliveryKey: "http-bad-object-input",
+        input: { tier: "bronze" },
+      });
+      assert.equal(badObjectRes.status, 400, await badObjectRes.clone().text());
+      const badObjectProblem = ProblemSchema.parse(await badObjectRes.json());
+      assert.equal(badObjectProblem.code, "invalid_input");
+
+      const badMappedRes = await postPublic("/api/v1/manual-runs", {
+        projectSlug: "ignored",
+        trigger: "mapped_choice_wf",
+        actor: "bronze",
+        deliveryKey: "http-bad-mapped-input",
+        input: {},
+      });
+      assert.equal(badMappedRes.status, 400, await badMappedRes.clone().text());
+      const badMappedProblem = ProblemSchema.parse(await badMappedRes.json());
+      assert.equal(badMappedProblem.code, "invalid_input");
+
+      const badMappedReplay = await postPublic("/api/v1/manual-runs", {
+        projectSlug: "ignored",
+        trigger: "mapped_choice_wf",
+        actor: "bronze",
+        deliveryKey: "http-bad-mapped-input",
+        input: {},
+      });
+      assert.equal(badMappedReplay.status, 400, await badMappedReplay.clone().text());
+      assert.equal(ProblemSchema.parse(await badMappedReplay.json()).code, "invalid_input");
+    } finally {
+      await app.hub.stop();
+    }
 
     // Trigger a skipped run and verify Activity repository lists & counts it as `skipped` (not failed).
     await hub.triggerStore.save({
