@@ -17,12 +17,7 @@ import {
   type WorkflowStore,
   WorkflowValidationError,
 } from "@getpaseo/workflows";
-import {
-  evaluateExpression,
-  validateWorkflowIR,
-  type ExpressionContext,
-  type TriggerIR,
-} from "@getpaseo/workflows/ir";
+import { validateWorkflowIR, type TriggerIR } from "@getpaseo/workflows/ir";
 import type { Logger } from "pino";
 import { NormalizedGitHubEventSchema, type NormalizedGitHubEvent } from "../auth/github-events.js";
 import type { JsonValue } from "../config/compiler.js";
@@ -50,9 +45,7 @@ import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import {
   parseInvocation,
   type InvocationInputDefinitions,
-  type InvocationInputs,
   type InvocationParseResult,
-  type InvocationRejection,
 } from "../triggers/invocation.js";
 import { classifyGitHubEvent } from "../triggers/github/classification.js";
 import { matchTriggers } from "../triggers/github/match.js";
@@ -356,7 +349,7 @@ export class WorkflowV2Engine {
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
-    const invocation = resolveManualInvocation(workflowIr, trigger, normalized, payload["input"]);
+    const invocation = resolveManualInvocation(workflowIr, trigger, payload["input"]);
     const triggerContext = {
       provider: "manual" as const,
       deliveryId: event.deliveryId,
@@ -1408,128 +1401,32 @@ type ManualInvocation =
   | Extract<InvocationParseResult, { status: "rejected" }>;
 
 /**
- * Reads and validates a manual run's `input`: an object from a direct API caller, or the
- * invocation string `paseo hub run` sends (`name=value` flags followed by free text), then
- * merges any `trigger.inputs` mappings and validates declared inputs directly into structured
- * `InvocationRejection` records without parsing `WorkflowStartError` wording.
+ * Reads a manual run's `input`: direct API objects pass straight through to
+ * `@getpaseo/workflows`'s `resolveWorkflowStart`, which owns `trigger.inputs` mappings, defaults,
+ * and input validation. CLI invocation strings (`name=value` flags followed by free text) are
+ * parsed with Hub's shared `parseInvocation`, deferring `required` checks for inputs mapped by
+ * `trigger.inputs` so `resolveWorkflowStart` remains the single owner of trigger mappings.
  */
 function resolveManualInvocation(
   workflow: WorkflowIR,
   trigger: TriggerIR,
-  event: NormalizedIntegrationEvent,
   input: unknown,
 ): ManualInvocation {
-  const triggerInputs = trigger.inputs;
-  let provided: Record<string, WorkflowJsonValue>;
-  let prompt: string | undefined;
-
   if (isRecord(input)) {
-    provided = toWorkflowJsonObject(input);
-  } else {
-    const rawPrompt = typeof input === "string" ? input : "";
-    const parseDefs: Record<string, InvocationInputDefinitions[string]> = {};
-    for (const [name, spec] of Object.entries(workflow.inputs ?? {})) {
-      const mappedByTrigger = triggerInputs !== undefined && Object.hasOwn(triggerInputs, name);
-      parseDefs[name] = mappedByTrigger ? { ...spec, required: false } : spec;
-    }
-    const parsed = parseInvocation(rawPrompt, parseDefs);
-    if (parsed.status === "rejected") return parsed;
-    provided = { ...parsed.inputs };
-    prompt = parsed.prompt;
-  }
-
-  const effectiveEvent = prompt === undefined ? event : { ...event, prompt };
-  const merged = mergeManualTriggerInputs(workflow, triggerInputs, effectiveEvent, provided);
-  const rejection = validateDeclaredManualInputs(workflow, merged);
-  if (rejection !== undefined) {
     return {
-      status: "rejected",
-      prompt: prompt ?? "",
-      inputs: toPrimitiveInputs(merged),
-      reason: rejection.code,
-      rejection,
+      status: "accepted",
+      inputs: toWorkflowJsonObject(input),
     };
   }
-
-  return prompt === undefined
-    ? { status: "accepted", inputs: merged }
-    : { status: "accepted", inputs: merged, prompt };
-}
-
-function mergeManualTriggerInputs(
-  workflow: WorkflowIR,
-  triggerInputs: TriggerIR["inputs"],
-  event: NormalizedIntegrationEvent,
-  provided: Record<string, WorkflowJsonValue>,
-): Record<string, WorkflowJsonValue> {
-  if (triggerInputs === undefined) return { ...provided };
-  const mapped: Record<string, WorkflowJsonValue> = {};
-  const ctx: ExpressionContext = {
-    event: event.payload,
-    prompt: event.prompt ?? "",
-    inputs: provided,
-    run: { key: null },
-    steps: {},
-    gate: { choice: null, note: null, actor: null },
-    values: workflow.values ?? {},
-    executionId: null,
-  };
-  for (const [name, expr] of Object.entries(triggerInputs)) {
-    if (Object.hasOwn(provided, name)) continue;
-    try {
-      const value = evaluateExpression(expr, ctx);
-      if (value !== null) mapped[name] = value;
-    } catch {
-      // Leave expression evaluation failures for resolveWorkflowStart to surface cleanly.
-    }
-  }
-  return { ...mapped, ...provided };
-}
-
-function validateDeclaredManualInputs(
-  workflow: WorkflowIR,
-  inputs: Record<string, WorkflowJsonValue>,
-): InvocationRejection | undefined {
+  const triggerInputs = trigger.inputs;
+  const parseDefs: Record<string, InvocationInputDefinitions[string]> = {};
   for (const [name, spec] of Object.entries(workflow.inputs ?? {})) {
-    const hasValue =
-      Object.hasOwn(inputs, name) && inputs[name] !== null && inputs[name] !== undefined;
-    const value = hasValue ? inputs[name] : spec.default;
-    if (spec.required === true && (value === undefined || value === null)) {
-      return { code: "missing_required", inputName: name };
-    }
-    if (value === undefined || value === null) continue;
-    if (typeof value !== spec.type) {
-      return { code: "invalid_type", inputName: name, expectedType: spec.type };
-    }
-    if (
-      (typeof value === "string" || typeof value === "number" || typeof value === "boolean") &&
-      spec.choices !== undefined &&
-      !spec.choices.some((choice) => choice === value)
-    ) {
-      return {
-        code: "invalid_choice",
-        inputName: name,
-        value,
-        choices: spec.choices,
-      };
-    }
+    const mappedByTrigger = triggerInputs !== undefined && Object.hasOwn(triggerInputs, name);
+    parseDefs[name] = mappedByTrigger ? { ...spec, required: false } : spec;
   }
-  return undefined;
-}
-
-function toPrimitiveInputs(inputs: Readonly<Record<string, WorkflowJsonValue>>): InvocationInputs {
-  const out: Record<string, string | number | boolean | null> = {};
-  for (const [name, value] of Object.entries(inputs)) {
-    if (
-      typeof value === "string" ||
-      typeof value === "number" ||
-      typeof value === "boolean" ||
-      value === null
-    ) {
-      out[name] = value;
-    }
-  }
-  return out;
+  const parsed = parseInvocation(typeof input === "string" ? input : "", parseDefs);
+  if (parsed.status === "rejected") return parsed;
+  return { status: "accepted", inputs: parsed.inputs, prompt: parsed.prompt };
 }
 
 function readExecutionOutput(result: unknown): Record<string, JsonValue> | undefined {

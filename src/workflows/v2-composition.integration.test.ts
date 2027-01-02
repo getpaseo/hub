@@ -841,7 +841,8 @@ states:
       `expected caller warning from /api/v1/triggers/install, got: ${JSON.stringify(installedBody)}`,
     );
 
-    // 9. Manual run with invalid choice supplied by trigger.inputs produces structured invalid_choice.
+    // 9. Manual run trigger.inputs mapping is owned solely by resolveWorkflowStart: valid mapped
+    // choice starts cleanly with the mapped input, while invalid mapped choice refuses start.
     const mappedChoiceYaml = `version: 2
 name: mapped_choice_wf
 on:
@@ -858,15 +859,33 @@ states:
   done_step:
     kind: branch
     cases:
-      - if: "false"
-        finish: failed
+      - if: "inputs.tier == 'gold'"
+        finish: success
     else:
-      finish: success
+      finish: skipped
 `;
     const { trigger: mappedTrigger } = await hub.triggerStore.save({
       yaml: mappedChoiceYaml,
       userId: hub.fx.userId,
     });
+    const goodManual = await hub.fx.database.persistManualEvent({
+      organizationId: hub.fx.organizationId,
+      projectId: mappedTrigger.runtimeProjectId,
+      deliveryId: "manual-mapped-good-choice",
+      source: "manual.run",
+      payload: { trigger: "mapped_choice_wf", tier: "gold" },
+      receivedAt: hub.world.now,
+    });
+    assert.equal(goodManual.status, "accepted");
+    await hub.handler(goodManual.event);
+    await hub.v2Engine.processAvailable();
+    const [acceptedMapped] = await hub.fx.database.findTriggerRunsByProviderEventReceiptId(
+      goodManual.event.providerEventReceiptId,
+    );
+    assert.equal(acceptedMapped?.outcome, "accepted");
+    assert.equal(acceptedMapped.status, "succeeded");
+    assert.deepEqual(acceptedMapped.inputs, { tier: "gold" });
+
     const badManual = await hub.fx.database.persistManualEvent({
       organizationId: hub.fx.organizationId,
       projectId: mappedTrigger.runtimeProjectId,
@@ -877,16 +896,10 @@ states:
     });
     assert.equal(badManual.status, "accepted");
     await hub.handler(badManual.event);
-    const [rejectedRun] = await hub.fx.database.findTriggerRunsByProviderEventReceiptId(
+    const badRuns = await hub.fx.database.findTriggerRunsByProviderEventReceiptId(
       badManual.event.providerEventReceiptId,
     );
-    assert.equal(rejectedRun?.outcome, "rejected");
-    assert.deepEqual(rejectedRun.rejection, {
-      code: "invalid_choice",
-      inputName: "tier",
-      value: "bronze",
-      choices: ["gold", "silver"],
-    });
+    assert.equal(badRuns.length, 0);
 
     // Trigger a skipped run and verify Activity repository lists & counts it as `skipped` (not failed).
     await hub.triggerStore.save({
