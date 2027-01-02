@@ -1340,6 +1340,28 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
     callerStep: WorkflowStepRunRecord,
     target: AcceptWorkflowRunInput,
   ): ResolvedMemoryTargetScope {
+    const triggerContext = {
+      provider: "manual",
+      source: "workflow.call",
+      callerRunId: caller.id,
+      callerStepId: callerStep.stepId,
+      inputs: target.inputs,
+    };
+    if (this.scope.targetWorkflows !== undefined) {
+      const pinned = this.scope.targetWorkflows.get(target.workflowId);
+      if (pinned === undefined) {
+        throw new Error(`target workflow "${target.workflowId}" is not pinned in call scope`);
+      }
+      return {
+        organizationId: caller.organizationId,
+        projectId: pinned.projectId,
+        configurationRevisionId: pinned.configurationRevisionId,
+        runtime: recordRuntime(pinned.maxRuntimeMs),
+        providerEventReceiptId: randomUUID(),
+        triggerContext,
+        outputContext: { provider: "manual" },
+      };
+    }
     const orgTriggers = this.backing.organizationTriggers;
     if (orgTriggers !== undefined) {
       for (const trigger of orgTriggers.values()) {
@@ -1359,13 +1381,7 @@ export class MemoryWorkflowStore implements HubWorkflowStoreContract {
               configurationRevisionId: revisionId,
               runtime: recordRuntime(revision?.workflowIr?.maxRuntimeMs),
               providerEventReceiptId: randomUUID(),
-              triggerContext: {
-                provider: "manual",
-                source: "workflow.call",
-                callerRunId: caller.id,
-                callerStepId: callerStep.stepId,
-                inputs: target.inputs,
-              },
+              triggerContext,
               outputContext: { provider: "manual" },
             };
           }

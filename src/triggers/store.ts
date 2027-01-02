@@ -4,6 +4,7 @@ import type {
   Database,
   OrganizationTriggerRecord,
   OrganizationTriggerRevisionRecord,
+  OrganizationTriggerSnapshot,
   SavedOrganizationTrigger,
 } from "../db/types.js";
 import {
@@ -98,16 +99,21 @@ export class OrganizationTriggerStore {
       previousYaml === undefined ? {} : { previousYaml },
     );
     if (prepared.format === "workflow_v2") {
-      return this.database.synchronizeOrganizationTriggers(this.organizationId, async () => {
-        const existingWorkflows = await this.listOrganizationWorkflowIrs();
+      return this.database.withOrganizationTriggerLock(this.organizationId, async (tx) => {
+        const snapshots = await tx.listWorkflowSnapshots();
+        const { existingWorkflows, previousName } = buildExistingWorkflowMap(
+          snapshots,
+          input.triggerId,
+        );
         const composition = validateWorkflowV2Composition(
           prepared.workflow.workflowIr,
           existingWorkflows,
+          previousName === undefined ? {} : { previousName },
         );
         if (composition.issues.length > 0) {
           throw new TriggerDocumentError(composition.issues);
         }
-        const saved = await this.database.saveOrganizationTrigger({
+        const saved = await tx.saveTrigger({
           organizationId: this.organizationId,
           ...(input.triggerId === undefined ? {} : { triggerId: input.triggerId }),
           name: prepared.name,
@@ -158,18 +164,23 @@ export class OrganizationTriggerStore {
    * legacy trigger may be re-saved as it is), and a document that keeps its target and agent
    * skips the daemon — a prompt edit does not need the daemon online, a new agent does.
    */
-  async validate(yaml: string, options: { previousYaml?: string } = {}) {
+  async validate(yaml: string, options: { previousYaml?: string; triggerId?: string } = {}) {
     const prepared = await this.validateSingleDocument(yaml, options);
     if (prepared.format !== "workflow_v2") {
       return prepared;
     }
-    const warnings = await this.database.synchronizeOrganizationTriggers(
+    const warnings = await this.database.withOrganizationTriggerLock(
       this.organizationId,
-      async () => {
-        const existingWorkflows = await this.listOrganizationWorkflowIrs();
+      async (tx) => {
+        const snapshots = await tx.listWorkflowSnapshots();
+        const { existingWorkflows, previousName } = buildExistingWorkflowMap(
+          snapshots,
+          options.triggerId,
+        );
         const composition = validateWorkflowV2Composition(
           prepared.workflow.workflowIr,
           existingWorkflows,
+          previousName === undefined ? {} : { previousName },
         );
         if (composition.issues.length > 0) {
           throw new TriggerDocumentError(composition.issues);
@@ -234,21 +245,6 @@ export class OrganizationTriggerStore {
       await this.validateAgainstDaemon(compiled, resolved.configuration);
     }
     return { format: "single_run" as const, name: compiled.authored.name, compiled, resolved };
-  }
-
-  private async listOrganizationWorkflowIrs(): Promise<Map<string, WorkflowIR>> {
-    const triggers = await this.database.listOrganizationTriggers(this.organizationId);
-    const workflows = new Map<string, WorkflowIR>();
-    for (const trigger of triggers) {
-      if (trigger.format !== "workflow_v2") continue;
-      const revision = await this.database.findOrganizationTriggerRevision(
-        trigger.id,
-        trigger.activeRevisionId,
-      );
-      if (revision?.workflowIr == null) continue;
-      workflows.set(trigger.name, { ...revision.workflowIr, enabled: trigger.enabled });
-    }
-    return workflows;
   }
 
   private async activeYaml(triggerId: string | undefined): Promise<string | undefined> {
@@ -404,6 +400,29 @@ function v2RuntimeChanged(
   } catch {
     return true;
   }
+}
+
+function buildExistingWorkflowMap(
+  snapshots: readonly OrganizationTriggerSnapshot[],
+  editingTriggerId: string | undefined,
+): {
+  readonly existingWorkflows: Map<string, WorkflowIR>;
+  readonly previousName: string | undefined;
+} {
+  const existingWorkflows = new Map<string, WorkflowIR>();
+  let previousName: string | undefined;
+  for (const snapshot of snapshots) {
+    if (editingTriggerId !== undefined && snapshot.id === editingTriggerId) {
+      previousName = snapshot.name;
+      continue;
+    }
+    if (snapshot.format !== "workflow_v2" || snapshot.workflowIr === null) continue;
+    existingWorkflows.set(snapshot.name, {
+      ...snapshot.workflowIr,
+      enabled: snapshot.enabled,
+    });
+  }
+  return { existingWorkflows, previousName };
 }
 
 function validateAuthoringContract(trigger: TriggerDocument): void {

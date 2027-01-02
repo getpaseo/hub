@@ -1302,6 +1302,19 @@ export interface TerminateMachineFields {
   reason: string;
 }
 
+export interface OrganizationTriggerSnapshot {
+  readonly id: string;
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly format: OrganizationTriggerRecord["format"];
+  readonly workflowIr: import("@getpaseo/workflows").WorkflowIR | null;
+}
+
+export interface OrganizationTriggerTransaction {
+  listWorkflowSnapshots(): Promise<OrganizationTriggerSnapshot[]>;
+  saveTrigger(input: SaveOrganizationTriggerInput): Promise<SavedOrganizationTrigger>;
+}
+
 export interface Database {
   readonly activity: import("../activity/index.js").ActivityStore;
   readonly executionAuthority: import("../execution-authority/index.js").ExecutionAuthorityStore;
@@ -1476,9 +1489,13 @@ export interface Database {
   acceptLinearEvent(input: AcceptLinearEventInput): Promise<ProviderEventAcceptance>;
   persistManualEvent(input: PersistManualEventInput): Promise<ManualEventPersistence>;
   synchronizeGitHubInstallation<T>(installationId: number, operation: () => Promise<T>): Promise<T>;
-  synchronizeOrganizationTriggers<T>(
+  /**
+   * Serializes organization trigger validation and saving on one transaction connection (advisory
+   * transaction lock in Postgres) so concurrent saves never exhaust the connection pool.
+   */
+  withOrganizationTriggerLock<T>(
     organizationId: string,
-    operation: () => Promise<T>,
+    operation: (tx: OrganizationTriggerTransaction) => Promise<T>,
   ): Promise<T>;
   pendingGitHubInstallationSyncs(
     owner: GitHubInstallationSyncOwner,

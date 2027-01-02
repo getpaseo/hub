@@ -13,74 +13,72 @@ export interface WorkflowCompositionValidationResult {
   readonly warnings: readonly string[];
 }
 
+export interface ValidateWorkflowV2CompositionOptions {
+  /** Previous trigger name when editing and renaming an existing trigger by ID. */
+  readonly previousName?: string;
+}
+
+type CallCompatibilityFinding =
+  | { readonly kind: "missing_target"; readonly target: string }
+  | { readonly kind: "missing_workflow_call"; readonly target: string }
+  | { readonly kind: "target_disabled"; readonly target: string }
+  | { readonly kind: "missing_required_input"; readonly target: string; readonly inputName: string }
+  | { readonly kind: "unhandled_outcome"; readonly target: string; readonly outcome: string }
+  | { readonly kind: "queue_keep_conflict"; readonly target: string };
+
 /**
  * Validates cross-workflow `kind: workflow` composition across an organization when saving or
  * validating `candidate`:
  * - Caller-side (hard errors): target exists, declares `workflow.call`, required inputs are
  *   provided, callee finish outcomes are covered (or `*`), merged `on_conflict` does not combine
  *   `active: queue` with `success: keep`, and the org call graph is acyclic.
- * - Callee-side (warn-only): never hard-blocks saving a callee, reporting affected callers as
+ * - Callee-side (warn-only): never hard-blocks saving a callee, evaluating every affected caller
+ *   with the exact same compatibility rules and reporting incompatibilities (including renames) as
  *   warnings.
+ *
+ * `existingWorkflows` should contain every *other* `workflow_v2` trigger in the organization (the
+ * edited trigger itself excluded by ID); passing `options.previousName` also drops any stale entry
+ * under the old name and warns callers still targeting that old name.
  */
 export function validateWorkflowV2Composition(
   candidate: WorkflowIR,
   existingWorkflows: ReadonlyMap<string, WorkflowIR>,
+  options: ValidateWorkflowV2CompositionOptions = {},
 ): WorkflowCompositionValidationResult {
   const issues: TriggerDocumentIssue[] = [];
   const warnings: string[] = [];
 
-  const orgWorkflows = new Map<string, WorkflowIR>(existingWorkflows);
-  orgWorkflows.set(candidate.id, candidate);
+  const renamedFrom =
+    options.previousName !== undefined && options.previousName !== candidate.id
+      ? options.previousName
+      : undefined;
 
-  // 1. Caller-side hard checks on every `kind: workflow` step of `candidate`.
+  const otherWorkflows = new Map<string, WorkflowIR>();
+  for (const [name, workflow] of existingWorkflows.entries()) {
+    if (name === candidate.id || name === renamedFrom) continue;
+    otherWorkflows.set(name, workflow);
+  }
+
+  const proposedGraph = new Map<string, WorkflowIR>(otherWorkflows);
+  proposedGraph.set(candidate.id, candidate);
+
+  // 1. Caller-side checks on every `kind: workflow` step of `candidate`.
   for (const [stateId, step] of Object.entries(candidate.states)) {
     if (step.kind !== "workflow") continue;
-    const callee = orgWorkflows.get(step.workflow);
-    if (callee === undefined) {
-      issues.push({
-        path: ["states", stateId, "workflow"],
-        message: `target workflow "${step.workflow}" does not exist in this organization`,
-      });
-      continue;
-    }
-    const callTrigger = callee.on.find((trigger) => trigger.event === "workflow.call");
-    if (callTrigger === undefined) {
-      issues.push({
-        path: ["states", stateId, "workflow"],
-        message: `target workflow "${step.workflow}" does not declare a workflow.call trigger`,
-      });
-      continue;
-    }
-    if (!callee.enabled) {
-      warnings.push(
-        `step "${stateId}" calls workflow "${step.workflow}", which is currently disabled`,
-      );
-    }
-
-    for (const missingInput of findMissingRequiredInputs(step, callee, callTrigger.inputs)) {
-      issues.push({
-        path: ["states", stateId, "inputs", missingInput],
-        message: `missing required input "${missingInput}" for workflow "${step.workflow}"`,
-      });
-    }
-
-    for (const unhandledOutcome of findUnhandledCalleeOutcomes(step, callee)) {
-      issues.push({
-        path: ["states", stateId, "on"],
-        message: `unhandled outcome "${unhandledOutcome}" from workflow "${step.workflow}"`,
-      });
-    }
-
-    if (hasQueueKeepConflict(callee.onConflict, callTrigger.onConflict, step.onConflict)) {
-      issues.push({
-        path: ["states", stateId, "on_conflict"],
-        message: `on_conflict cannot combine active: queue with success: keep when calling "${step.workflow}"`,
-      });
+    const findings = evaluateWorkflowCallStep(step, proposedGraph.get(step.workflow));
+    for (const finding of findings) {
+      if (finding.kind === "target_disabled") {
+        warnings.push(
+          `step "${stateId}" calls workflow "${finding.target}", which is currently disabled`,
+        );
+        continue;
+      }
+      issues.push(toCallerIssue(stateId, finding));
     }
   }
 
   // 2. Acyclic call graph check starting from `candidate`.
-  const cycle = findCallCycleFrom(candidate.id, orgWorkflows);
+  const cycle = findCallCycleFrom(candidate.id, proposedGraph);
   if (cycle !== undefined) {
     issues.push({
       path: ["states", cycle.entryStepId, "workflow"],
@@ -88,48 +86,116 @@ export function validateWorkflowV2Composition(
     });
   }
 
-  // 3. Callee-side non-blocking warnings for other workflows calling `candidate`.
-  const candidateCallTrigger = candidate.on.find((trigger) => trigger.event === "workflow.call");
-  for (const [callerId, caller] of existingWorkflows.entries()) {
-    if (callerId === candidate.id) continue;
+  // 3. Callee-side non-blocking warnings for other workflows calling `candidate` or its old name.
+  const affectedTargets = new Set<string>([candidate.id]);
+  if (renamedFrom !== undefined) affectedTargets.add(renamedFrom);
+
+  for (const [callerId, caller] of otherWorkflows.entries()) {
     for (const [stateId, step] of Object.entries(caller.states)) {
-      if (step.kind !== "workflow" || step.workflow !== candidate.id) continue;
-      if (!candidate.enabled) {
-        warnings.push(
-          `workflow "${callerId}" (step "${stateId}") calls "${candidate.id}", which is disabled`,
-        );
-      }
-      if (candidateCallTrigger === undefined) {
-        warnings.push(
-          `workflow "${callerId}" (step "${stateId}") calls "${candidate.id}", which does not declare a workflow.call trigger`,
-        );
-        continue;
-      }
-      for (const missingInput of findMissingRequiredInputs(
-        step,
-        candidate,
-        candidateCallTrigger.inputs,
-      )) {
-        warnings.push(
-          `workflow "${callerId}" (step "${stateId}") is missing required input "${missingInput}" for "${candidate.id}"`,
-        );
-      }
-      for (const unhandledOutcome of findUnhandledCalleeOutcomes(step, candidate)) {
-        warnings.push(
-          `workflow "${callerId}" (step "${stateId}") does not handle outcome "${unhandledOutcome}" from "${candidate.id}"`,
-        );
-      }
-      if (
-        hasQueueKeepConflict(candidate.onConflict, candidateCallTrigger.onConflict, step.onConflict)
-      ) {
-        warnings.push(
-          `workflow "${callerId}" (step "${stateId}") combines active: queue with success: keep on "${candidate.id}"`,
-        );
+      if (step.kind !== "workflow" || !affectedTargets.has(step.workflow)) continue;
+      const findings = evaluateWorkflowCallStep(step, proposedGraph.get(step.workflow));
+      for (const finding of findings) {
+        warnings.push(toCalleeWarning(callerId, stateId, finding, renamedFrom, candidate.id));
       }
     }
   }
 
   return { issues, warnings };
+}
+
+/** Single source of truth for caller-callee compatibility used for both hard errors and warnings. */
+function evaluateWorkflowCallStep(
+  step: WorkflowStepIR,
+  callee: WorkflowIR | undefined,
+): CallCompatibilityFinding[] {
+  if (callee === undefined) {
+    return [{ kind: "missing_target", target: step.workflow }];
+  }
+  const findings: CallCompatibilityFinding[] = [];
+  if (!callee.enabled) {
+    findings.push({ kind: "target_disabled", target: step.workflow });
+  }
+  const callTrigger = callee.on.find((trigger) => trigger.event === "workflow.call");
+  if (callTrigger === undefined) {
+    findings.push({ kind: "missing_workflow_call", target: step.workflow });
+    return findings;
+  }
+  for (const inputName of findMissingRequiredInputs(step, callee, callTrigger.inputs)) {
+    findings.push({ kind: "missing_required_input", target: step.workflow, inputName });
+  }
+  for (const outcome of findUnhandledCalleeOutcomes(step, callee)) {
+    findings.push({ kind: "unhandled_outcome", target: step.workflow, outcome });
+  }
+  if (hasQueueKeepConflict(callee.onConflict, callTrigger.onConflict, step.onConflict)) {
+    findings.push({ kind: "queue_keep_conflict", target: step.workflow });
+  }
+  return findings;
+}
+
+function toCallerIssue(
+  stateId: string,
+  finding: Exclude<CallCompatibilityFinding, { kind: "target_disabled" }>,
+): TriggerDocumentIssue {
+  switch (finding.kind) {
+    case "missing_target":
+      return {
+        path: ["states", stateId, "workflow"],
+        message: `target workflow "${finding.target}" does not exist in this organization`,
+      };
+    case "missing_workflow_call":
+      return {
+        path: ["states", stateId, "workflow"],
+        message: `target workflow "${finding.target}" does not declare a workflow.call trigger`,
+      };
+    case "missing_required_input":
+      return {
+        path: ["states", stateId, "inputs", finding.inputName],
+        message: `missing required input "${finding.inputName}" for workflow "${finding.target}"`,
+      };
+    case "unhandled_outcome":
+      return {
+        path: ["states", stateId, "on"],
+        message: `unhandled outcome "${finding.outcome}" from workflow "${finding.target}"`,
+      };
+    case "queue_keep_conflict":
+      return {
+        path: ["states", stateId, "on_conflict"],
+        message: `on_conflict cannot combine active: queue with success: keep when calling "${finding.target}"`,
+      };
+    default: {
+      const exhaustive: never = finding;
+      throw new Error(`unexpected finding: ${String(exhaustive)}`);
+    }
+  }
+}
+
+function toCalleeWarning(
+  callerId: string,
+  stateId: string,
+  finding: CallCompatibilityFinding,
+  renamedFrom: string | undefined,
+  candidateId: string,
+): string {
+  switch (finding.kind) {
+    case "missing_target":
+      return renamedFrom !== undefined && finding.target === renamedFrom
+        ? `workflow "${callerId}" (step "${stateId}") calls "${finding.target}", which is being renamed to "${candidateId}"`
+        : `workflow "${callerId}" (step "${stateId}") calls "${finding.target}", which does not exist`;
+    case "target_disabled":
+      return `workflow "${callerId}" (step "${stateId}") calls "${finding.target}", which is disabled`;
+    case "missing_workflow_call":
+      return `workflow "${callerId}" (step "${stateId}") calls "${finding.target}", which does not declare a workflow.call trigger`;
+    case "missing_required_input":
+      return `workflow "${callerId}" (step "${stateId}") is missing required input "${finding.inputName}" for "${finding.target}"`;
+    case "unhandled_outcome":
+      return `workflow "${callerId}" (step "${stateId}") does not handle outcome "${finding.outcome}" from "${finding.target}"`;
+    case "queue_keep_conflict":
+      return `workflow "${callerId}" (step "${stateId}") combines active: queue with success: keep on "${finding.target}"`;
+    default: {
+      const exhaustive: never = finding;
+      throw new Error(`unexpected finding: ${String(exhaustive)}`);
+    }
+  }
 }
 
 function findMissingRequiredInputs(

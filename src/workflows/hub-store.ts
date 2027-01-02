@@ -75,6 +75,17 @@ const VALID_RECEIPT_PROVIDERS = new Set([
   "webhook",
 ]);
 
+/**
+ * Exact project and immutable configuration revision bound to a loaded org workflow so `callWorkflow`
+ * always pins the new run to the same revision whose IR supplied `initialState`, `inputs`, `key`,
+ * and `onConflict`.
+ */
+export interface PinnedWorkflowTarget {
+  readonly projectId: string;
+  readonly configurationRevisionId: string;
+  readonly maxRuntimeMs?: number;
+}
+
 export interface HubWorkflowStoreScope {
   readonly organizationId?: string;
   readonly projectId?: string;
@@ -82,6 +93,8 @@ export interface HubWorkflowStoreScope {
   readonly defaultReceiptId?: string;
   /** The runtime limit of the workflow whose runs this store accepts; recorded on each run. */
   readonly runtime?: RecordedRuntime;
+  /** Pinned target revisions keyed by workflow ID for `callWorkflow` calls in this advance pass. */
+  readonly targetWorkflows?: ReadonlyMap<string, PinnedWorkflowTarget>;
   readonly triggerContext?: unknown;
   readonly outputContext?: unknown;
   readonly conversation?: Conversation | null | undefined;
@@ -1886,6 +1899,18 @@ export class HubWorkflowStore implements HubWorkflowStoreContract {
     configurationRevisionId: string;
     runtime: RecordedRuntime;
   }> {
+    if (this.scope.targetWorkflows !== undefined) {
+      const pinned = this.scope.targetWorkflows.get(workflowId);
+      if (pinned === undefined) {
+        throw new Error(`target workflow "${workflowId}" is not pinned in call scope`);
+      }
+      return {
+        organizationId: caller.organization_id,
+        projectId: pinned.projectId,
+        configurationRevisionId: pinned.configurationRevisionId,
+        runtime: recordRuntime(pinned.maxRuntimeMs),
+      };
+    }
     const rows = await tx.query<{
       project_id: string;
       configuration_revision_id: string;

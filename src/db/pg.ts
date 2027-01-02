@@ -41,7 +41,8 @@ import {
   toProviderEventReceiptRecord,
 } from "./mappers.js";
 import type { AgentExecutionStatus, MachineSource, MachineStatus } from "./schema.js";
-import type { DatabaseRuntime, QueryHandle, QueryRow } from "./runtime/index.js";
+import type { WorkflowIR } from "@getpaseo/workflows";
+import type { DatabaseRuntime, QueryHandle, QueryRow, TransactionHandle } from "./runtime/index.js";
 import type { Locks } from "./runtime/locks/index.js";
 import type {
   AgentExecutionOutputAttempt,
@@ -103,6 +104,8 @@ import type {
   OrganizationTriggerRecord,
   SavedOrganizationTrigger,
   OrganizationTriggerRevisionRecord,
+  OrganizationTriggerSnapshot,
+  OrganizationTriggerTransaction,
   PendingProjectTriggerMigration,
   SaveOrganizationTriggerInput,
   CreateAcceptedTriggerRunInput,
@@ -224,14 +227,21 @@ class PgDatabase implements Database {
     );
   }
 
-  synchronizeOrganizationTriggers<T>(
+  withOrganizationTriggerLock<T>(
     organizationId: string,
-    operation: () => Promise<T>,
+    operation: (tx: OrganizationTriggerTransaction) => Promise<T>,
   ): Promise<T> {
-    return this.locks.withLock(
-      JSON.stringify(["organization-triggers", organizationId]),
-      operation,
-    );
+    return this.pool.transaction(async (client) => {
+      await this.locks.withTxLock(
+        client,
+        JSON.stringify(["organization-triggers", organizationId]),
+      );
+      return operation({
+        listWorkflowSnapshots: () =>
+          this.listOrganizationWorkflowSnapshotsOnClient(client, organizationId),
+        saveTrigger: (input) => this.saveOrganizationTriggerOnClient(client, input),
+      });
+    });
   }
 
   pendingGitHubInstallationSyncs(owner: GitHubInstallationSyncOwner) {
@@ -3654,10 +3664,50 @@ class PgDatabase implements Database {
       : toOrganizationTriggerRevisionRecord(rows.rows[0]);
   }
 
+  private async listOrganizationWorkflowSnapshotsOnClient(
+    client: TransactionHandle,
+    organizationId: string,
+  ): Promise<OrganizationTriggerSnapshot[]> {
+    const rows = await client.query<{
+      id: string;
+      name: string;
+      enabled: boolean;
+      format: OrganizationTriggerRecord["format"];
+      workflow_ir: WorkflowIR | null;
+    }>(
+      `select
+         triggers.id,
+         triggers.name,
+         triggers.enabled,
+         triggers.format,
+         revisions.workflow_ir
+       from organization_triggers triggers
+       left join organization_trigger_revisions revisions
+         on revisions.id = triggers.active_revision_id
+       where triggers.organization_id = $1
+       order by triggers.name asc`,
+      [organizationId],
+    );
+    return rows.rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      enabled: row.enabled,
+      format: row.format,
+      workflowIr: row.workflow_ir,
+    }));
+  }
+
   async saveOrganizationTrigger(
     input: SaveOrganizationTriggerInput,
   ): Promise<SavedOrganizationTrigger> {
-    return this.pool.transaction(async (client) => {
+    return this.pool.transaction((client) => this.saveOrganizationTriggerOnClient(client, input));
+  }
+
+  private async saveOrganizationTriggerOnClient(
+    client: TransactionHandle,
+    input: SaveOrganizationTriggerInput,
+  ): Promise<SavedOrganizationTrigger> {
+    {
       let trigger: OrganizationTriggerRow;
       if (input.triggerId === undefined) {
         const runtimeProjectRows = await client.query<ProjectRow>(
@@ -3820,7 +3870,7 @@ class PgDatabase implements Database {
         trigger: toOrganizationTriggerRecord(activated.rows[0]!),
         ...(initialWebhookSecret === undefined ? {} : { initialWebhookSecret }),
       };
-    });
+    }
   }
 
   async findProjectForOrganization(organizationId: string, projectId: string) {

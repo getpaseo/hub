@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import { describe, it, onTestFinished } from "vitest";
+import { createHubApplication } from "../app.js";
+import { OrganizationApiKeys } from "../auth/api-keys.js";
+import { OrganizationCliCredentials } from "../auth/cli-credentials.js";
+import { PublicCredentialAuthenticator } from "../auth/public-credentials.js";
 import { createDaemonModule } from "../daemons/index.js";
+import { createDatabase } from "../db/pg.js";
+import { postgresDatabaseRuntime } from "../db/runtime/index.js";
 import { createDispatcherWithEngine } from "../dispatcher/index.js";
 import { createMockWorkflowIntegration } from "../integrations/mock/index.js";
-import { createPublicOperations } from "../public-operations/index.js";
-import { createDatabasePublicOperationRepository } from "../public-operations/database-adapter.js";
 import { InstalledTriggerSchema, ValidatedTriggerSchema } from "../public-api/contracts.js";
 import { authorityWithoutCredentials, fakeDaemonConnection } from "../test-utils/fake-daemon.js";
 import { createWorkflowV2Fixture } from "../test-utils/workflow-v2-fixture.js";
@@ -739,77 +744,148 @@ states:
       hasTriggerIssue("workflow call cycle detected"),
     );
 
-    // 8. Public API validate/install returns optional `warnings`, and Activity lists `skipped` runs cleanly.
+    // 7b. Renaming trigger A -> B by ID while calling A must reject (old A is gone) and renaming
+    // a callee warns callers targeting the old name.
+    const renameSelfCall = `version: 2
+name: wf_b_renamed
+on:
+  - event: manual.run
+    next: call_old
+states:
+  call_old:
+    kind: workflow
+    workflow: wf_b
+    inputs: {}
+    on:
+      ok:
+        finish: success
+`;
+    await assert.rejects(
+      () =>
+        hub.triggerStore.save({
+          triggerId: trigB.id,
+          yaml: renameSelfCall,
+          userId: hub.fx.userId,
+        }),
+      hasTriggerIssue('target workflow "wf_b" does not exist'),
+    );
+    const renameCalleeValid = `version: 2
+name: wf_b_renamed
+on:
+  - event: workflow.call
+    next: ok
+states:
+  ok:
+    kind: branch
+    cases:
+      - if: "false"
+        finish: failed
+    else:
+      finish: success
+      outcome: ok
+`;
+    const renamedCallee = await hub.triggerStore.validate(renameCalleeValid, {
+      triggerId: trigB.id,
+    });
+    assert.ok(
+      "warnings" in renamedCallee &&
+        renamedCallee.warnings?.some((w) => w.includes("wf_a") && w.includes("wf_b")),
+      `expected rename warning for wf_a calling wf_b, got: ${JSON.stringify(renamedCallee)}`,
+    );
+
+    // 8. Exercise real HTTP POST /api/v1/triggers/validate and /api/v1/triggers/install through
+    // createHubApplication to verify warnings are wired end-to-end across app.ts and public-api.
     const { trigger: callerTrigger } = await hub.triggerStore.save({
       yaml: ISSUE_CALLER_YAML,
       userId: hub.fx.userId,
     });
-    const publicOps = createPublicOperations(
-      createDatabasePublicOperationRepository(hub.fx.database),
-      {
-        triggerForOrganization: () => ({
-          list: async () => [],
-          rotateWebhookSecret: async () => undefined,
-          validate: async (yaml) => {
-            const prepared = await hub.triggerStore.validate(yaml);
-            return {
-              name: prepared.name,
-              ...("warnings" in prepared && prepared.warnings !== undefined
-                ? { warnings: prepared.warnings }
-                : {}),
-            };
-          },
-          install: async (input) => {
-            const saved = await hub.triggerStore.save({
-              triggerId: callee.id,
-              yaml: input.yaml,
-              userId: null,
-            });
-            const rev = await hub.triggerStore.activeRevision(saved.trigger);
-            return {
-              triggerId: saved.trigger.id,
-              name: saved.trigger.name,
-              revisionId: rev.id,
-              version: rev.version,
-              ...(saved.warnings === undefined ? {} : { warnings: saved.warnings }),
-            };
-          },
-        }),
-        configurationForProject: () => {
-          throw new Error("unused");
-        },
-        validateBundleForOrganization: () => {
-          throw new Error("unused");
-        },
-        dispatchManualEvent: async () => undefined,
-      },
-    );
-    const auth = {
-      kind: "apiKey" as const,
-      credentialId: "key-1",
-      organizationId: hub.fx.organizationId,
-      scopes: ["configuration:validate" as const, "configuration:install" as const],
-    };
-    const warnYaml = REVIEW_CALLEE_YAML.replace("outcome: draft_pr", "outcome: new_skip_outcome");
-    const validated = await publicOps.validateTrigger(auth, { yaml: warnYaml });
-    assert.equal(validated.status, "valid");
-    assert.ok((validated.warnings?.length ?? 0) > 0);
-    ValidatedTriggerSchema.parse({
-      name: validated.name,
-      valid: validated.valid,
-      warnings: validated.warnings,
+    const apiKeys = new OrganizationApiKeys(hub.fx.runtime, hub.fx.locks);
+    const cliCredentials = new OrganizationCliCredentials(hub.fx.runtime);
+    const authenticator = new PublicCredentialAuthenticator(apiKeys, cliCredentials);
+    const key = await apiKeys.create(hub.fx.organizationId, hub.fx.userId, "comp-key", [
+      "configuration:validate",
+      "configuration:install",
+    ]);
+    const app = createHubApplication({
+      database: hub.fx.database,
+      entitlements: hub.fx.entitlements,
+      enableTestWorkflowIntegration: true,
+      publicApi: { status: "enabled", authenticator },
     });
+    const postPublic = (path: string, body: unknown) =>
+      app.publicApi.handle(
+        new Request(`https://hub.test${path}`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${key.secret}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+        }),
+      );
 
-    const installed = await publicOps.installTrigger(auth, { yaml: warnYaml });
-    assert.equal(installed.status, "installed");
-    assert.ok((installed.warnings?.length ?? 0) > 0);
-    InstalledTriggerSchema.parse({
-      triggerId: installed.triggerId,
-      name: installed.name,
-      revisionId: installed.revisionId,
-      version: installed.version,
-      active: installed.active,
-      warnings: installed.warnings,
+    const warnYaml = wfB.replace("outcome: ok", "outcome: changed_ok");
+    const validateRes = await postPublic("/api/v1/triggers/validate", { yaml: warnYaml });
+    assert.equal(validateRes.status, 200, await validateRes.clone().text());
+    const validatedBody = ValidatedTriggerSchema.parse(await validateRes.json());
+    assert.ok(
+      validatedBody.warnings?.some((w) => w.includes("wf_a") && w.includes("changed_ok")),
+      `expected caller warning from /api/v1/triggers/validate, got: ${JSON.stringify(validatedBody)}`,
+    );
+
+    const installRes = await postPublic("/api/v1/triggers/install", { yaml: warnYaml });
+    assert.equal(installRes.status, 201, await installRes.clone().text());
+    const installedBody = InstalledTriggerSchema.parse(await installRes.json());
+    assert.ok(
+      installedBody.warnings?.some((w) => w.includes("wf_a") && w.includes("changed_ok")),
+      `expected caller warning from /api/v1/triggers/install, got: ${JSON.stringify(installedBody)}`,
+    );
+
+    // 9. Manual run with invalid choice supplied by trigger.inputs produces structured invalid_choice.
+    const mappedChoiceYaml = `version: 2
+name: mapped_choice_wf
+on:
+  - event: manual.run
+    next: done_step
+    inputs:
+      tier: "\${{ event.tier }}"
+inputs:
+  tier:
+    type: string
+    required: true
+    choices: [gold, silver]
+states:
+  done_step:
+    kind: branch
+    cases:
+      - if: "false"
+        finish: failed
+    else:
+      finish: success
+`;
+    const { trigger: mappedTrigger } = await hub.triggerStore.save({
+      yaml: mappedChoiceYaml,
+      userId: hub.fx.userId,
+    });
+    const badManual = await hub.fx.database.persistManualEvent({
+      organizationId: hub.fx.organizationId,
+      projectId: mappedTrigger.runtimeProjectId,
+      deliveryId: "manual-mapped-bad-choice",
+      source: "manual.run",
+      payload: { trigger: "mapped_choice_wf", tier: "bronze" },
+      receivedAt: hub.world.now,
+    });
+    assert.equal(badManual.status, "accepted");
+    await hub.handler(badManual.event);
+    const [rejectedRun] = await hub.fx.database.findTriggerRunsByProviderEventReceiptId(
+      badManual.event.providerEventReceiptId,
+    );
+    assert.equal(rejectedRun?.outcome, "rejected");
+    assert.deepEqual(rejectedRun.rejection, {
+      code: "invalid_choice",
+      inputName: "tier",
+      value: "bronze",
+      choices: ["gold", "silver"],
     });
 
     // Trigger a skipped run and verify Activity repository lists & counts it as `skipped` (not failed).
@@ -837,4 +913,189 @@ states:
     assert.ok(summary.statuses.skipped >= 2);
     assert.equal(summary.statuses.failed, 0);
   });
+
+  it("pins a called workflow run to the exact revision whose inputs were resolved even if the callee is redeployed or renamed mid-advance", async () => {
+    const hub = await createCompositionHub();
+    const calleeV1 = `version: 2
+name: pin_callee
+on:
+  - event: workflow.call
+    next: step_v1
+states:
+  step_v1:
+    kind: mock.step
+    input:
+      outcome: ok
+      output:
+        ver: 1
+    on:
+      ok:
+        finish: success
+        outcome: done
+      "*":
+        finish: failed
+`;
+    const callerYaml = `version: 2
+name: pin_caller
+on:
+  - event: manual.run
+    next: call_pin
+states:
+  call_pin:
+    kind: workflow
+    workflow: pin_callee
+    inputs: {}
+    on:
+      done:
+        finish: success
+`;
+    const { trigger: calleeTrigger } = await hub.triggerStore.save({
+      yaml: calleeV1,
+      userId: hub.fx.userId,
+    });
+    const { trigger: callerTrigger } = await hub.triggerStore.save({
+      yaml: callerYaml,
+      userId: hub.fx.userId,
+    });
+    const v1Project = await hub.fx.database.findProjectForOrganization(
+      hub.fx.organizationId,
+      calleeTrigger.runtimeProjectId,
+    );
+    const v1RevisionId = v1Project!.activeConfigurationRevisionId!;
+
+    // Redeploy and rename pin_callee (removing step_v1) right before callWorkflow executes.
+    const calleeV2Renamed = `version: 2
+name: pin_callee_renamed
+on:
+  - event: workflow.call
+    next: step_v2
+states:
+  step_v2:
+    kind: mock.step
+    input:
+      outcome: ok
+    on:
+      ok:
+        finish: success
+        outcome: done
+      "*":
+        finish: failed
+`;
+    let redeployed = false;
+    const origWorkflowStore = hub.fx.database.workflowStore.bind(hub.fx.database);
+    hub.fx.database.workflowStore = ((scope) => {
+      const store = origWorkflowStore(scope);
+      const origCall = store.callWorkflow.bind(store);
+      store.callWorkflow = async (input) => {
+        if (!redeployed && input.target.workflowId === "pin_callee") {
+          redeployed = true;
+          await hub.triggerStore.save({
+            triggerId: calleeTrigger.id,
+            yaml: calleeV2Renamed,
+            userId: hub.fx.userId,
+          });
+        }
+        return origCall(input);
+      };
+      return store;
+    }) as typeof hub.fx.database.workflowStore;
+
+    const callerRunId = await hub.runManual(callerTrigger.runtimeProjectId, "pin_caller", {});
+    assert.equal(redeployed, true);
+
+    const callerRun = await hub.fx.database.findTriggerRunById(callerRunId);
+    assert.equal(callerRun?.outcome, "accepted");
+    assert.equal(callerRun.status, "succeeded");
+
+    const calleeRows = await hub.fx.runtime.query<{
+      project_id: string;
+      configuration_revision_id: string;
+      status: string;
+    }>(
+      `select project_id, configuration_revision_id, status
+         from trigger_runs
+        where configured_trigger_name = 'pin_callee'`,
+    );
+    assert.equal(calleeRows.rows.length, 1);
+    assert.equal(calleeRows.rows[0]?.project_id, calleeTrigger.runtimeProjectId);
+    assert.equal(calleeRows.rows[0]?.configuration_revision_id, v1RevisionId);
+    assert.equal(calleeRows.rows[0]?.status, "succeeded");
+  });
+});
+
+describe("org-locked deploy validation on PostgreSQL under pool concurrency", () => {
+  it("serializes concurrent cycle-creating saves and validations on one transaction connection without exhausting the pool", async () => {
+    const postgres = await new PostgreSqlContainer("postgres:17-alpine").start();
+    onTestFinished(async () => {
+      await postgres.stop();
+    });
+    const bundle = await postgresDatabaseRuntime(postgres.getConnectionUri());
+    onTestFinished(() => bundle.runtime.close());
+    await bundle.runtime.migrate();
+    const database = createDatabase(bundle.runtime, bundle.locks);
+    const organizationId = `org_${randomUUID()}`;
+    const userId = `user_${randomUUID()}`;
+    await bundle.runtime.query(
+      `insert into organization (id, name, slug) values ($1, 'Acme', $2)`,
+      [organizationId, `acme-${randomUUID().slice(0, 8)}`],
+    );
+    await bundle.runtime.query(
+      `insert into "user" (id, name, email, email_verified) values ($1, 'Tester', $2, true)`,
+      [userId, `${userId}@example.test`],
+    );
+    const store = new OrganizationTriggerStore(database, organizationId, {
+      validateAgentConfiguration: async () => ({ valid: true as const }),
+    });
+
+    const leaf = (name: string) => `version: 2
+name: ${name}
+on:
+  - event: workflow.call
+    next: ok
+states:
+  ok:
+    kind: branch
+    cases:
+      - if: "false"
+        finish: failed
+    else:
+      finish: success
+      outcome: ok
+`;
+    const calls = (name: string, target: string) => `version: 2
+name: ${name}
+on:
+  - event: workflow.call
+    next: call_peer
+states:
+  call_peer:
+    kind: workflow
+    workflow: ${target}
+    inputs: {}
+    on:
+      ok:
+        finish: success
+        outcome: ok
+`;
+
+    const { trigger: trigA } = await store.save({ yaml: leaf("race_a"), userId });
+    const { trigger: trigB } = await store.save({ yaml: leaf("race_b"), userId });
+
+    // Fire 12 concurrent validations (> default pg pool max=10) alongside two racing saves
+    // (race_a -> race_b and race_b -> race_a) that together would introduce a cycle.
+    const validations = Array.from({ length: 12 }, () => store.validate(leaf("race_reader")));
+    const saveAtoB = store.save({ triggerId: trigA.id, yaml: calls("race_a", "race_b"), userId });
+    const saveBtoA = store.save({ triggerId: trigB.id, yaml: calls("race_b", "race_a"), userId });
+
+    const [validationResults, saveResults] = await Promise.all([
+      Promise.all(validations),
+      Promise.allSettled([saveAtoB, saveBtoA]),
+    ]);
+    assert.equal(validationResults.length, 12);
+    const fulfilled = saveResults.filter((r) => r.status === "fulfilled");
+    const rejected = saveResults.filter((r) => r.status === "rejected");
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.ok(hasTriggerIssue("workflow call cycle detected")(rejected[0]!.reason));
+  }, 60_000);
 });

@@ -81,6 +81,8 @@ import type {
   OrganizationTriggerRecord,
   SavedOrganizationTrigger,
   OrganizationTriggerRevisionRecord,
+  OrganizationTriggerSnapshot,
+  OrganizationTriggerTransaction,
   PendingProjectTriggerMigration,
   SaveOrganizationTriggerInput,
   OrganizationTriggerRoute,
@@ -1718,7 +1720,6 @@ class MemoryDatabase implements Database {
     GitHubLifecycleReceiptClaimInput & { connectionId: string | null; retryAt: number | null }
   >();
   private readonly githubSyncs = new Map<number, Promise<unknown>>();
-  private readonly organizationTriggerLocks = new Map<string, Promise<unknown>>();
 
   async synchronizeGitHubInstallation<T>(
     installationId: number,
@@ -1734,20 +1735,32 @@ class MemoryDatabase implements Database {
     }
   }
 
-  async synchronizeOrganizationTriggers<T>(
+  withOrganizationTriggerLock<T>(
     organizationId: string,
-    operation: () => Promise<T>,
+    operation: (tx: OrganizationTriggerTransaction) => Promise<T>,
   ): Promise<T> {
-    const previous = this.organizationTriggerLocks.get(organizationId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(operation);
-    this.organizationTriggerLocks.set(organizationId, next);
-    try {
-      return await next;
-    } finally {
-      if (this.organizationTriggerLocks.get(organizationId) === next) {
-        this.organizationTriggerLocks.delete(organizationId);
-      }
-    }
+    return this.withAdvisoryLock(JSON.stringify(["organization-triggers", organizationId]), () =>
+      operation({
+        listWorkflowSnapshots: async () => this.listOrganizationWorkflowSnapshots(organizationId),
+        saveTrigger: (input) => this.saveOrganizationTrigger(input),
+      }),
+    );
+  }
+
+  private listOrganizationWorkflowSnapshots(organizationId: string): OrganizationTriggerSnapshot[] {
+    return [...this.organizationTriggers.values()]
+      .filter((trigger) => trigger.organizationId === organizationId)
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((trigger) => {
+        const revision = this.organizationTriggerRevisions.get(trigger.activeRevisionId);
+        return {
+          id: trigger.id,
+          name: trigger.name,
+          enabled: trigger.enabled,
+          format: trigger.format,
+          workflowIr: revision?.workflowIr ?? null,
+        };
+      });
   }
 
   pendingGitHubInstallationSyncs(owner: GitHubInstallationSyncOwner) {

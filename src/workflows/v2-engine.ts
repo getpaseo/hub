@@ -17,7 +17,12 @@ import {
   type WorkflowStore,
   WorkflowValidationError,
 } from "@getpaseo/workflows";
-import { validateWorkflowIR, type TriggerIR } from "@getpaseo/workflows/ir";
+import {
+  evaluateExpression,
+  validateWorkflowIR,
+  type ExpressionContext,
+  type TriggerIR,
+} from "@getpaseo/workflows/ir";
 import type { Logger } from "pino";
 import { NormalizedGitHubEventSchema, type NormalizedGitHubEvent } from "../auth/github-events.js";
 import type { JsonValue } from "../config/compiler.js";
@@ -44,6 +49,8 @@ import { logger as defaultLogger } from "../logger.js";
 import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import {
   parseInvocation,
+  type InvocationInputDefinitions,
+  type InvocationInputs,
   type InvocationParseResult,
   type InvocationRejection,
 } from "../triggers/invocation.js";
@@ -53,7 +60,11 @@ import { buildGitHubTriggerContext } from "../triggers/github/provider.js";
 import type { TriggerDispatchOutcome } from "../triggers/index.js";
 import { HubAgentRunner, type HubAgentRunnerScope } from "./hub-agent-runner.js";
 import { HubGateSink } from "./hub-gate-sink.js";
-import type { HubWorkflowStoreContract, HubWorkflowStoreScope } from "./hub-store.js";
+import type {
+  HubWorkflowStoreContract,
+  HubWorkflowStoreScope,
+  PinnedWorkflowTarget,
+} from "./hub-store.js";
 import { isStepLimitWait } from "./step-limits.js";
 import { toHubJsonRecord, toWorkflowJsonObject } from "./json-bridge.js";
 import { isRecord, isRecoverablePreHandoffExecution, readFailureReason } from "./step-context.js";
@@ -345,7 +356,7 @@ export class WorkflowV2Engine {
       return { providerEventReceiptId: event.providerEventReceiptId };
     }
 
-    const invocation = resolveManualInvocation(workflowIr, payload["input"]);
+    const invocation = resolveManualInvocation(workflowIr, trigger, normalized, payload["input"]);
     const triggerContext = {
       provider: "manual" as const,
       deliveryId: event.deliveryId,
@@ -382,40 +393,6 @@ export class WorkflowV2Engine {
       invocation.prompt === undefined ? normalized : { ...normalized, prompt: invocation.prompt },
       invocation.inputs,
       event.providerEventReceiptId,
-      {
-        onStartError: async (error) => {
-          const rejection = rejectionFromStartError(workflowIr, invocation.inputs, error);
-          if (rejection !== undefined) {
-            await database.createRejectedTriggerRun({
-              organizationId: event.organizationId,
-              projectId: event.projectId,
-              configurationRevisionId: event.configurationRevisionId,
-              providerEventReceiptId: event.providerEventReceiptId,
-              configuredTriggerName: workflowIr.id,
-              prompt: invocation.prompt ?? "",
-              inputs: invocation.inputs,
-              triggerContext,
-              outputContext: { provider: "manual" },
-              rejection,
-              createdAt: this.now(),
-            });
-            return;
-          }
-          this.logger.warn(
-            {
-              component: "workflows",
-              workflowId: workflowIr.id,
-              providerEventReceiptId: event.providerEventReceiptId,
-              reason: error.message,
-            },
-            "workflow_v2 manual start refused",
-          );
-          await database.markProviderEventDropped(
-            event.providerEventReceiptId,
-            "trigger_filters_rejected",
-          );
-        },
-      },
     );
     return {
       providerEventReceiptId: event.providerEventReceiptId,
@@ -432,27 +409,22 @@ export class WorkflowV2Engine {
     event: NormalizedIntegrationEvent,
     inputs: Readonly<Record<string, WorkflowJsonValue>>,
     providerEventReceiptId: string,
-    options: { readonly onStartError?: (error: WorkflowStartError) => Promise<void> } = {},
   ): Promise<{ readonly ignored: boolean }> {
     let start: ReturnType<typeof resolveWorkflowStart>;
     try {
       start = resolveWorkflowStart(workflowIr, { trigger, event, inputs });
     } catch (error) {
       if (!(error instanceof WorkflowStartError)) throw error;
-      if (options.onStartError !== undefined) {
-        await options.onStartError(error);
-      } else {
-        this.logger.warn(
-          {
-            component: "workflows",
-            workflowId: workflowIr.id,
-            providerEventReceiptId,
-            reason: error.message,
-          },
-          "workflow_v2 start refused",
-        );
-        await database.markProviderEventDropped(providerEventReceiptId, "trigger_filters_rejected");
-      }
+      this.logger.warn(
+        {
+          component: "workflows",
+          workflowId: workflowIr.id,
+          providerEventReceiptId,
+          reason: error.message,
+        },
+        "workflow_v2 start refused",
+      );
+      await database.markProviderEventDropped(providerEventReceiptId, "trigger_filters_rejected");
       return { ignored: false };
     }
 
@@ -590,18 +562,25 @@ export class WorkflowV2Engine {
     const workflowIr = await this.loadRunWorkflow(database, run);
     if (workflowIr === undefined) return;
 
+    const dispatchErrors: DispatchErrors = new Map();
+    const runner = this.createAgentRunner(database, dispatchErrors, run);
+    const org = await this.loadOrgWorkflows(database, run.organizationId, [
+      {
+        workflow: workflowIr,
+        projectId: run.projectId,
+        configurationRevisionId: run.configurationRevisionId,
+      },
+    ]);
     const scopedStore = database.workflowStore({
       organizationId: run.organizationId,
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
+      targetWorkflows: org.targets,
     });
-    const dispatchErrors: DispatchErrors = new Map();
-    const runner = this.createAgentRunner(database, dispatchErrors, run);
-    const orgWorkflows = await this.loadOrgWorkflows(database, run.organizationId, [workflowIr]);
     const scopedEngine = this.createScopedEngine(
       database,
       scopedStore,
-      orgWorkflows,
+      org.workflows,
       runner,
       run.organizationId,
     );
@@ -743,14 +722,22 @@ export class WorkflowV2Engine {
       return;
     }
 
+    const dispatchErrors: DispatchErrors = new Map();
+    const runner = this.createAgentRunner(database, dispatchErrors, run);
+    const org = await this.loadOrgWorkflows(database, run.organizationId, [
+      {
+        workflow: workflowIr,
+        projectId: run.projectId,
+        configurationRevisionId: run.configurationRevisionId,
+      },
+    ]);
+    const orgWorkflows = org.workflows;
     const scopedStore = database.workflowStore({
       organizationId: run.organizationId,
       projectId: run.projectId,
       configurationRevisionId: run.configurationRevisionId,
+      targetWorkflows: org.targets,
     });
-    const dispatchErrors: DispatchErrors = new Map();
-    const runner = this.createAgentRunner(database, dispatchErrors, run);
-    const orgWorkflows = await this.loadOrgWorkflows(database, run.organizationId, [workflowIr]);
 
     if (run.deadlineAt.getTime() <= this.now().getTime()) {
       const scopedEngine = this.createScopedEngine(
@@ -1116,16 +1103,22 @@ export class WorkflowV2Engine {
     for (const group of grouped.values()) {
       const dispatchErrors: DispatchErrors = new Map();
       const runner = this.createAgentRunner(database, dispatchErrors, group.scope);
-      const scopedStore = createTimedWaitStore(database.workflowStore(group.scope));
-      const orgWorkflows = await this.loadOrgWorkflows(
+      const org = await this.loadOrgWorkflows(
         database,
         group.scope.organizationId,
-        Array.from(group.workflows.values()),
+        Array.from(group.workflows.values()).map((workflow) => ({
+          workflow,
+          projectId: group.scope.projectId,
+          configurationRevisionId: group.scope.configurationRevisionId,
+        })),
+      );
+      const scopedStore = createTimedWaitStore(
+        database.workflowStore({ ...group.scope, targetWorkflows: org.targets }),
       );
       const scopedEngine = this.createScopedEngine(
         database,
         scopedStore,
-        orgWorkflows,
+        org.workflows,
         runner,
         group.scope.organizationId,
       );
@@ -1136,37 +1129,64 @@ export class WorkflowV2Engine {
   }
 
   /**
-   * Loads all `workflow_v2` workflows in `organizationId` so `kind: workflow` calls can resolve
-   * any peer workflow in the org, then overlays `pinnedWorkflows` so the active run always keeps
-   * its own pinned revision.
+   * Loads all `workflow_v2` workflows in `organizationId` together with their exact runtime
+   * project and immutable configuration revision IDs so `callWorkflow` always binds new runs to
+   * the same revision that supplied their inputs, key, and entry state. Overlays `pinnedWorkflows`
+   * so the active run always keeps its own pinned revision.
    */
   private async loadOrgWorkflows(
     database: Database,
     organizationId: string,
-    pinnedWorkflows: readonly WorkflowIR[],
-  ): Promise<readonly WorkflowIR[]> {
+    pinnedWorkflows: readonly {
+      readonly workflow: WorkflowIR;
+      readonly projectId: string;
+      readonly configurationRevisionId: string;
+    }[],
+  ): Promise<{
+    readonly workflows: readonly WorkflowIR[];
+    readonly targets: ReadonlyMap<string, PinnedWorkflowTarget>;
+  }> {
     const byId = new Map<string, WorkflowIR>();
+    const targets = new Map<string, PinnedWorkflowTarget>();
     const triggers = await database.listOrganizationTriggers(organizationId);
     for (const trigger of triggers) {
       if (trigger.format !== "workflow_v2") continue;
-      const revision = await database.findOrganizationTriggerRevision(
-        trigger.id,
-        trigger.activeRevisionId,
+      const project = await database.findProjectForOrganization(
+        organizationId,
+        trigger.runtimeProjectId,
+      );
+      const runtimeRevisionId = project?.activeConfigurationRevisionId ?? null;
+      if (runtimeRevisionId === null) continue;
+      const revision = await database.findProjectConfigurationRevision(
+        trigger.runtimeProjectId,
+        runtimeRevisionId,
       );
       const ir = revision?.workflowIr;
-      if (ir === undefined || ir === null) continue;
+      if (revision === undefined || ir === undefined || ir === null) continue;
       const synced: WorkflowIR = { ...ir, enabled: trigger.enabled };
       try {
         validateWorkflowIR(synced, { integrations: this.integrations });
         byId.set(synced.id, synced);
+        targets.set(synced.id, {
+          projectId: trigger.runtimeProjectId,
+          configurationRevisionId: revision.id,
+          ...(synced.maxRuntimeMs === undefined ? {} : { maxRuntimeMs: synced.maxRuntimeMs }),
+        });
       } catch {
         // Ignore unrelated stale workflows in the org so they never break another run.
       }
     }
     for (const pinned of pinnedWorkflows) {
-      byId.set(pinned.id, pinned);
+      byId.set(pinned.workflow.id, pinned.workflow);
+      targets.set(pinned.workflow.id, {
+        projectId: pinned.projectId,
+        configurationRevisionId: pinned.configurationRevisionId,
+        ...(pinned.workflow.maxRuntimeMs === undefined
+          ? {}
+          : { maxRuntimeMs: pinned.workflow.maxRuntimeMs }),
+      });
     }
-    return Array.from(byId.values());
+    return { workflows: Array.from(byId.values()), targets };
   }
 
   /** Re-wakes every run whose dispatch failed. Returns whether `primaryRunId` was one of them. */
@@ -1388,55 +1408,128 @@ type ManualInvocation =
   | Extract<InvocationParseResult, { status: "rejected" }>;
 
 /**
- * Reads a manual run's `input`: an object from a direct API caller, or the invocation string
- * `paseo hub run` sends (`name=value` flags followed by free text), parsed against the workflow's
- * declared inputs the way Hub parses a chat invocation.
+ * Reads and validates a manual run's `input`: an object from a direct API caller, or the
+ * invocation string `paseo hub run` sends (`name=value` flags followed by free text), then
+ * merges any `trigger.inputs` mappings and validates declared inputs directly into structured
+ * `InvocationRejection` records without parsing `WorkflowStartError` wording.
  */
-function resolveManualInvocation(workflow: WorkflowIR, input: unknown): ManualInvocation {
+function resolveManualInvocation(
+  workflow: WorkflowIR,
+  trigger: TriggerIR,
+  event: NormalizedIntegrationEvent,
+  input: unknown,
+): ManualInvocation {
+  const triggerInputs = trigger.inputs;
+  let provided: Record<string, WorkflowJsonValue>;
+  let prompt: string | undefined;
+
   if (isRecord(input)) {
+    provided = toWorkflowJsonObject(input);
+  } else {
+    const rawPrompt = typeof input === "string" ? input : "";
+    const parseDefs: Record<string, InvocationInputDefinitions[string]> = {};
+    for (const [name, spec] of Object.entries(workflow.inputs ?? {})) {
+      const mappedByTrigger = triggerInputs !== undefined && Object.hasOwn(triggerInputs, name);
+      parseDefs[name] = mappedByTrigger ? { ...spec, required: false } : spec;
+    }
+    const parsed = parseInvocation(rawPrompt, parseDefs);
+    if (parsed.status === "rejected") return parsed;
+    provided = { ...parsed.inputs };
+    prompt = parsed.prompt;
+  }
+
+  const effectiveEvent = prompt === undefined ? event : { ...event, prompt };
+  const merged = mergeManualTriggerInputs(workflow, triggerInputs, effectiveEvent, provided);
+  const rejection = validateDeclaredManualInputs(workflow, merged);
+  if (rejection !== undefined) {
     return {
-      status: "accepted",
-      inputs: toWorkflowJsonObject(input),
+      status: "rejected",
+      prompt: prompt ?? "",
+      inputs: toPrimitiveInputs(merged),
+      reason: rejection.code,
+      rejection,
     };
   }
-  const parsed = parseInvocation(typeof input === "string" ? input : "", workflow.inputs ?? {});
-  if (parsed.status === "rejected") return parsed;
-  return { status: "accepted", inputs: parsed.inputs, prompt: parsed.prompt };
+
+  return prompt === undefined
+    ? { status: "accepted", inputs: merged }
+    : { status: "accepted", inputs: merged, prompt };
 }
 
-function rejectionFromStartError(
+function mergeManualTriggerInputs(
   workflow: WorkflowIR,
-  inputs: Readonly<Record<string, WorkflowJsonValue>>,
-  error: WorkflowStartError,
-): InvocationRejection | undefined {
-  const missingMatch = /missing required input "([^"]+)"/u.exec(error.message);
-  if (missingMatch?.[1] !== undefined) {
-    return { code: "missing_required", inputName: missingMatch[1] };
+  triggerInputs: TriggerIR["inputs"],
+  event: NormalizedIntegrationEvent,
+  provided: Record<string, WorkflowJsonValue>,
+): Record<string, WorkflowJsonValue> {
+  if (triggerInputs === undefined) return { ...provided };
+  const mapped: Record<string, WorkflowJsonValue> = {};
+  const ctx: ExpressionContext = {
+    event: event.payload,
+    prompt: event.prompt ?? "",
+    inputs: provided,
+    run: { key: null },
+    steps: {},
+    gate: { choice: null, note: null, actor: null },
+    values: workflow.values ?? {},
+    executionId: null,
+  };
+  for (const [name, expr] of Object.entries(triggerInputs)) {
+    if (Object.hasOwn(provided, name)) continue;
+    try {
+      const value = evaluateExpression(expr, ctx);
+      if (value !== null) mapped[name] = value;
+    } catch {
+      // Leave expression evaluation failures for resolveWorkflowStart to surface cleanly.
+    }
   }
-  const inputMatch = /input "([^"]+)" (must be a |must be one of:)/u.exec(error.message);
-  if (inputMatch?.[1] !== undefined) {
-    const inputName = inputMatch[1];
-    const spec = workflow.inputs?.[inputName];
-    if (spec !== undefined) {
-      if (inputMatch[2] === "must be a ") {
-        return { code: "invalid_type", inputName, expectedType: spec.type };
-      }
-      const rawValue = inputs[inputName];
-      const primitive =
-        typeof rawValue === "string" ||
-        typeof rawValue === "number" ||
-        typeof rawValue === "boolean"
-          ? rawValue
-          : null;
+  return { ...mapped, ...provided };
+}
+
+function validateDeclaredManualInputs(
+  workflow: WorkflowIR,
+  inputs: Record<string, WorkflowJsonValue>,
+): InvocationRejection | undefined {
+  for (const [name, spec] of Object.entries(workflow.inputs ?? {})) {
+    const hasValue =
+      Object.hasOwn(inputs, name) && inputs[name] !== null && inputs[name] !== undefined;
+    const value = hasValue ? inputs[name] : spec.default;
+    if (spec.required === true && (value === undefined || value === null)) {
+      return { code: "missing_required", inputName: name };
+    }
+    if (value === undefined || value === null) continue;
+    if (typeof value !== spec.type) {
+      return { code: "invalid_type", inputName: name, expectedType: spec.type };
+    }
+    if (
+      (typeof value === "string" || typeof value === "number" || typeof value === "boolean") &&
+      spec.choices !== undefined &&
+      !spec.choices.some((choice) => choice === value)
+    ) {
       return {
         code: "invalid_choice",
-        inputName,
-        value: primitive,
-        choices: spec.choices ?? [],
+        inputName: name,
+        value,
+        choices: spec.choices,
       };
     }
   }
   return undefined;
+}
+
+function toPrimitiveInputs(inputs: Readonly<Record<string, WorkflowJsonValue>>): InvocationInputs {
+  const out: Record<string, string | number | boolean | null> = {};
+  for (const [name, value] of Object.entries(inputs)) {
+    if (
+      typeof value === "string" ||
+      typeof value === "number" ||
+      typeof value === "boolean" ||
+      value === null
+    ) {
+      out[name] = value;
+    }
+  }
+  return out;
 }
 
 function readExecutionOutput(result: unknown): Record<string, JsonValue> | undefined {
