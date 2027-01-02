@@ -63,6 +63,35 @@ describe("origin rejection log", () => {
     assert.deepEqual(summary().at(-1), ["/later/99", 899, true]);
   });
 
+  it("does not hide a mismatch behind a missing-secret overflow window", () => {
+    const { clock, logged, refuse, summary } = start();
+    for (let index = 0; index < 101; index += 1) {
+      refuse(`/scan/${index}`, { method: "GET", secretState: "missing" });
+    }
+    refuse("/scan/100", { method: "GET", secretState: "mismatch" });
+    refuse("/scan/101", { method: "GET", secretState: "missing" });
+    refuse("/scan/101", { method: "GET", secretState: "mismatch" });
+
+    assert.equal(summary().length, 102);
+    assert.deepEqual(summary().at(-2), ["/scan/100", undefined, true]);
+    assert.equal(logged.at(-2)?.["secretState"], "missing");
+    assert.deepEqual(summary().at(-1), ["/scan/100", undefined, true]);
+    assert.equal(logged.at(-1)?.["secretState"], "mismatch");
+
+    clock.now = 60_000;
+    for (let index = 0; index < 100; index += 1) {
+      refuse(`/later/${index}`, { method: "GET", secretState: "missing" });
+    }
+    refuse("/scan/102", { method: "GET", secretState: "missing" });
+    refuse("/scan/102", { method: "GET", secretState: "mismatch" });
+    assert.deepEqual(summary().slice(-2), [
+      ["/scan/102", 1, true],
+      ["/scan/102", 1, true],
+    ]);
+    assert.equal(logged.at(-2)?.["secretState"], "missing");
+    assert.equal(logged.at(-1)?.["secretState"], "mismatch");
+  });
+
   it("cuts an oversized path", () => {
     const { refuse, summary } = start();
     refuse(`/${"a".repeat(10_000)}`);

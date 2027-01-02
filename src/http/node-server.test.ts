@@ -1,5 +1,9 @@
-import { IncomingMessage, request as httpRequest, ServerResponse } from "node:http";
-import { Socket } from "node:net";
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import assert from "node:assert/strict";
 import { Writable } from "node:stream";
 import { isCsrfRequestAllowed } from "@tanstack/react-start";
@@ -561,39 +565,32 @@ describe("HTTP failure ownership", () => {
     assert.equal(records[0]?.["status"], 503);
   });
 
-  it.each(["TRACE", "trace"])(
-    "answers 501 over HTTP for Fetch-unsupported method %s without reporting a failure",
-    async (method) => {
-      const stream = new CaptureStream();
-      let handled = 0;
-      const server = createFetchServer(
-        () => {
-          handled += 1;
-          return new Response("ok");
-        },
-        { logger: createLogger(stream) },
-      );
-      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-      const address = server.address();
-      assert.ok(address !== null && typeof address !== "string");
-      try {
-        const response = await sendHttpMethod(address.port, method, "/health");
+  it("answers 501 over HTTP for TRACE without reporting a failure", async () => {
+    const stream = new CaptureStream();
+    let handled = 0;
+    await withOriginServer(
+      () => {
+        handled += 1;
+        return new Response("ok");
+      },
+      { logger: createLogger(stream) },
+      async (send) => {
+        const response = await send("/health", {}, "TRACE");
         assert.deepEqual(response, {
           status: 501,
           contentType: "text/plain; charset=utf-8",
           body: "Not Implemented",
         });
-      } finally {
-        await closeServer(server);
-      }
-      assert.equal(handled, 0);
-      assert.deepEqual(stream.records(), []);
-    },
-  );
+      },
+    );
+    assert.equal(handled, 0);
+    assert.deepEqual(stream.records(), []);
+  });
 
-  // Node's HTTP/1.1 parser routes CONNECT to the 'connect' event and rejects TRACK with 400
-  // before reaching the request listener, so exercise both directly through the listener.
-  it.each(["CONNECT", "TRACK"])(
+  // Node's HTTP/1.1 parser routes CONNECT to the 'connect' event and rejects TRACK and lowercase
+  // `trace` with 400 before reaching the request listener, so rewrite `incoming.method` inside a
+  // real HTTP server before delegating to the listener.
+  it.each(["CONNECT", "TRACK", "trace"])(
     "answers 501 in the request listener for %s without reporting a failure",
     async (method) => {
       const stream = new CaptureStream();
@@ -605,12 +602,23 @@ describe("HTTP failure ownership", () => {
         },
         { logger: createLogger(stream) },
       );
-      const response = await invokeListener(listener, method, "/health");
-      assert.deepEqual(response, {
-        status: 501,
-        contentType: "text/plain; charset=utf-8",
-        body: "Not Implemented",
+      const server = createServer((incoming, outgoing) => {
+        incoming.method = method;
+        listener(incoming, outgoing);
       });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      assert.ok(address !== null && typeof address !== "string");
+      try {
+        const response = await sendRawHttpRequest(address.port, "/health", {}, "GET");
+        assert.deepEqual(response, {
+          status: 501,
+          contentType: "text/plain; charset=utf-8",
+          body: "Not Implemented",
+        });
+      } finally {
+        await closeServer(server);
+      }
       assert.equal(handled, 0);
       assert.deepEqual(stream.records(), []);
     },
@@ -726,9 +734,14 @@ function closeServer(server: ReturnType<typeof createFetchServer>): Promise<void
   });
 }
 
-function sendHttpMethod(port: number, method: string, path: string): Promise<ObservedResponse> {
+function sendRawHttpRequest(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+  method = "GET",
+): Promise<ObservedResponse> {
   return new Promise<ObservedResponse>((resolve, reject) => {
-    const outgoing = httpRequest({ host: "127.0.0.1", port, path, method }, (incoming) => {
+    const outgoing = httpRequest({ host: "127.0.0.1", port, path, method, headers }, (incoming) => {
       const chunks: Buffer[] = [];
       incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
       incoming.once("end", () =>
@@ -742,48 +755,6 @@ function sendHttpMethod(port: number, method: string, path: string): Promise<Obs
     outgoing.once("error", reject);
     outgoing.end();
   });
-}
-
-async function invokeListener(
-  listener: ReturnType<typeof createFetchRequestListener>,
-  method: string,
-  path: string,
-): Promise<ObservedResponse> {
-  const socket = new Socket();
-  const incoming = new IncomingMessage(socket);
-  incoming.method = method;
-  incoming.url = path;
-  incoming.headers = { host: "hub.example.test" };
-  const outgoing = new ServerResponse(incoming);
-  const chunks: Buffer[] = [];
-  let finished!: () => void;
-  const done = new Promise<void>((resolve) => {
-    finished = resolve;
-  });
-  const originalWrite = outgoing.write.bind(outgoing);
-  const originalEnd = outgoing.end.bind(outgoing);
-  outgoing.write = (chunk: string | Uint8Array) => {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    return true;
-  };
-  outgoing.end = (chunk?: unknown) => {
-    if (typeof chunk === "string" || Buffer.isBuffer(chunk)) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    outgoing.write = originalWrite;
-    outgoing.end = originalEnd;
-    socket.destroy();
-    finished();
-    return outgoing;
-  };
-  listener(incoming, outgoing);
-  await done;
-  const contentType = outgoing.getHeader("content-type");
-  return {
-    status: outgoing.statusCode,
-    contentType: typeof contentType === "string" ? contentType : undefined,
-    body: Buffer.concat(chunks).toString("utf8"),
-  };
 }
 
 function observedOrigin(
@@ -818,7 +789,11 @@ async function withOriginServer<T>(
   handler: (request: Request) => Response | Promise<Response>,
   options: FetchRequestOptions,
   run: (
-    send: (path: string, headers: Record<string, string>) => Promise<ObservedResponse>,
+    send: (
+      path: string,
+      headers: Record<string, string>,
+      method?: string,
+    ) => Promise<ObservedResponse>,
     port: number,
   ) => Promise<T>,
 ): Promise<T> {
@@ -827,25 +802,8 @@ async function withOriginServer<T>(
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("server did not bind");
   try {
-    const send = (path: string, headers: Record<string, string>) =>
-      new Promise<ObservedResponse>((resolve, reject) => {
-        const outgoing = httpRequest(
-          { host: "127.0.0.1", port: address.port, path, headers },
-          (incoming) => {
-            const chunks: Buffer[] = [];
-            incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
-            incoming.once("end", () =>
-              resolve({
-                status: incoming.statusCode ?? 0,
-                contentType: incoming.headers["content-type"],
-                body: Buffer.concat(chunks).toString("utf8"),
-              }),
-            );
-          },
-        );
-        outgoing.once("error", reject);
-        outgoing.end();
-      });
+    const send = (path: string, headers: Record<string, string>, method = "GET") =>
+      sendRawHttpRequest(address.port, path, headers, method);
     return await run(send, address.port);
   } finally {
     await closeServer(server);

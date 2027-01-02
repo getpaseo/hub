@@ -41,7 +41,8 @@ export function createOriginRejectionLog(
   now: () => number = () => performance.now(),
 ): (rejection: OriginRejection) => void {
   const windows = new Map<string, Window>();
-  let overflow: Window | undefined;
+  // Keep one overflow window per secret state so a missing-secret flood cannot hide a mismatch.
+  const overflows = new Map<OriginSecretState, Window>();
 
   return (rejection) => {
     const time = now();
@@ -49,14 +50,14 @@ export function createOriginRejectionLog(
     const key = `${rejection.upgrade} ${rejection.method} ${rejection.secretState} ${path}`;
     if (!windows.has(key) && windows.size >= MAX_KEYS) dropExpired(windows, time);
     const tracked = windows.has(key) || windows.size < MAX_KEYS;
-    const previous = tracked ? windows.get(key) : overflow;
+    const previous = tracked ? windows.get(key) : overflows.get(rejection.secretState);
     if (previous !== undefined && time - previous.openedAt < WINDOW_MS) {
       previous.suppressed += 1;
       return;
     }
     const opened = { openedAt: time, suppressed: 0 };
     if (tracked) windows.set(key, opened);
-    else overflow = opened;
+    else overflows.set(rejection.secretState, opened);
     const host = sanitizeHeaderValue(rejection.host, MAX_HOST_LENGTH);
     const flyClientIp = sanitizeHeaderValue(rejection.flyClientIp, MAX_CLIENT_IP_LENGTH);
     logger.warn(
